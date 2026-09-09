@@ -682,6 +682,7 @@ struct RaytraceArgs {
   uint sssTransmissionBsdfSampleCount;
   uint sssTransmissionSingleScatteringSampleCount;
   uint enableTransmissionDiffusionProfileCorrection;
+  float metersToWorldUnitScale;
   float totalMipBias;
 
   uint forceFirstHitInGBufferPass;

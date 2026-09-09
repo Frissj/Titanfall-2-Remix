@@ -113,6 +113,8 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
   subsurfaceMaterialData.scale = subsurfaceMaterial.measurementDistance * cb.sssArgs.diffusionProfileScale;
   subsurfaceMaterialData.g = subsurfaceMaterial.volumetricAnisotropy;
 
+  const float maxSampleRadius = float(subsurfaceMaterial.maxSampleRadius) * cb.metersToWorldUnitScale;
+
   /// Create interaction
 
   const float rand = getNextSampleBlueNoise(randomState);
@@ -134,7 +136,7 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     RTXCR_SubsurfaceSample subsurfaceSample;
     RTXCR_EvalBurleyDiffusionProfile(subsurfaceMaterialData,
                                      subsurfaceInteraction,
-                                     subsurfaceMaterial.maxSampleRadius,
+                                     maxSampleRadius,
                                      cb.enableSssTransmission && cb.enableTransmissionDiffusionProfileCorrection,
                                      rand2,
                                      subsurfaceSample);
@@ -143,7 +145,7 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     Ray sssSampleRay;
     sssSampleRay.origin = subsurfaceSample.samplePosition;
     sssSampleRay.direction = -diskNormalWorldSpace; // Shooting a ray from sample disk towards the surface
-    sssSampleRay.tMax = max(subsurfaceMaterial.maxSampleRadius * subsurfaceMaterialData.scale * 2.0f, 0.1f);
+    sssSampleRay.tMax = max(maxSampleRadius * 2.0f, 0.1f);
 
     const SssTracingResult sssTracingResult = traceSssRay(sssSampleRay, OBJECT_MASK_OPAQUE, RAY_FLAG_CULL_BACK_FACING_TRIANGLES);
 
@@ -230,7 +232,7 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     const f16vec3 inputDirection = visibility.rayDirection;
     const float16_t /* n.l */ normalDotInputDirection = max(dot(inputDirection, shadingNormal), 0.0f);
 
-    sssScatteringWeight += RTXCR_EvalBssrdf(subsurfaceSample, float3(sssLightSample.radiance), float(normalDotInputDirection)) * lightSampleThroughput.rrr;
+    sssScatteringWeight += RTXCR_EvalBssrdf(subsurfaceSample, float3(sssLightSample.radiance), float(normalDotInputDirection)) * commonLightThroughput;
 
     ++validSampleCount;
   }

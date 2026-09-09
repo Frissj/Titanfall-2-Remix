@@ -479,19 +479,15 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
   if (cb.outputParticleLayer)
   {
     particleLayerOutput.xyz = RayReconstructionParticleOutput[thread_id].xyz;
-  
+
+    if (cb.compositeVolumetricLight)
+    {
+      radianceOutput += volumetricPreintegratedRadiance;
+    }
+
     if (cb.outputSecondarySignalToParticleLayer)
     {
-      // Secondary signal and preintegrated signal have no noise
-      if (cb.compositeVolumetricLight)
-      {
-        particleLayerOutput.xyz += remodulatedTotalSecondaryRadiance * volumeAttenuation;
-        radianceOutput += volumetricPreintegratedRadiance;
-      }
-      else
-      {
-        particleLayerOutput.xyz += remodulatedTotalSecondaryRadiance * volumeAttenuation;
-      }
+      particleLayerOutput.xyz += remodulatedTotalSecondaryRadiance * volumeAttenuation;
     }
     else
     {
