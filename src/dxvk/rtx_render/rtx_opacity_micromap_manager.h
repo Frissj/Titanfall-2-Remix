@@ -345,7 +345,10 @@ namespace dxvk {
   public:
     OpacityMicromapInstanceData();
     void resetCopiedRequestState() {
+      ommRegistrationGeneration = 0;
+      ommRetryAfterFrame = 0;
       needsToCalculateNumTexelsPerMicroTriangle = false;
+      ommBuildRequested = false;
     }
 
     // NV-DXVK [perf] 2026-08-08 (handoff d §3): read-only view of the pending

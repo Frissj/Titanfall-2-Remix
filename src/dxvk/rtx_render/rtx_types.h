@@ -1748,7 +1748,6 @@ struct PooledBlas : public RcObject {
   // Keep a copy of the build info so we can validate BLAS update compatibility
   VkAccelerationStructureBuildGeometryInfoKHR buildInfo = {};
   std::vector<uint32_t> primitiveCounts {};
-  XXH64_hash_t topologyHash = kEmptyHash;
 
   // Hash of the index topology that was last built into this BLAS.
   // Vulkan updates may change vertex positions, but not index values.

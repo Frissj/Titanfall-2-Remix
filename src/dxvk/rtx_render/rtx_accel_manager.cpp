@@ -3347,7 +3347,6 @@ namespace dxvk {
 
       copyAccelerationStructureBuildGeometryInfo(buildInfo, selectedBlas->buildInfo);
       selectedBlas->primitiveCounts = bucket->primitiveCounts;
-      selectedBlas->topologyHash = newTopologyHash;
 
       if (!canSkipBuild) {
         // Use the selected BLAS for the build
