@@ -67,10 +67,19 @@ class AccelManager : public CommonDeviceObject {
     // The PooledBlas assigned to this bucket by createBlasBuffersAndInstances.
     // Stored here so the per-bucket cache can capture it after buildBlases.
     PooledBlas* assignedBlas = nullptr;
-    
+
     // Tries to add a geometry instance to the bucket. The addition is successful if either:
     //   a) the bucket is empty,
     //   b) the instance has the same mask etc. as all other instances in the bucket.
+    //
+    // NV-DXVK 2026-09-13: a volatility class was tried here (members that
+    // re-cached within 32 frames in their own bucket) and REVERTED on the
+    // 20:47 run. Stable buckets skipped as intended (363 of 405 samples), but
+    // the volatile set was 50-99 members / 57-176k prims and changed membership
+    // as members crossed the window, so it BUILT on 54% of samples where the
+    // single bucket had refit: GPU prepScene 1.03 -> 1.26-1.33 ms. Splitting
+    // also puts two spatially overlapping BLASes where one was. A split needs
+    // a class that does not flow across a boundary every few frames.
     bool tryAddInstance(RtInstance* instance);
   };
 
@@ -187,6 +196,18 @@ public:
     uint32_t doubleClaim = 0;   // CUMULATIVE. A slot handed to two owners in one walk.
   };
   const GpuSceneVerify& getGpuSceneVerify() const { return m_gsVerify; }
+  // Slice 8b: the surface pack's changed-slot predictor, summed since the last
+  // resetGpuSceneStats() except where marked CUMULATIVE.
+  struct SurfacePackStats {
+    uint32_t frames = 0;
+    uint64_t predicted = 0;   // live slots the predictor proved unchanged
+    uint64_t skipped = 0;     // ... and did not pack (verify off, not a sample frame)
+    uint32_t scored = 0;      // frames that packed everything and scored the prediction
+    uint32_t skipFail = 0;    // CUMULATIVE. Predicted unchanged, bytes moved. Must stay 0.
+    uint32_t failRows = 0;    // CUMULATIVE. OR of the 16-byte surface rows that moved.
+    bool quarantined = false; // a fail disabled skipping for the session
+  };
+  const SurfacePackStats& getSurfacePackStats() const { return m_surfPack; }
   // Merged-bucket BLAS selection, summed since the last resetGpuSceneStats().
   struct MergedBlasStats {
     uint32_t frames = 0;
@@ -325,6 +346,22 @@ private:
   std::vector<uint32_t> m_slotClaimEpoch;
   uint32_t m_slotClaimWalk = 0;
   GpuSceneVerify m_gsVerify;
+  // Slice 8b: what each surface slot was last PACKED from. The device copy of a
+  // slot is a pure function of these plus the owner's RtSurface, and the owner's
+  // RtSurface can only change in a frame that stamps it or bumps its BLAS's
+  // surfaceInputGen -- see uploadSurfaceData. bufRefs are the nine buffer
+  // indices the DEVICE copy holds, so a slot that is kept rather than packed
+  // still reports exactly the references the GPU will read (I7).
+  struct SurfaceSlotInputs {
+    uint64_t ownerIdent = 0;          // RtInstance::getCacheIdentity(); 0 = never packed
+    const BlasEntry* blas = nullptr;
+    uint32_t blasGen = 0;
+    uint32_t firstIndexOffset = 0;
+    std::array<uint32_t, 9> bufRefs {};
+  };
+  std::vector<SurfaceSlotInputs> m_slotInputs;
+  uint32_t m_surfPackFrame = 0;
+  SurfacePackStats m_surfPack;
   // Acquire a run and publish its owner + firstIndex offsets into the slot
   // table. Returns the base slot or SurfaceSlotTable::kNoSlot.
   uint32_t acquireSurfaceRun(uint64_t key, uint32_t count, RtInstance* uniformOwner,

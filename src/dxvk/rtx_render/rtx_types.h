@@ -1808,6 +1808,14 @@ struct BlasEntry {
   // Frame when the vertex data of this geometry was last updated, used to detect static geometries
   uint32_t frameLastUpdated = kInvalidFrameIndex;
 
+  // NV-DXVK [GpuScene] slice 8b: bumped whenever the surfaces of this entry's
+  // linked instances are rewritten from it WITHOUT those instances being
+  // processed -- SceneManager::syncLinkedInstances, the one surface writer that
+  // does not stamp the instance. The changed-slot predictor in
+  // AccelManager::uploadSurfaceData compares it; a stale value costs a repack,
+  // never a skip.
+  uint32_t surfaceInputGen = 0;
+
   // NV-DXVK [ReapJoin]: HOW MANY draws resolved to this entry this frame.
   //
   // frameLastTouched answers "did ANY draw for this geometry arrive", which is

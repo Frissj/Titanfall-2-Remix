@@ -177,6 +177,7 @@ namespace dxvk {
     m_reorderedSurfaces.clear();
     m_reorderedSurfacesFirstIndexOffset.clear();
     m_surfaceDelta.invalidateAll();
+    m_slotInputs.clear();
     m_transformDelta.invalidateAll();
     m_instanceDelta.invalidateAll();
     for (int t = 0; t < Tlas::Count; ++t) {
@@ -301,6 +302,12 @@ namespace dxvk {
     m_mergedBlasStats = MergedBlasStats();
     m_instanceDelta.resetStats();
     m_tlasRefitStats = TlasRefitStats();
+    // Slice 8b: the window fields only; skipFail / failRows / quarantined are
+    // the gate and stay cumulative.
+    m_surfPack.frames = 0u;
+    m_surfPack.predicted = 0u;
+    m_surfPack.skipped = 0u;
+    m_surfPack.scored = 0u;
   }
 
   // NV-DXVK [SceneCull] slice 9: the cull record of one CPU-owned TLAS entry.
@@ -8273,6 +8280,95 @@ namespace dxvk {
     uint32_t deadIndices = 0;
     uint32_t liveSurfaces = 0;
 
+    // NV-DXVK [GpuScene] slice 8b: THE CHANGED-SLOT PREDICTOR -- no full pack.
+    //
+    // Slice 8's output test packed every live slot to find the ~13% whose bytes
+    // moved (surf{chg=223/1707}, pack=354-365 us). A slot's device copy is a
+    // pure function of its owner's RtSurface (fields + instancesToObject /
+    // eyeParams pointees), the slot's firstIndex offset and the slot index, so
+    // it can only move when one of those does. Proven unchanged, and KEPT
+    // rather than packed, is a slot with:
+    //   - the same owner object (cacheIdentity, unique per allocation -- no ABA)
+    //   - the same firstIndex offset (bucket runs re-derive these)
+    //   - a mirror that still vouches for the device copy (not replaced, not
+    //     GPU-rewritten, not invalidated)
+    //   - no PointInstancer run (the template is GPU-rewritten every frame)
+    //   - an owner NOT stamped this frame. Every lifecycle path that updates an
+    //     instance stamps it, because garbageCollection reaps anything that is
+    //     not stamped: processDrawCallState, preserveInstance,
+    //     ResidentScene::touch, the portal and view-model clones.
+    //   - the same linked BLAS at the same surfaceInputGen, which catches the
+    //     one writer that does NOT stamp: SceneManager::syncLinkedInstances.
+    //
+    // VERIFY FIRST, SKIP SECOND (I8). Under rtx.gpuScene.verify every slot is
+    // still packed and the prediction is SCORED: a predicted-unchanged slot
+    // whose bytes moved is a skipFail, billed to the 16-byte rows that moved.
+    // With verify off, predicted-unchanged slots are kept, and every
+    // kSurfacePackSampleInterval-th frame packs everything and scores it anyway.
+    // Any skipFail quarantines skipping for the session -- the full pack that
+    // found it has already corrected the device copy.
+    constexpr bool     kSurfacePackChangedOnly     = true;
+    constexpr uint32_t kSurfacePackSampleInterval = 64u;
+    const bool gsVerifyOn = RtxOptions::GpuScene::verify();
+    const bool sampleFrame = ((++m_surfPackFrame) % kSurfacePackSampleInterval) == 0u;
+    // The prediction is computed whenever it can be scored; a quarantine only
+    // stops it being ACTED on. Under verify nothing is skipped, so scoring after
+    // a fail costs nothing and is the only way to see whether the fail repeats
+    // and who it belongs to (2026-09-13 20:47: one event, 19 slots, rows 0x24,
+    // then the first version stopped looking).
+    const bool predictOn = kSurfacePackChangedOnly && (gsVerifyOn || !m_surfPack.quarantined);
+    const bool skipArmed = predictOn && !m_surfPack.quarantined && !gsVerifyOn && !sampleFrame;
+    const bool scoring   = predictOn && (gsVerifyOn || sampleFrame);
+    std::string failDetail;
+    uint32_t failDetailN = 0u;
+    static uint32_t s_failEventsLogged = 0u;
+    if (m_slotInputs.size() < slotCount) {
+      m_slotInputs.resize(slotCount);
+    }
+    ++m_surfPack.frames;
+    if (scoring) {
+      ++m_surfPack.scored;
+    }
+    uint32_t frameSkipFail = 0u, frameFailRows = 0u, firstFailSlot = ~0u;
+
+    // [StaleTape] + the reference observation, once per live surface. PI
+    // duplicates carry the template's indices, so the template marks them.
+    //
+    // kSurfaceInvalidBufferIndex is the "not bound" sentinel and is never
+    // dereferenced by the shader, so it must not count as stale.
+    //
+    // The VGUI trio is included even though it is bound on a handful of
+    // surfaces: those slices come from the game's own dynamic SRVs, so they
+    // are the ones that actually churn, and a slot nobody reports a
+    // reference for is a slot the sweep will reclaim.
+    auto observeRefs = [&](const std::array<uint32_t, 9>& indices) {
+        bool stale = false;
+        for (const uint32_t idx : indices) {
+          if (idx == kSurfaceInvalidBufferIndex) {
+            continue;
+          }
+          maxBufferIndex = std::max(maxBufferIndex, idx);
+          if (idx >= tableCount) {
+            ++oobIndices;
+            stale = true;
+            continue;
+          }
+          if (!bufferTable[idx].defined()) {
+            ++deadIndices;
+            stale = true;
+            continue;
+          }
+          // THE REFERENCE OBSERVATION. Every live surface reports here every
+          // frame, packed or kept, so this is the complete set of slots in use,
+          // and a slot that stops appearing has genuinely stopped being read --
+          // which is what lets the reclaim sweep recycle it without guessing at
+          // instance lifetimes. A KEPT slot reports the indices its device copy
+          // holds (SurfaceSlotInputs::bufRefs), which is what the GPU reads.
+          sceneManager.markBufferSlotReferenced(idx, frameId);
+        }
+        staleSurfaces += stale ? 1u : 0u;
+    };
+
     // [Perf.BuildBlas] upload{} split: the pack loop, the previous->current
     // mapping loop, and everything else. Published through
     // s_uploadSurfaceSplitUs for the line in buildBlases, which runs this.
@@ -8292,58 +8388,105 @@ namespace dxvk {
       if (isPiRun && i > currentSurface.surfaceIndexOfFirstInstance) {
         m_surfaceDelta.gpuOwned(i);
       } else {
-        // Split instance geometry need to have their first index offset set in their corresponding surface instances
-        std::size_t dataOffset = 0;
-        currentSurface.firstIndex += m_reorderedSurfacesFirstIndexOffset[i];
-        currentSurface.writeGPUData(m_surfaceDelta.scratch(), dataOffset, i);
-        currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
-        assert(dataOffset == kSurfaceGPUSize);
-        // The PI template is written back by the culling shader (instance 0's
-        // transform, in GPU float), so the mirror stops vouching for it.
-        m_surfaceDelta.commit(i, isPiRun);
-
-        // [StaleTape] + the reference observation, once per packed surface. PI
-        // duplicates carry the template's indices, so the template marks them.
-        //
-        // kSurfaceInvalidBufferIndex is the "not bound" sentinel and is never
-        // dereferenced by the shader, so it must not count as stale.
-        //
-        // The VGUI trio is included even though it is bound on a handful of
-        // surfaces: those slices come from the game's own dynamic SRVs, so they
-        // are the ones that actually churn, and a slot nobody reports a
-        // reference for is a slot the sweep will reclaim.
-        const RtSurface& s = currentSurface;
-        const uint32_t indices[] = {
-          s.positionBufferIndex, s.previousPositionBufferIndex, s.normalBufferIndex,
-          s.texcoordBufferIndex, s.color0BufferIndex, s.indexBufferIndex,
-          static_cast<uint32_t>(s.vguiFontBoundsBufferIndex),
-          static_cast<uint32_t>(s.vguiImgBoundsBufferIndex),
-          static_cast<uint32_t>(s.vguiStylesBufferIndex),
-        };
-        bool stale = false;
-        for (const uint32_t idx : indices) {
-          if (idx == kSurfaceInvalidBufferIndex) {
-            continue;
-          }
-          maxBufferIndex = std::max(maxBufferIndex, idx);
-          if (idx >= tableCount) {
-            ++oobIndices;
-            stale = true;
-            continue;
-          }
-          if (!bufferTable[idx].defined()) {
-            ++deadIndices;
-            stale = true;
-            continue;
-          }
-          // THE REFERENCE OBSERVATION. Every live surface is packed here every
-          // frame, so this is the complete set of slots in use, and a slot that
-          // stops appearing has genuinely stopped being read -- which is what
-          // lets the reclaim sweep recycle it without guessing at instance
-          // lifetimes.
-          sceneManager.markBufferSlotReferenced(idx, frameId);
+        SurfaceSlotInputs& in = m_slotInputs[i];
+        // An instance unlinked for GC may name a BlasEntry that no longer
+        // exists, so it is never read through and the slot is packed.
+        const BlasEntry* blas = currentInstance.isUnlinkedForGC() ? nullptr : currentInstance.getBlas();
+        const bool unchanged = predictOn
+            && !isPiRun
+            && blas != nullptr
+            && m_surfaceDelta.vouches(i)
+            && in.ownerIdent == currentInstance.getCacheIdentity()
+            && in.firstIndexOffset == m_reorderedSurfacesFirstIndexOffset[i]
+            && currentInstance.getFrameLastUpdated() != frameId
+            && in.blas == blas
+            && in.blasGen == blas->surfaceInputGen;
+        if (unchanged) {
+          ++m_surfPack.predicted;
         }
-        staleSurfaces += stale ? 1u : 0u;
+
+        if (unchanged && skipArmed) {
+          m_surfaceDelta.keep(i);
+          ++m_surfPack.skipped;
+          observeRefs(in.bufRefs);
+        } else {
+          // Split instance geometry need to have their first index offset set in their corresponding surface instances
+          std::size_t dataOffset = 0;
+          currentSurface.firstIndex += m_reorderedSurfacesFirstIndexOffset[i];
+          currentSurface.writeGPUData(m_surfaceDelta.scratch(), dataOffset, i);
+          currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
+          assert(dataOffset == kSurfaceGPUSize);
+
+          // THE SCORE. `unchanged` implies the mirror vouched for this slot, so
+          // comparing against it before commit overwrites it is exact.
+          if (unchanged && scoring) {
+            const uint8_t* was = m_surfaceDelta.mirrorAt(i);
+            const uint8_t* now = m_surfaceDelta.scratch();
+            uint32_t rows = 0u;
+            for (uint32_t r = 0; r < uint32_t(kSurfaceGPUSize / 16); ++r) {
+              if (std::memcmp(was + r * 16u, now + r * 16u, 16u) != 0) {
+                rows |= 1u << r;
+              }
+            }
+            if (rows != 0u) {
+              if (frameSkipFail == 0u) {
+                firstFailSlot = i;
+              }
+              ++frameSkipFail;
+              frameFailRows |= rows;
+              // ATTRIBUTION (rule 8): which fields moved and what owns the slot.
+              // flags1 is bytes 44-47, objectPickingValue 32-35, prev
+              // translation 84-95, current translation 164-175.
+              if (failDetailN < 3u && s_failEventsLogged < 8u) {
+                ++failDetailN;
+                uint32_t f1Was = 0u, f1Now = 0u, pickWas = 0u, pickNow = 0u;
+                float ptWas[3], ptNow[3], ctNow[3];
+                std::memcpy(&f1Was, was + 44, 4);   std::memcpy(&f1Now, now + 44, 4);
+                std::memcpy(&pickWas, was + 32, 4); std::memcpy(&pickNow, now + 32, 4);
+                std::memcpy(ptWas, was + 84, 12);   std::memcpy(ptNow, now + 84, 12);
+                std::memcpy(ctNow, now + 164, 12);
+                const bool prevIsCur = std::memcmp(&currentSurface.prevObjectToWorld,
+                                                   &currentSurface.objectToWorld, sizeof(Matrix4)) == 0;
+                failDetail += str::format(
+                  " [slot=", i, " rows=0x", std::hex, rows,
+                  " flags1=0x", f1Was, "->0x", f1Now, std::dec,
+                  " pick=", pickWas, "->", pickNow,
+                  " prevT=(", ptWas[0], ",", ptWas[1], ",", ptWas[2], ")->(",
+                    ptNow[0], ",", ptNow[1], ",", ptNow[2], ")",
+                  " curT=(", ctNow[0], ",", ctNow[1], ",", ctNow[2], ")",
+                  " prevIsCur=", (prevIsCur ? 1 : 0),
+                  " age=", currentInstance.getFrameAge(),
+                  " ownSlot=", (currentInstance.getSurfaceIndex() == i ? 1 : 0),
+                  " offset=", m_reorderedSurfacesFirstIndexOffset[i],
+                  " rend=", (currentInstance.isCreatedByRenderer() ? 1 : 0),
+                  " vm=", (currentInstance.isViewModel() ? 1 : 0),
+                  " cat=0x", std::hex, uint64_t(currentInstance.getCategoryFlags().raw()), std::dec,
+                  " mask=0x", std::hex, uint32_t(currentInstance.getVkInstance().mask), std::dec,
+                  " blas{touched=", blas->frameLastTouched, " updated=", blas->frameLastUpdated,
+                  " linked=", blas->getLinkedInstances().size(),
+                  " gen=", in.blasGen, "/", blas->surfaceInputGen, "}]");
+              }
+            }
+          }
+
+          // The PI template is written back by the culling shader (instance 0's
+          // transform, in GPU float), so the mirror stops vouching for it.
+          m_surfaceDelta.commit(i, isPiRun);
+
+          const RtSurface& s = currentSurface;
+          in.ownerIdent       = currentInstance.getCacheIdentity();
+          in.blas             = blas;
+          in.blasGen          = (blas != nullptr) ? blas->surfaceInputGen : 0u;
+          in.firstIndexOffset = m_reorderedSurfacesFirstIndexOffset[i];
+          in.bufRefs = {
+            s.positionBufferIndex, s.previousPositionBufferIndex, s.normalBufferIndex,
+            s.texcoordBufferIndex, s.color0BufferIndex, s.indexBufferIndex,
+            static_cast<uint32_t>(s.vguiFontBoundsBufferIndex),
+            static_cast<uint32_t>(s.vguiImgBoundsBufferIndex),
+            static_cast<uint32_t>(s.vguiStylesBufferIndex),
+          };
+          observeRefs(in.bufRefs);
+        }
       }
 
       // Find the size of the surface mapping buffer
@@ -8358,6 +8501,34 @@ namespace dxvk {
     const auto tUpPack1 = std::chrono::steady_clock::now();
     s_uploadSurfaceSplitUs[0] = std::chrono::duration_cast<std::chrono::microseconds>(tUpPack1 - tUpPack0).count();
     s_uploadSurfaceSplitUs[3] = liveSurfaces;
+
+    // Slice 8b: a fail is a writer the predictor does not know about. Named by
+    // slot and by 16-byte rows of RtSurface::writeGPUData's layout -- row 0
+    // buffer indices + flags0 + geometry hash, 1-2 offsets / picking value /
+    // strides / firstIndex / flags1, 3-5 prev transform, 6-7 normal matrix,
+    // 8-10 transform, 11-12 texture transform or eye vectors, 13 spritesheet /
+    // tFactor / texture ops, 14 clip plane, 15 eye origin or VGUI -- then
+    // quarantined.
+    if (frameSkipFail != 0u) {
+      m_surfPack.skipFail += frameSkipFail;
+      m_surfPack.failRows |= frameFailRows;
+      m_surfPack.quarantined = true;
+      if (s_failEventsLogged < 8u) {
+        ++s_failEventsLogged;
+        const RtInstance* failInst = m_reorderedSurfaces[firstFailSlot];
+        Logger::warn(str::format(
+          "[GpuScene] SKIP-FAIL f=", frameId,
+          " slots=", frameSkipFail, "/", liveSurfaces,
+          " rows=0x", std::hex, frameFailRows, std::dec,
+          " first{slot=", firstFailSlot,
+          " lastUpdated=", (failInst != nullptr ? failInst->getFrameLastUpdated() : 0u),
+          " created=", (failInst != nullptr && failInst->isCreatedThisFrame(frameId) ? 1 : 0), "}",
+          " verify=", (gsVerifyOn ? 1 : 0),
+          failDetail,
+          "  <- predicted-unchanged surface slots whose bytes moved; skipping is quarantined"
+          " for the session, scoring continues under verify (first 8 events logged)"));
+      }
+    }
 
     m_surfaceDelta.upload(ctx.ptr(), m_surfaceBuffer);
 

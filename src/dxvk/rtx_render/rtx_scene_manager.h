@@ -742,6 +742,24 @@ private:
   bool m_surfaceMaterialBufferReplaced = false;
   bool m_surfaceMaterialExtensionBufferReplaced = false;
   bool m_volumeMaterialBufferReplaced = false;
+  // Slice 8b: what each surface-material slot was last PACKED from. The bytes
+  // are a pure function of the cache entry (index + its content generation),
+  // the slot index and the material globals epoch, so equal inputs prove equal
+  // bytes without packing. Same verify / sample / quarantine discipline as the
+  // surface table (AccelManager::uploadSurfaceData).
+  struct MaterialSlotInputs {
+    uint32_t matIndex = UINT32_MAX;
+    uint32_t matGen = 0;
+  };
+  std::vector<MaterialSlotInputs> m_matSlotInputs;
+  uint64_t m_matGlobalsEpoch = 0;
+  uint32_t m_matPackFrame = 0;
+  struct MaterialPackStats {
+    uint64_t predicted = 0;
+    uint64_t kept = 0;
+    uint32_t skipFail = 0;    // CUMULATIVE. Must stay 0.
+    bool quarantined = false;
+  } m_matPack;
   uint32_t m_gpuSceneLastLogFrame = 0u;
   void logGpuSceneStats();
 

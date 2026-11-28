@@ -158,6 +158,46 @@
 #define RTX_D3D11_CACHED_DYNAMIC_VERTEX_BUFFERS true
 #endif
 
+#ifndef RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS
+// NV-DXVK [perf/CachedDynamicCB] 2026-09-13: the same substitution a fourth time,
+// for DYNAMIC CONSTANT buffers, because the frame thread -- the pole -- reads
+// them back on every draw. On by default. Set to false to A/B against stock.
+//
+// THIS REVERSES THE LAST CLAIM LEFT STANDING AT THE DYNAMIC CASE BELOW ("the
+// cbuffer readers copy on the frame thread at capture time rather than reading
+// back per draw"). Copying at capture time IS the readback: captureDrawSnapshot's
+// window fill is a memcpyFromWC out of the mapped cb slice, and cb3 alone is
+// Map(WRITE_DISCARD)ed per draw, so no staging ring can ever hold it.
+//
+// MEASURED, 2026-09-13 17:30 run ([Perf.SubmitDraw.acc], unconditional timers):
+//   drawSnapWcNs 296.6 ms/window over drawSnapWcN 62,426 fills
+//     = 4,751 ns per ~223 B window, 1.76 ms/frame, ~47 MB/s
+//   the 2026-08-14 figure for the same fill was 758 ns -- the per-line uncached
+//   latency has grown 6x since, and it is paid ~370 times a frame
+//   [Perf.Busy] frame thread busyPct 97, [Perf.Block] gpuIdleMs ~5: the frame
+//   thread is the pole, so this lands directly on frame time
+// Small reads cannot amortise uncached latency the way t31's 50 KB streams did;
+// every 64 B line is its own transaction. Same conclusion as the three cases
+// above: the bytes are wanted and the memory type is the cost.
+//
+// THE TRADE is the smallest of the four. While Remix is active every non-UI
+// draw returns true from OnDraw* and skips native raster (see deCapV in
+// d3d11_rtx.cpp), so the game's own shaders read these buffers only for UI; the
+// sky cube replay uploads its own cb2 snapshot. The GPU-side exposure is UI
+// draws plus any vertex-capture pass.
+//
+// VERIFY, same build, no marks needed:
+//   [Perf.SubmitDraw.acc] drawSnapWcNs/drawSnapWcN  4,751 ns -> well under 500.
+//     FALSIFIER: if it stays in the thousands, the hot cbuffers are not DYNAMIC
+//     (DEFAULT + UpdateSubresource keeps DEVICE_LOCAL|HOST_VISIBLE below) and
+//     this change bought nothing.
+//   [Perf.SubmitDraw.acc] drawSnap_ns               ~2.7 ms/frame should drop ~1.7
+//   [Perf.Entry] DrawIndexed / [Perf.Busy] cpuMs    should fall with it
+//   [Perf.GpuPass]                                  WATCH -- any rise is PCIe
+// Same dependency as the SRV case: the HostVisibleSmallPool fix in dxvk_memory.cpp.
+#define RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS true
+#endif
+
 namespace dxvk {
 
   D3D11Buffer::D3D11Buffer(
@@ -450,9 +490,11 @@ namespace dxvk {
         // ~8.7 MB/s for 17.6 ms/frame. See RTX_D3D11_CACHED_DYNAMIC_VERTEX_BUFFERS
         // at the top of this file for the measurement and the (larger) trade.
         //
-        // CONSTANT buffers keep write-combining and that half still stands: the
-        // cbuffer readers copy on the frame thread at capture time rather than
-        // reading back per draw.
+        // CONSTANT buffers kept write-combining on the reasoning that the
+        // cbuffer readers copy at capture time rather than reading back per draw.
+        // REFUTED 2026-09-13: the capture copy is a per-draw readback, measured at
+        // 1.76 ms/frame on the pole thread. See
+        // RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS at the top of this file.
         if (RTX_D3D11_CACHED_DYNAMIC_INDEX_BUFFERS
          && (m_desc.BindFlags & D3D11_BIND_INDEX_BUFFER)) {
           memoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -467,6 +509,12 @@ namespace dxvk {
 
         if (RTX_D3D11_CACHED_DYNAMIC_VERTEX_BUFFERS
          && (m_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER)) {
+          memoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+          memoryFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        }
+
+        if (RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS
+         && (m_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
           memoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
           memoryFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         }

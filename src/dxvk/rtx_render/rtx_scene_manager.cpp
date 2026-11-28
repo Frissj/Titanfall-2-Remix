@@ -3568,6 +3568,9 @@ namespace dxvk {
   }
 
   void SceneManager::syncLinkedInstances(BlasEntry* pBlas) {
+    // [GpuScene] slice 8b: these instances are rewritten without a stamp, so
+    // tell the surface pack its predictor may not vouch for them.
+    ++pBlas->surfaceInputGen;
     for (RtInstance* inst : pBlas->getLinkedInstances()) {
       inst->syncBufferIndicesFromBlas();
     }
@@ -6290,6 +6293,38 @@ namespace dxvk {
       }
     }
 
+    // NV-DXVK slice 7c: THE THREE GATES, counted rather than assumed (I8).
+    //   get   DrawCallCache::get calls (every sharded item) against distinct
+    //         BLAS entries (liveShards)
+    //   mat   determineMaterialData calls (sharded + ignored) against distinct
+    //         legacy material hashes -- the whole input of that function
+    //   inst  instance resolutions (every produced placement) against distinct
+    //         instances
+    // A ratio of 1 means the draw is no longer the downstream unit of that
+    // stage; above 1 is the dedup 7c exists to do, sized. Taken after the tail
+    // so info.instances is complete.
+    uint32_t g7MatDistinct = 0u, g7InstRes = 0u, g7InstDistinct = 0u;
+    {
+      static thread_local std::unordered_set<XXH64_hash_t> sG7Mat;
+      static thread_local std::unordered_set<const RtInstance*> sG7Inst;
+      sG7Mat.clear();
+      sG7Inst.clear();
+      for (const ShardedDrawBatchItem& it : batch) {
+        if (it.info->route != ShardedDrawInfo::Route::kSharded) {
+          continue;
+        }
+        sG7Mat.insert(it.dcs->getMaterialData().getHash());
+        for (const RtInstance* inst : it.info->instances) {
+          if (inst != nullptr) {
+            ++g7InstRes;
+            sG7Inst.insert(inst);
+          }
+        }
+      }
+      g7MatDistinct = static_cast<uint32_t>(sG7Mat.size());
+      g7InstDistinct = static_cast<uint32_t>(sG7Inst.size());
+    }
+
     // ---- [Shard2b] heartbeat (3s window) ---------------------------------
     {
       const auto t2b1 = std::chrono::steady_clock::now();
@@ -6324,8 +6359,10 @@ namespace dxvk {
       static thread_local uint64_t sGeomBy[9] = {};
       static thread_local int64_t sPreMatServNs = 0, sPreGetServNs = 0;
       static thread_local int64_t sItemNsAll = 0, sItemNsServ = 0;
+      static thread_local uint64_t sG7MatDistinct = 0, sG7InstRes = 0, sG7InstDistinct = 0;
       if (!sInit) { sLast = t2b0; sInit = true; }
       ++sFrames;
+      sG7MatDistinct += g7MatDistinct; sG7InstRes += g7InstRes; sG7InstDistinct += g7InstDistinct;
       sServeCand += nServeCand; sServableN += nServable; sServed += nServed; sServePose += nServePose;
       for (uint32_t m = 0; m < kVerdicts; ++m) { sServeMiss[m] += nServeMiss[m]; }
       for (uint32_t b = 0; b < 8u; ++b) { sUnsafeWhy[b] += nUnsafeWhy[b]; }
@@ -6379,7 +6416,10 @@ namespace dxvk {
           " parUs=", sParNs / 1000 / fr,
           " tailUs=", sTailNs / 1000 / fr,
           " graph{disp=", sGraphDisp / uint64_t(fr), " inline=", sGraphInline / uint64_t(fr),
-          " threw=", sGraphThrew, " stale=", sGraphStale, "}"));
+          " threw=", sGraphThrew, " stale=", sGraphStale, "}",
+          " gate7c{get=", sSharded / fr, "/", sShardCnt / fr,
+          " mat=", (sSharded + sIgnored) / fr, "/", sG7MatDistinct / uint64_t(fr),
+          " inst=", sG7InstRes / uint64_t(fr), "/", sG7InstDistinct / uint64_t(fr), "}"));
 
         // WHY the legacy draws are legacy. terrain is permanent (it records GPU
         // work); sky is the four-way over-approximation and the one worth
@@ -6513,6 +6553,7 @@ namespace dxvk {
 
         sLast = t2b1;
         sFrames = sSharded = sLegacy = sIgnored = sDeferred = sShardCnt = sBundleCnt = 0;
+        sG7MatDistinct = sG7InstRes = sG7InstDistinct = 0;
         sPreNs = sParNs = sTailNs = 0;
         sGraphDisp = sGraphInline = sGraphThrew = sGraphStale = 0;
         sLgAdmit = sLgFut = sLgFinal = sLgSky = sLgTerrain = sLgCam = sLgGeom = sLgRepl = 0;
@@ -8105,6 +8146,7 @@ namespace dxvk {
     const AccelManager::MergedBlasStats& mb = m_accelManager.getMergedBlasStats();
     const DeltaUploadTable::Stats& id = m_accelManager.getInstanceDelta().stats();
     const AccelManager::TlasRefitStats& tr = m_accelManager.getTlasRefitStats();
+    const AccelManager::SurfacePackStats& sp = m_accelManager.getSurfacePackStats();
 
     auto perFrame = [](uint64_t v, uint32_t frames) -> uint64_t {
       return frames != 0u ? v / frames : 0u;
@@ -8126,7 +8168,17 @@ namespace dxvk {
       " runs{kept=", perFrame(ss.kept, sd.frames), " new=", ss.created, " moved=", ss.moved,
       " resized=", ss.resized, " freed=", ss.freed, " rekey=", ss.rekeyed,
       " overflow=", ss.overflow, " compact=", ss.compactions, "}",
-      table("surf", sd), table("mat", md), table("xform", td), table("ext", ed), table("vol", vd),
+      table("surf", sd),
+      // Slice 8b: pred = slots proven unchanged, kept = not packed. Under
+      // verify kept is 0 and every frame is scored; fail and rows are
+      // CUMULATIVE and must read 0 across a sweep before verify goes off.
+      " pack{pred=", perFrame(sp.predicted, sp.frames), " kept=", perFrame(sd.kept, sd.frames),
+      " scored=", sp.scored, " fail=", sp.skipFail,
+      " rows=0x", std::hex, sp.failRows, std::dec, " q=", (sp.quarantined ? 1 : 0), "}",
+      table("mat", md),
+      " matPack{pred=", perFrame(m_matPack.predicted, md.frames), " kept=", perFrame(m_matPack.kept, md.frames),
+      " fail=", m_matPack.skipFail, " q=", (m_matPack.quarantined ? 1 : 0), "}",
+      table("xform", td), table("ext", ed), table("vol", vd),
       table("inst", id),
       " tlas{refit=", tr.refit, " build=", tr.build,
       " why{cadence=", tr.whyCadence, " topo=", tr.whyTopology, " realloc=", tr.whyRealloc, "}}",
@@ -8141,6 +8193,8 @@ namespace dxvk {
       "  <- held scene: surf up << full, runs{new moved}~0, bktBlas{pin=szHit=n new=0}; struct=0 and rbFail=0 before verify goes off"));
 
     m_accelManager.resetGpuSceneStats();
+    m_matPack.predicted = 0u;
+    m_matPack.kept = 0u;
     m_surfaceMaterialDelta.resetStats();
     m_surfaceMaterialExtensionDelta.resetStats();
     m_volumeMaterialDelta.resetStats();
@@ -8578,6 +8632,41 @@ namespace dxvk {
 
         const auto& ordered = m_accelManager.getOrderedInstances();
         const auto& materialTable = m_surfaceMaterialCache.getObjectTable();
+
+        // NV-DXVK [GpuScene] slice 8b: THE CHANGED-SLOT PREDICTOR, material
+        // half. A slot's bytes are RtSurfaceMaterial::writeGPUData(entry, slot)
+        // where the entry is materialTable[surfaceMaterialIndex]. The entry's
+        // content is fixed while its cache generation is (track/free/clear
+        // move it), the slot index is the loop index, and the only other
+        // inputs are the five global hacks rtx_materials.h reads -- folded into
+        // one epoch here. Equal index + generation + epoch proves equal bytes,
+        // whoever owns the slot, so no instance stamp is involved. In-place
+        // writes through the cache's mutable accessors are the one thing the
+        // generation cannot see, which is what the score is for.
+        //
+        // Same discipline as the surface table: scored every frame under
+        // rtx.gpuScene.verify, kept otherwise with a full scored pack every
+        // 64th frame, and any fail quarantines it for the session.
+        uint64_t matEpoch = 0x9E3779B97F4A7C15ull;
+        {
+          const float g[5] = {
+            dxvk::getEmissiveIntensity(), dxvk::getDisplacementFactor(),
+            dxvk::getDisplacementInFactor(), dxvk::getDisplacementOutFactor(),
+            dxvk::getEnableDiffuseLayerOverrideHack() ? 1.0f : 0.0f };
+          matEpoch = XXH64(g, sizeof(g), matEpoch);
+        }
+        const bool matEpochSame = (matEpoch == m_matGlobalsEpoch);
+        m_matGlobalsEpoch = matEpoch;
+        const bool matVerifyOn = RtxOptions::GpuScene::verify();
+        const bool matSample = ((++m_matPackFrame) % 64u) == 0u;
+        const bool matPredictOn = !m_matPack.quarantined && matEpochSame;
+        const bool matSkipArmed = matPredictOn && !matVerifyOn && !matSample;
+        const bool matScoring = matPredictOn && (matVerifyOn || matSample);
+        if (m_matSlotInputs.size() < surfaceCount) {
+          m_matSlotInputs.resize(surfaceCount);
+        }
+        uint32_t matFail = 0u, matFirstFail = ~0u;
+
         for (uint32_t surfaceIndex = 0; surfaceIndex < surfaceCount; ++surfaceIndex) {
           const RtInstance* pInstance = ordered[surfaceIndex];
           if (pInstance == nullptr) {
@@ -8593,10 +8682,47 @@ namespace dxvk {
             continue;
           }
           assert(surf.surfaceMaterialIndex < materialTable.size());
+          MaterialSlotInputs& in = m_matSlotInputs[surfaceIndex];
+          const uint32_t matGen = m_surfaceMaterialCache.getGeneration(surf.surfaceMaterialIndex);
+          const bool unchanged = matPredictOn
+              && m_surfaceMaterialDelta.vouches(surfaceIndex)
+              && in.matIndex == surf.surfaceMaterialIndex
+              && in.matGen == matGen;
+          if (unchanged) {
+            ++m_matPack.predicted;
+          }
+          if (unchanged && matSkipArmed) {
+            m_surfaceMaterialDelta.keep(surfaceIndex);
+            ++m_matPack.kept;
+            continue;
+          }
           std::size_t dataOffset = 0;
           materialTable[surf.surfaceMaterialIndex].writeGPUData(m_surfaceMaterialDelta.scratch(), dataOffset, surfaceIndex);
           assert(dataOffset == kSurfaceMaterialGPUSize);
+          if (unchanged && matScoring
+              && std::memcmp(m_surfaceMaterialDelta.mirrorAt(surfaceIndex),
+                             m_surfaceMaterialDelta.scratch(), kSurfaceMaterialGPUSize) != 0) {
+            if (matFail == 0u) {
+              matFirstFail = surfaceIndex;
+            }
+            ++matFail;
+          }
           m_surfaceMaterialDelta.commit(surfaceIndex);
+          in.matIndex = surf.surfaceMaterialIndex;
+          in.matGen = matGen;
+        }
+
+        if (matFail != 0u) {
+          m_matPack.skipFail += matFail;
+          m_matPack.quarantined = true;
+          Logger::warn(str::format(
+            "[GpuScene] SKIP-FAIL table=material f=", m_device->getCurrentFrameId(),
+            " slots=", matFail, "/", surfaceCount,
+            " first{slot=", matFirstFail,
+            " matIndex=", m_matSlotInputs[matFirstFail].matIndex, "}",
+            " verify=", (matVerifyOn ? 1 : 0),
+            "  <- a material entry changed in place without a cache generation; changed-slot"
+            " packing is quarantined for the session"));
         }
 
         if (hasStartInMedium) {

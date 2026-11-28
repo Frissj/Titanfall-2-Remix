@@ -266,15 +266,18 @@ namespace dxvk {
     m_stats.fullBytes += bytes;
   }
 
-  void DeltaUploadTable::commit(uint32_t index, bool gpuRewritesAfter) {
+  bool DeltaUploadTable::commit(uint32_t index, bool gpuRewritesAfter) {
     assert(index < m_count);
     uint8_t* dst = m_mirror.data() + size_t(index) * m_elementSize;
     ++m_stats.elements;
+    bool dirty = false;
     if (!m_valid[index] || std::memcmp(dst, m_scratch.data(), m_elementSize) != 0) {
       std::memcpy(dst, m_scratch.data(), m_elementSize);
       m_dirty.push_back(index);
+      dirty = true;
     }
     m_valid[index] = gpuRewritesAfter ? uint8_t(0) : uint8_t(1);
+    return dirty;
   }
 
   void DeltaUploadTable::invalidateAll() {

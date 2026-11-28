@@ -66,6 +66,7 @@ public:
   void clear() {
     m_freeBuffers = {};
     m_objects.clear();
+    m_generation.clear();
     m_bufferMap.clear();
     ++m_clearCount;
   }
@@ -81,7 +82,9 @@ public:
       } else {
         idx = m_objects.size();
         m_objects.push_back(objectToCache);
+        m_generation.push_back(0u);
       }
+      m_generation[idx] = ++m_generationCounter;
       m_bufferMap.insert({ objectToCache, idx });
       ++m_insertCount;
     }
@@ -101,6 +104,7 @@ public:
     auto iter = m_bufferMap.find(buf);
     if (iter != m_bufferMap.end()) {
       m_objects.at(iter->second) = T();
+      m_generation[iter->second] = ++m_generationCounter;
       m_freeBuffers.push(iter->second);
       m_bufferMap.erase(iter);
       ++m_freeCount;
@@ -130,13 +134,23 @@ public:
   uint64_t getClearCount() const { return m_clearCount; }
 
   T& at(const uint32_t i) { return m_objects[i]; }
-  
+
   const std::vector<T>& getObjectTable() const { return m_objects; }
   std::vector<T>& getObjectTable() { return m_objects; }
+
+  // NV-DXVK [GpuScene] slice 8b: which content index i holds. Changes whenever
+  // track() fills or free() empties the index, and never repeats -- the counter
+  // survives clear() -- so an equal value proves the same object without a
+  // compare. Content written in place through at()/getObjectTable() is NOT
+  // seen; a consumer relying on this must score it (see the surface-material
+  // pack in SceneManager::prepareSceneData).
+  uint32_t getGeneration(const uint32_t i) const { return i < m_generation.size() ? m_generation[i] : 0u; }
 
 private:
   std::queue<uint32_t> m_freeBuffers;
   std::vector<T> m_objects;
+  std::vector<uint32_t> m_generation;
+  uint32_t m_generationCounter = 0;
   std::unordered_map<T, uint32_t, HashFn, KeyEqual> m_bufferMap;
 
   // NV-DXVK [MatChurn]: see getInsertCount(). Plain integers, not atomics -

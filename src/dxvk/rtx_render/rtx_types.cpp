@@ -329,7 +329,14 @@ namespace dxvk {
       // here — that function is dead code in this branch (zero call
       // sites) and re-enabling it would change runtime semantics, not
       // just diagnostics. We surface the existing state instead.
-      {
+      //
+      // NV-DXVK [perf] slice 0 (2026-09-13): gated on rtx.logGeomDiag with the
+      // rest of the [SpawnGeomDiag] family. Ungated it took a process-global
+      // mutex, an unordered_set insert and a texture image hash on EVERY
+      // finalize, forever, to decide whether to print a one-shot line -- and
+      // since slice 6 finalize runs in the flush pre-pass on the frame thread,
+      // the pole. Same defect class as the merged DrawOut probe.
+      if (RtxOptions::logGeomDiag()) {
         const uint64_t textureHash = static_cast<uint64_t>(
           getMaterialData().getColorTexture().getImageHash());
         const uint64_t vsHi = static_cast<uint64_t>(

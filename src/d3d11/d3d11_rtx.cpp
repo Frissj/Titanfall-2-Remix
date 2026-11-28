@@ -16786,6 +16786,17 @@ namespace dxvk {
   // the tree's 1192-2333 ns/64 B figure and catch a mis-scaled window.
   static thread_local int64_t  s_perfDrawSnapWcAccNs    = 0, s_perfDrawSnapWcMaxNs    = 0;
   static thread_local uint32_t s_perfDrawSnapWcN        = 0;
+  // NV-DXVK [DrawSnapSrc] 2026-09-13: THE SAME FILL, BILLED TO ITS SOURCE.
+  //
+  // RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS moved DYNAMIC cbuffers to cached
+  // system memory and the 20:47 run read drawSnapWcNs/N at 4.4-5.5 us per fill,
+  // unchanged -- its own falsifier. Two readings are possible and they want
+  // different fixes: the hot cbuffers are not DYNAMIC (DEFAULT +
+  // UpdateSubresource stays DEVICE_LOCAL|HOST_VISIBLE), or they ARE in cached
+  // memory and the memory type was never the cost. Index: [usage][cached],
+  // usage 0 DEFAULT, 1 DYNAMIC, 2 other. Read on [DrawSnapSrc].
+  static thread_local uint64_t s_drawSnapSrcN[3][2]  = {};
+  static thread_local int64_t  s_drawSnapSrcNs[3][2] = {};
   // NV-DXVK [perf] 2026-08-14: SPLIT THE 4.55 ms THE WC TIMER LEFT BEHIND.
   //
   // The 03:00 capture killed sec 4: of the 5.01 ms/frame span copy, write-
@@ -38110,6 +38121,15 @@ namespace dxvk {
             s_perfDrawSnapWcAccNs += dWcNs;
             ++s_perfDrawSnapWcN;
             if (dWcNs > s_perfDrawSnapWcMaxNs) s_perfDrawSnapWcMaxNs = dWcNs;
+            {
+              const D3D11_USAGE srcUsage = b.buffer->Desc()->Usage;
+              const uint32_t u = (srcUsage == D3D11_USAGE_DEFAULT) ? 0u
+                               : (srcUsage == D3D11_USAGE_DYNAMIC) ? 1u : 2u;
+              const uint32_t c = (b.buffer->GetBuffer()->memFlags()
+                                  & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u;
+              ++s_drawSnapSrcN[u][c];
+              s_drawSnapSrcNs[u][c] += dWcNs;
+            }
             w.buf = b.buffer.ptr();
             w.lo  = lo;
             w.len = want;
@@ -72441,8 +72461,26 @@ namespace dxvk {
     // or sub-view draw. Same bytes either way.
     memcpyFromWC(cap.cb2Snapshot, p + base, snapBytes);
 
-    // Decode the matrix and origin for direct CPU use.
-    const float* fpMat = reinterpret_cast<const float*>(p + base + matLoc->offset);
+    // Decode the matrix and origin for direct CPU use -- OUT OF THE SNAPSHOT.
+    //
+    // NV-DXVK [perf/SkyProbeDecode] 2026-09-13: this used to decode straight
+    // from `p`, the mapped slice, right after copying the same bytes out of it:
+    // the isfinite loop, the transpose and the origin read are ~38 scalar loads
+    // of uncached memory, each its own bus transaction. [Perf.SubmitDraw.acc]
+    // skyProbe_ns read 1.04 ms/frame on the frame thread against ~8 captures a
+    // frame ([SkyProbe.capture] n=), i.e. ~130 us per capture for a 576 B copy
+    // that should cost a few. The fallback keeps the old reach for a field the
+    // snapshot cap cut off, and takes it with one streaming copy instead.
+    // Verify: skyProbe_ns should fall to ~0.1 ms/frame or less.
+    float fpMat[16];
+    float fpOrg[3];
+    if (matLoc->offset + 64 <= snapBytes && orgLoc->offset + 12 <= snapBytes) {
+      std::memcpy(fpMat, cap.cb2Snapshot + matLoc->offset, sizeof(fpMat));
+      std::memcpy(fpOrg, cap.cb2Snapshot + orgLoc->offset, sizeof(fpOrg));
+    } else {
+      memcpyFromWC(fpMat, p + base + matLoc->offset, sizeof(fpMat));
+      memcpyFromWC(fpOrg, p + base + orgLoc->offset, sizeof(fpOrg));
+    }
     for (int i = 0; i < 16; ++i) {
       if (!std::isfinite(fpMat[i])) return false;
     }
@@ -72456,7 +72494,6 @@ namespace dxvk {
     }
     cap.capturedViewProj = m;
 
-    const float* fpOrg = reinterpret_cast<const float*>(p + base + orgLoc->offset);
     if (!std::isfinite(fpOrg[0]) || !std::isfinite(fpOrg[1]) || !std::isfinite(fpOrg[2])) {
       return false;
     }
@@ -82080,6 +82117,22 @@ namespace dxvk {
                                  " gateBReached=", s_gateBReached,
                                  " gateBRejects=", s_gateBRejects,
                                  " gateBRealGeoRejects=", s_gateBRealGeoRejects));
+        // NV-DXVK [DrawSnapSrc]: see the accumulator declaration. n = fills,
+        // ns = mean ns per fill, per (usage, host-cached) class.
+        {
+          auto cls = [](uint32_t u, uint32_t c) {
+            const uint64_t n = s_drawSnapSrcN[u][c];
+            return str::format(n, "/", n ? uint64_t(s_drawSnapSrcNs[u][c]) / n : 0ull, "ns");
+          };
+          Logger::info(str::format("[DrawSnapSrc] fills by source:",
+                                   " default{wc=", cls(0, 0), " cached=", cls(0, 1), "}",
+                                   " dynamic{wc=", cls(1, 0), " cached=", cls(1, 1), "}",
+                                   " other{wc=", cls(2, 0), " cached=", cls(2, 1), "}",
+                                   "  <- dynamic{cached} slow = the memory type is not the cost;"
+                                   " default{wc} heavy = the hot cbuffers are DEFAULT"));
+          for (auto& row : s_drawSnapSrcN)  { row[0] = 0; row[1] = 0; }
+          for (auto& row : s_drawSnapSrcNs) { row[0] = 0; row[1] = 0; }
+        }
 
         // NV-DXVK [perf/Tier0]: per-thread SubmitDraw census. One [Perf.SdThreads]
         // line listing every thread that called SubmitDraw this window with its

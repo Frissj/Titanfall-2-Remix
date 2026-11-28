@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <vector>
 #include <unordered_map>
@@ -141,11 +142,20 @@ namespace dxvk {
     // after this frame the mirror no longer vouches for it. The PointInstancer
     // template is the case: the culling shader writes its instance-0 transform
     // back over it, computed in GPU float, which is not bit-equal to the CPU's.
-    void commit(uint32_t index, bool gpuRewritesAfter = false);
+    // Returns true when the element's bytes differed (it will be uploaded).
+    bool commit(uint32_t index, bool gpuRewritesAfter = false);
 
     // A GPU pass owns this element; the CPU does not write it and the mirror
     // stops vouching for it (PointInstancer duplicate slots).
     void gpuOwned(uint32_t index) { if (index < m_valid.size()) m_valid[index] = 0; }
+
+    // Slice 8b. Whether the device buffer holds exactly the mirror's bytes for
+    // this element, and those bytes. A caller that can PROVE an element's
+    // inputs are unchanged may keep() it instead of packing and committing:
+    // the mirror goes on vouching and nothing is sent.
+    bool vouches(uint32_t index) const { return index < m_count && m_valid[index] != 0; }
+    const uint8_t* mirrorAt(uint32_t index) const { return m_mirror.data() + size_t(index) * m_elementSize; }
+    void keep(uint32_t index) { assert(vouches(index)); ++m_stats.kept; }
 
     // Forget everything the mirror vouches for (scene clear).
     void invalidateAll();
@@ -165,6 +175,7 @@ namespace dxvk {
     struct Stats {
       uint32_t frames = 0;
       uint64_t elements = 0;      // live elements packed
+      uint64_t kept = 0;          // live elements proven unchanged and NOT packed (slice 8b)
       uint64_t changed = 0;       // elements whose bytes differed (uploaded)
       uint64_t regions = 0;       // copy regions after coalescing
       uint64_t uploadBytes = 0;   // bytes actually transferred
