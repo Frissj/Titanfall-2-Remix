@@ -161,7 +161,12 @@ namespace dxvk {
     Future<ResultType> capture(LambdaType&& lambda) {
       if constexpr (sizeof(LambdaType) > sizeof(lambdaStorage)) {
         char(*__type_size)[sizeof(LambdaType)] = 1;
+#if _MSC_VER < 1900 || _MSC_VER > 1938
+        // Note: this static assert may fire for no reason on MSVC2022 <= v19.38.xxxxx.
+        // It is safe to remove since the compilation will be stopped anyway
+        // by the diagnostic type size line above.
         static_assert(false, "Task object storage space overrun!");
+#endif
       }
 
       // Create lambda in-place
@@ -428,13 +433,20 @@ namespace dxvk {
     }
 
     // Schedule a task to be executed by the thread pool
-    template <uint8_t Affinity = 0xFF, typename F, typename R = std::invoke_result_t<std::decay_t<F>>>
+    template <uint16_t Affinity = 0xFFFF, typename F, typename R = std::invoke_result_t<std::decay_t<F>>>
     Future<R> Schedule(F&& f) {
-      // Is the affinity mask valid?
-      const uint8_t affinityMask = std::min(popcnt_uint8(Affinity), m_numThread);
+      uint32_t thread;
 
-      // Schedule work on the appropriate thread
-      const uint32_t thread = fast::findNthBit(Affinity, (uint8_t) (m_schedulerIndex++ % affinityMask));
+      if constexpr (Affinity == 0xFFFF) {
+        thread = m_schedulerIndex++ % m_numThread;
+      } else {
+        // Is the affinity mask valid?
+        const uint8_t affinityMask = std::min<uint8_t>(__popcnt16(Affinity), m_numThread);
+
+        // Schedule work on the appropriate thread
+        thread = fast::findNthBit(Affinity, (uint16_t) (m_schedulerIndex++ % affinityMask));
+      }
+
       assert(thread < m_numThread);
 
       // Atomic queue is SPSC, so we don't need to take a lock here
@@ -500,6 +512,14 @@ namespace dxvk {
     // into this many contiguous ranges so scheduling is O(threads), not O(draws).
     uint8_t numThreads() const { return m_numThread; }
 
+    uint32_t numTasksApprox() const {
+      return m_numTasks;
+    }
+
+    bool isFullApprox() const {
+      return static_cast<uint32_t>(NumTasksPerThread * m_numThread) == numTasksApprox();
+    }
+
   private:
     void processWork(const uint32_t workerId) {
       while (true) {
@@ -564,6 +584,12 @@ namespace dxvk {
 
     // True if front pop, False if back pop
     bool executeTask(const uint32_t workerId) {
+      // Idle workers poll the queues without the lock, so polling writes no shared cache line.
+      // The check is a hint: the pop under the lock still decides, and a task pushed meanwhile is found on a later poll.
+      if (m_workerTasks[workerId]->isEmpty()) {
+        return false;
+      }
+
       TaskId taskId;
       {
         // Since we're using an SPSC queue, we must take a lock when
@@ -589,14 +615,16 @@ namespace dxvk {
     }
 
     std::unique_ptr<Task[]> m_tasks;
-    std::atomic<TaskId> m_taskId = 0;
+    // Written by the scheduling thread for every task, so kept off the cache lines the workers poll.
+    alignas(CACHE_LINE_SIZE) std::atomic<TaskId> m_taskId = 0;
     uint32_t m_taskCount;
 
     // Add the task to the queue and notify a worker thread
     //  just distribute evenly to all threads for some mask denoted by Affinity.
     size_t m_schedulerIndex = 0;
 
-    uint8_t m_numThread;
+    // Read by the workers on every poll.
+    alignas(CACHE_LINE_SIZE) uint8_t m_numThread;
 
     std::atomic<bool> m_stopWork = false;
 
@@ -633,7 +661,7 @@ namespace dxvk {
     struct alignas(64) PaddedSpinlock { sync::Spinlock lock; };
     std::unique_ptr<PaddedSpinlock[]> m_queueMutex;
 
-    std::vector<std::thread> m_workerThreads;
+    alignas(CACHE_LINE_SIZE) std::vector<std::thread> m_workerThreads;
 
     // We expect high volume of potentially small tasks via "Schedule" per-
     //  frame, and require extremely low overhead to hit the 100's of FPS.
@@ -641,7 +669,8 @@ namespace dxvk {
     //  1. Non-circular queue incurs allocation overhead thats unacceptable
     //  2. Use of mutex, and CVs, incur overhead thats unacceptable
     std::vector<QueuePtr> m_workerTasks;
-    std::atomic_uint32_t m_numTasks;
+    // Written for every task by the scheduling thread and the workers.
+    alignas(CACHE_LINE_SIZE) std::atomic_uint32_t m_numTasks;
   };
 
 }

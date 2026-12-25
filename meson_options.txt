@@ -21,11 +21,14 @@
 #############################################################################
 
 option('enable_tests', type : 'boolean', value : false)
+option('camera_gpu_tests', type : 'boolean', value : false, description : 'Run camera transport Vulkan tests (requires slangpy and numpy in the build Python environment)')
+option('particle_distribution_gpu_tests', type : 'boolean', value : false, description: 'Run particle distribution regressions on a Vulkan GPU')
 option('enable_dxgi',  type : 'boolean', value : true,  description: 'Build DXGI - REQUIRED for games that call IDXGIFactory::CreateSwapChain directly on a Remix device (e.g. Titanfall 2 / Source engine). Without this, d3d11.dll is wired to Microsoft system dxgi.dll which cannot create a swap chain for a Vulkan-backed device and the caller null-derefs the output pointer.')
 option('enable_d3d11', type : 'boolean', value : true, description: 'Build D3D11')
 option('build_id',     type : 'boolean', value : false)
 
 option('enable_tracy',  type : 'boolean', value : false, description: 'Enable Tracy profiler support')
+option('enable_shader_debug_info', type : 'boolean', value : false, description : 'Compile shaders with full debug info for profilers and load them from disk at runtime')
 
 option('tracy_on_demand', type : 'boolean', value : false, description : 'On-demand profiling')
 option('tracy_callstack', type : 'boolean', value : false, description : 'Enfore callstack collection for tracy regions')
@@ -54,3 +57,10 @@ option('remixsdk_local', type: 'string', value: '', description: 'Path to the lo
 option('download_apics', type : 'boolean', value : true, description : 'Download APICs for testing')
 
 option('remix_sentry_environment', type : 'string', value : '', description : 'Sentry environment tag baked in at compile time (e.g. github-production, gitlab-production). When empty or not set, the C++ code uses "development". CI should pass -Dremix_sentry_environment=$env:BUILD_SENTRY_ENVIRONMENT.')
+
+option('remix_with_shim', type : 'boolean', value : false, description : 'Enable d3d9 shim build for Windows-on-Arm. The Remix implementation will be named d3d9_x64.dll and d3d9_a64ec.dll and the d3d9.dll shim will pick the best suitable implementation for the target machine.')
+
+option('package_shaders', type : 'boolean', value : true, description : 'Keep shaders in a package instead of embedding them into the binary. Has no effect in debug builds.')
+option('minify_shaders', type : 'combo', choices : ['off', 'basic', 'full'], value : 'basic', description : 'Run spirv-opt to minify shaders. off: do not minify, basic: run basic stripping and ids optimization, full: run full minification. Has no effect in debug builds.')
+option('embed_shader_package', type : 'boolean', value : true, description : 'Embed the shader package into the d3d9 DLL as a Win32 resource instead of shipping it as a separate file. Requires package_shaders.')
+option('compress_packaged_shaders', type : 'boolean', value : true, description : 'Compress packaged shaders.')

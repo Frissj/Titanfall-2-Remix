@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2022-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -25,6 +25,17 @@
 
 #include "rtx/utility/shader_types.slangh"
 
+#include "rtxdi/RtxdiParameters.h"
+
+layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_SKY_ATTENUATION_OUTPUT)
+RWTexture2D<uint> PrimarySkyAttenuation;
+
+// Radiance and attenuation of the transparent surfaces in front of the first opaque surface
+layout(rgba16f, binding = GBUFFER_BINDING_PRIMARY_FOREGROUND_RADIANCE_OUTPUT)
+RWTexture2D<float4> PrimaryForegroundRadiance;
+layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_FOREGROUND_ATTENUATION_OUTPUT)
+RWTexture2D<uint> PrimaryForegroundAttenuation;
+
 // Inputs
 
 layout(binding = GBUFFER_BINDING_LINEAR_WRAP_SAMPLER)
@@ -39,8 +50,39 @@ Sampler3D<float2> VolumeFilteredRadianceCoCg;
 layout(binding = GBUFFER_BINDING_SKYMATTE)
 Sampler2D<float3> SkyMatte;
 
+#ifdef WATER_SIM_SAMPLE
+layout(binding = GBUFFER_BINDING_WATER_SIM_HEIGHT)
+Sampler2D<float4> WaterSimHeight;
+#endif
+
 layout(binding = GBUFFER_BINDING_SKYPROBE)
 SamplerCube<float3> SkyProbe;
+
+layout(binding = GBUFFER_BINDING_BINDING_SHARC_HASH_ENTRIES_INPUT_OUTPUT)
+RWStructuredBuffer<uint64_t> SharcHashEntriesBuffer;
+
+layout(binding = GBUFFER_BINDING_BINDING_SHARC_ACCUMULATION_INPUT_OUTPUT)
+RWStructuredBuffer<SharcAccumulationData> SharcAccumulationBuffer;
+
+layout(binding = GBUFFER_BINDING_BINDING_SHARC_RESOLVED_INPUT_OUTPUT)
+RWStructuredBuffer<SharcPackedData> SharcResolvedBuffer;
+
+// Maps a pixel to its slot in the compacted GBuffer. See loadGBufferStoreCoordinate.
+// The texture is bound null when sparse rendering is inactive and is only read while sparse rendering is active.
+layout(binding = GBUFFER_BINDING_COMPACTED_PIXEL_INDICES_INPUT)
+Texture2D<uint16_t> CompactedPixelIndices;
+
+// Holds the query pixel that each radiance cache update cell selected.
+// The sentinel value means that the cell selected none.
+layout(binding = GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_QUERY_RESERVOIR_INPUT)
+Texture2D<uint> RadianceCacheUpdateQueryReservoir;
+
+layout(binding = GBUFFER_BINDING_TILE_ACTIVE_COUNTS_INPUT)
+Texture2D<uint2> TileActiveCounts;
+
+// The disocclusion test reads this in Importance mode. It is bound null outside it.
+layout(binding = GBUFFER_BINDING_SPARSE_PREVIOUS_LINEAR_VIEW_Z_INPUT)
+Texture2D<float> SparsePreviousLinearViewZ;
 
 // Shared Outputs (Combined/Stochastic)
 // Note: Most of these buffers are stochastic, meaning one of the two mutually exclusive
@@ -80,6 +122,8 @@ RWTexture2D<uint> PrimaryWorldShadingNormal;
 layout(r8, binding = GBUFFER_BINDING_PRIMARY_PERCEPTUAL_ROUGHNESS_OUTPUT)
 RWTexture2D<float> PrimaryPerceptualRoughness;
 
+// Temporarily holds a PSR pixel's continuation hit distance with the compacted GBuffer.
+// See geometryResolverStorePSRContinuation.
 layout(r32f, binding = GBUFFER_BINDING_PRIMARY_LINEAR_VIEW_Z_OUTPUT)
 RWTexture2D<float> PrimaryLinearViewZ;
 
@@ -172,6 +216,8 @@ RWTexture2D<uint> PrimarySurfaceFlags;
 layout(r16f, binding = GBUFFER_BINDING_PRIMARY_DISOCCLUSION_THRESHOLD_MIX_OUTPUT)
 RWTexture2D<float> PrimaryDisocclusionThresholdMix;
 
+// Temporarily holds a PSR pixel's continuation cone radius with the compacted GBuffer.
+// See geometryResolverStorePSRContinuation.
 layout(r32f, binding = GBUFFER_BINDING_PRIMARY_DEPTH_OUTPUT)
 RWTexture2D<float> PrimaryDepth;
 
@@ -181,8 +227,14 @@ RWTexture2D<float> SharedBiasCurrentColorMask;
 layout(rgba32ui, binding = GBUFFER_BINDING_ALPHA_BLEND_GBUFFER_OUTPUT)
 RWTexture2D<uint4> AlphaBlendGBuffer;
 
+[[vk::binding(GBUFFER_BINDING_DLSS_NR_CONTROL_MASK_OUTPUT)]]
+RWTexture2D<float4> DlssNrControlMask;
+
 layout(rg32f, binding = GBUFFER_BINDING_SHARED_TEXTURE_COORD_OUTPUT)
 RWTexture2D<float2> SharedTextureCoord;
+
+layout(rgba16f, binding = GBUFFER_BINDING_SHARED_TEXTURE_COORD_BOUNDS_OUTPUT)
+RWTexture2D<float4> SharedTextureCoordBounds;
 
 layout(r32ui, binding = GBUFFER_BINDING_SHARED_SURFACE_INDEX_OUTPUT)
 RWTexture2D<uint> SharedSurfaceIndex;
@@ -195,6 +247,39 @@ RWTexture2D<float4> PrimaryWorldShadingNormalDLSSRR;
 
 layout(rg16f, binding = GBUFFER_BINDING_PRIMARY_SCREEN_SPACE_MOTION_DLSSRR_OUTPUT)
 RWTexture2D<float2> PrimaryScreenSpaceMotionVectorDLSSRR;
+
+// Holds the flags of every pixel under sparse rendering,
+// for the passes that read them by pixel rather than by compacted slot.
+layout(r16ui, binding = GBUFFER_BINDING_SHARED_FLAGS_DENSE_OUTPUT)
+RWTexture2D<uint16_t> SharedFlagsDense;
+
+layout(rgb10_a2, binding = GBUFFER_BINDING_PRIMARY_ALBEDO_DLSSRR_OUTPUT)
+RWTexture2D<float4> PrimaryAlbedoDLSSRR;
+
+layout(rgb10_a2, binding = GBUFFER_BINDING_PRIMARY_SPECULAR_ALBEDO_DLSSRR_OUTPUT)
+RWTexture2D<float4> PrimarySpecularAlbedoDLSSRR;
+
+layout(rgba32f, binding = GBUFFER_BINDING_PRIMARY_WORLD_POSITION_COMPACTED_OUTPUT)
+RWTexture2D<float4> PrimaryWorldPositionWorldTriangleNormalCompacted;
+
+// Holds the primary shading normal of every pixel under sparse rendering, for the Remix API.
+layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_WORLD_SHADING_NORMAL_DENSE_OUTPUT)
+RWTexture2D<uint> PrimaryWorldShadingNormalDense;
+
+// The lean pass binds its quarter resolution mask here, and the full pass the full resolution one. See writesDisocclusion.
+layout(r8, binding = GBUFFER_BINDING_SPARSE_DISOCCLUSION_OUTPUT)
+RWTexture2D<float> SparseDisocclusion;
+
+// Only the full pass writes this, and only in Importance mode. See writesGuideLinearViewZ.
+layout(r32f, binding = GBUFFER_BINDING_SPARSE_GUIDE_LINEAR_VIEW_Z_OUTPUT)
+RWTexture2D<float> SparseGuideLinearViewZ;
+
+// Only the full pass writes this, and only while useNoiselessShare is set. See storeLayerTransmittance.
+layout(r8, binding = GBUFFER_BINDING_SPARSE_LAYER_TRANSMITTANCE_OUTPUT)
+RWTexture2D<float> SparseLayerTransmittance;
+
+layout(r8, binding = GBUFFER_BINDING_SPARSE_PSR_TRANSMITTANCE_OUTPUT)
+RWTexture2D<float> SparsePsrTransmittance;
 
 layout(rg16ui, binding = GBUFFER_BINDING_SHARED_SUBSURFACE_DATA_OUTPUT)
 RWTexture2D<uint2> SharedSubsurfaceData;
@@ -213,24 +298,15 @@ uniform struct AliasedData0
 } aliasedData0;
 
 // NOTE: these are split into 2x32 textures because they are all re-used for other data after the PSR pass is complete.
-// See rtx_resources.cpp's use of `m_gbufferPSRData` for details.
+// See rtx_resources.cpp's use of `gbufferPSRData` for details.
 layout(rg32ui, binding = GBUFFER_BINDING_REFLECTION_PSR_DATA_STORAGE_1)
 RWTexture2D<uint2> ReflectionPSRData1;     // Output/Input
 
 layout(rg32ui, binding = GBUFFER_BINDING_REFLECTION_PSR_DATA_STORAGE_2)
 RWTexture2D<uint2> ReflectionPSRData2;
 
-layout(rg32ui, binding = GBUFFER_BINDING_TRANSMISSION_PSR_DATA_STORAGE_0)
-RWTexture2D<uint2> TransmissionPSRData0;
-
-layout(rg32ui, binding = GBUFFER_BINDING_TRANSMISSION_PSR_DATA_STORAGE_1)
-RWTexture2D<uint2> TransmissionPSRData1;
-
-layout(rg32ui, binding = GBUFFER_BINDING_TRANSMISSION_PSR_DATA_STORAGE_2)
-RWTexture2D<uint2> TransmissionPSRData2;
-
-layout(rg32ui, binding = GBUFFER_BINDING_TRANSMISSION_PSR_DATA_STORAGE_3)
-RWTexture2D<uint2> TransmissionPSRData3;
+layout(binding = GBUFFER_BINDING_TRANSMISSION_PSR_DATA_STORAGE)
+RWStructuredBuffer<RTXDI_PackedReservoir> TransmissionPSRData;
 
 // NV-DXVK: explicit vk::image_format so slangc propagates the format to
 // SPIR-V's OpTypeImage Format operand. Without it, the image is emitted
@@ -239,6 +315,70 @@ RWTexture2D<uint2> TransmissionPSRData3;
 [[vk::image_format("r32ui")]]
 layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_OBJECT_PICKING_OUTPUT)
 RWTexture2D<uint> PrimaryObjectPicking;
+
+layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_FIRST_HIT_SURFACE_INDEX_OUTPUT)
+RWTexture2D<uint> PrimaryFirstHitSurfaceIndex;
+
+// Marks a pixel as having no hit, in each first-hit image that exists this frame.
+void clearObjectPickingHit(uvec2 pixelCoordinate)
+{
+  if (cb.enableObjectPicking)
+  {
+    PrimaryObjectPicking[pixelCoordinate] = OBJECT_PICKING_INVALID;
+  }
+  if (cb.enableFirstHitSurfaceIndex)
+  {
+    PrimaryFirstHitSurfaceIndex[pixelCoordinate] = SURFACE_INDEX_INVALID;
+  }
+}
+
+// Writes the first hit at a pixel, and leaves later hits out, in each first-hit image that exists this frame.
+void storeFirstObjectPickingHit(uvec2 pixelCoordinate, uint objectPickingValue, uint surfaceIndex)
+{
+  if (cb.enableObjectPicking)
+  {
+    InterlockedCompareStore(PrimaryObjectPicking[pixelCoordinate], OBJECT_PICKING_INVALID, objectPickingValue);
+  }
+  if (cb.enableFirstHitSurfaceIndex)
+  {
+    InterlockedCompareStore(PrimaryFirstHitSurfaceIndex[pixelCoordinate], SURFACE_INDEX_INVALID, surfaceIndex);
+  }
+}
+
+// Replaces the hit at a pixel, in each first-hit image that exists this frame.
+void storeObjectPickingHit(uvec2 pixelCoordinate, uint objectPickingValue, uint surfaceIndex)
+{
+  if (cb.enableObjectPicking)
+  {
+    PrimaryObjectPicking[pixelCoordinate] = objectPickingValue;
+  }
+  if (cb.enableFirstHitSurfaceIndex)
+  {
+    PrimaryFirstHitSurfaceIndex[pixelCoordinate] = surfaceIndex;
+  }
+}
+
+// Raw XYZ/UV outputs use alpha 1 for hits and zero for misses.
+layout(rgba32f, binding = GBUFFER_BINDING_PRIMARY_WORLD_POSITION_RAW_OUTPUT)
+RWTexture2D<float4> PrimaryWorldPositionRaw;
+
+layout(rgba32f, binding = GBUFFER_BINDING_PRIMARY_TEXCOORDS_RAW_OUTPUT)
+RWTexture2D<float4> PrimaryTexcoordsRaw;
+
+layout(rgba32f, binding = GBUFFER_BINDING_PRIMARY_NORMAL_F32_OUTPUT)
+RWTexture2D<float4> PrimaryNormalF32;
+
+// Opacity transmittance until composite replaces it with final coverage.
+layout(r32f, binding = GBUFFER_BINDING_PRIMARY_COVERAGE_OUTPUT)
+RWTexture2D<float> PrimaryCoverage;
+
+// These match PrimaryScreenSpaceMotionVector and PrimaryDepth.
+// PSR pixels hold the values of their first hit while rtx.dlfg.useFirstHitMotionAndDepth is on, see geometryResolverOutputDlfgMotion.
+layout(rg16f, binding = GBUFFER_BINDING_DLFG_SCREEN_SPACE_MOTION_OUTPUT)
+RWTexture2D<float2> DlfgScreenSpaceMotionVector;
+
+layout(r32f, binding = GBUFFER_BINDING_DLFG_DEPTH_OUTPUT)
+RWTexture2D<float> DlfgDepth;
 
 layout(binding = GBUFFER_BINDING_NRC_QUERY_PATH_INFO_OUTPUT)
 RWStructuredBuffer<NrcPackedQueryPathInfo> QueryPathInfo;
@@ -264,9 +404,9 @@ RWTexture2D<uint4> NrcQueryPathData1;
 layout(rgba16ui, binding = GBUFFER_BINDING_NRC_TRAINING_PATH_DATA1_OUTPUT)
 RWTexture2D<uint4> NrcTrainingPathData1;
 
-layout(rg16f, binding = GBUFFER_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_RG_OUTPUT)
-RWTexture2D<float2> NrcTrainingGBufferSurfaceRadianceRG;
+layout(rg16f, binding = GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_RG_OUTPUT)
+RWTexture2D<float2> RadianceCacheUpdateGBufferSurfaceRadianceRG;
 
-layout(r16f, binding = GBUFFER_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_B_OUTPUT)
-RWTexture2D<float> NrcTrainingGBufferSurfaceRadianceB;
+layout(r16f, binding = GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_B_OUTPUT)
+RWTexture2D<float> RadianceCacheUpdateGBufferSurfaceRadianceB;
 

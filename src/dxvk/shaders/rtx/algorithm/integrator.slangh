@@ -43,7 +43,7 @@ struct IndirectSampleData
   float firstSampledLobePdf;
   float firstSampledSolidAnglePdf;
   bool firstSampledLobeIsSpecular;
-  bool insideMedium; 
+  bool firstSampledLobeIsOpacityTransmission;
 
   [mutating] void unpack(const uint encodedData) 
   {
@@ -51,7 +51,7 @@ struct IndirectSampleData
     firstSampledSolidAnglePdf = abs(unpackFloat2x16(encodedData)).y;
 
     firstSampledLobeIsSpecular = packedFlagGet(encodedData, 1 << 15);
-    insideMedium = packedFlagGet(encodedData, 1 << 31);
+    firstSampledLobeIsOpacityTransmission = packedFlagGet(encodedData, 1 << 31);
   } 
 
   uint pack()
@@ -61,7 +61,7 @@ struct IndirectSampleData
     // Note: Encode flags into the sign bits of each float. This must be done manually because -0 may not be properly
     // stored if the value is 0 as -0 and +0 tend to be treated the same. Assumes the pdfs are always 0 or greater
     // Lobe pdf and and solid angle pdfs are expected to be >= 0
-    encodedData = packedFlagSet(encodedData, (uint(firstSampledLobeIsSpecular) << 15) | (uint(insideMedium) << 31));
+    encodedData = packedFlagSet(encodedData, (uint(firstSampledLobeIsSpecular) << 15) | (uint(firstSampledLobeIsOpacityTransmission) << 31));
 
     return encodedData;
   }
@@ -225,7 +225,7 @@ bool evalNEESecondary(
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
   inout vec3 diffuseLight,
   inout vec3 specularLight,
-  uint surfaceIndex, float2 texcoords)
+  uint surfaceIndex, float2 texcoords, float4 texcoordBounds = 0..xxxx)
 {
 
   // Setup and trace the visibility ray
@@ -233,6 +233,7 @@ bool evalNEESecondary(
   uint8_t rayMask = OBJECT_MASK_OPAQUE | (objectMask & OBJECT_MASK_ALL_DYNAMIC);
   rayMask |= (cb.enableIndirectTranslucentShadows) ? OBJECT_MASK_TRANSLUCENT : 0;
   rayMask |= (cb.enableIndirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
+  rayMask &= ~uint8_t(lightSample.shadowExcludedRayMask);
 
   const bool isThinOpaqueSubsurface = isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
 
@@ -253,7 +254,7 @@ bool evalNEESecondary(
     minimalRayInteraction.coneRadius, viewRay.spreadAngle, ratio, isViewModelSurface, false,
     surfaceIndex, texcoords,
     isThinOpaqueSubsurface,
-    opaqueSurfaceMaterialInteraction.shadingNormal);
+    opaqueSurfaceMaterialInteraction.shadingNormal, true, texcoordBounds);
 
   if (visibility.hasOpaqueHit)
   {
@@ -283,15 +284,43 @@ void evaluateUnshadowedLight(
   out vec3 diffuseLight,
   out vec3 specularLight)
 {
-  if (dot(inputDirection, opaqueSurfaceMaterialInteraction.shadingNormal) < 0.0 &&
-      (!cb.sssArgs.enableThinOpaque || !isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction)))
+  if (isUnshadowedLightBackFacing(opaqueSurfaceMaterialInteraction, inputDirection))
+  {
+    diffuseLight = specularLight = 0;
+    return;
+  }
+
+  evaluateUnshadowedLight(
+    lightSample, opaqueSurfaceMaterialInteraction, inputDirection,
+    opaqueSurfaceMaterialInteractionCalcTangentFrame(opaqueSurfaceMaterialInteraction, minimalRayInteraction, inputDirection),
+    diffuseLight, specularLight);
+}
+
+bool isUnshadowedLightBackFacing(
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  vec3 inputDirection)
+{
+  return dot(inputDirection, opaqueSurfaceMaterialInteraction.shadingNormal) < 0.0 &&
+    (!cb.sssArgs.enableThinOpaque || !isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction));
+}
+
+// The tangent frame must be the one of inputDirection and the view direction.
+void evaluateUnshadowedLight(
+  LightSample lightSample,
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  vec3 inputDirection,
+  OpaqueTangentFrame tangentFrame,
+  out vec3 diffuseLight,
+  out vec3 specularLight)
+{
+  if (isUnshadowedLightBackFacing(opaqueSurfaceMaterialInteraction, inputDirection))
   {
     diffuseLight = specularLight = 0;
     return;
   }
 
   const SurfaceMaterialInteractionSplitWeight splitWeight = opaqueSurfaceMaterialInteractionCalcProjectedWeight(
-    opaqueSurfaceMaterialInteraction, minimalRayInteraction, inputDirection);
+    opaqueSurfaceMaterialInteraction, tangentFrame);
 
   diffuseLight = lightSample.radiance * (splitWeight.diffuseReflectionWeight + splitWeight.diffuseTransmissionWeight);
   specularLight = lightSample.radiance * splitWeight.specularReflectionWeight;

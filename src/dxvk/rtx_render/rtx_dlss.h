@@ -25,13 +25,6 @@
 #include "rtx_resources.h"
 #include "dxvk_image.h"
 
-// this gets included from other modules, so use full path to external --- ugly!
-#ifdef _M_X64
-#include "../../../external/ngx_sdk_dldn/include/nvsdk_ngx.h"
-#else
-#include "../../../external/ngx_sdk_dldn_arm64/include/nvsdk_ngx.h"
-#endif
-
 namespace dxvk {
 
   class NGXDLSSContext;
@@ -76,9 +69,12 @@ namespace dxvk {
 
     explicit DxvkDLSS(DxvkDevice* device);
     ~DxvkDLSS();
-    static NVSDK_NGX_PerfQuality_Value profileToQuality(DLSSProfile profile);
+    // Note: using template to make this compilable when DLSS SDK types are not available.
+    template<typename NVSDK_NGX_T>
+    static NVSDK_NGX_T profileToQuality(DLSSProfile profile);
 
     bool supportsDLSS() const;
+    bool isSupportChecked() const;
 
     void setSetting(const uint32_t displaySize[2], const DLSSProfile profile, uint32_t outRenderSize[2]);
     // Gets the profile DLSS is currently using (the actual profile, not the settings-based one
@@ -99,7 +95,7 @@ namespace dxvk {
 
     void onDestroy();
 
-    void release();
+    virtual void release();
 
     RTX_OPTION_ARGS("rtx.dlss", DLSSPreset, preset, DLSSPreset::Default,
                     "Render preset for DLSS Super Resolution. Default = 0 (DLSS picks the best preset), J = 10, K = 11, L = 12, M = 13.",
@@ -108,9 +104,19 @@ namespace dxvk {
   protected:
     virtual bool isEnabled() const override;
 
+    // The NGX feature is sized for the old resolutions, so it is freed before the new resources are allocated.
+    void releaseOnResize() override { release(); }
+
     static DLSSProfile getAutoProfile(uint32_t displayWidth, uint32_t displayHeight);
 
     void initializeDLSS(Rc<DxvkContext> pRenderContext);
+
+    // Lowers the DLSS mode to Ultra Performance from the next frame, and tells the user which feature failed.
+    // Switches the upscaler to TAA-U instead when the feature failed at Ultra Performance.
+    void handleFeatureFailure(const char* pFeatureName) const;
+
+    // Stretches the composite into the final output, for a frame that has no NGX feature to write it.
+    static void writeFallbackOutput(Rc<RtxContext>& ctx, const Resources::RaytracingOutput& rtOutput);
 
     bool useDlssAutoExposure() const;
 

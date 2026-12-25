@@ -32,8 +32,10 @@
 
 #include "rtx/pass/nrd_args.h"
 #include "rtx/pass/nrc_args.h"
+#include "rtx/pass/sharc_args.h"
 #include "rtx/pass/volume_args.h"
 #include "rtx/pass/material_args.h"
+#include "rtx/pass/water_sim/water_sim_args.h"
 #include "rtx/pass/view_distance_args.h"
 #include "rtx/pass/atmosphere/atmosphere_args.h"
 #include "rtx/concept/light/light_types.h"
@@ -93,21 +95,20 @@ struct NeeCacheArgs {
   uint enableSpatialReuse;
 };
 
-struct DomeLightArgs {
-  mat4 worldToLightTransform;
-
-  vec3 radiance;
-  uint active;
-
-  uint3 pad0;
-  uint textureIndex;
-};
-
 struct SssArgs {
   uint enableThinOpaque;
+  uint disableThinOpaqueInSecondaryRays;
   uint enableDiffusionProfile;
   float diffusionProfileScale;
   u16vec2 diffusionProfileDebuggingPixel;
+  uvec3 padding;
+};
+
+// Linear transforms only: positions are relative to the transported eye origin.
+// CPU-computed matrices, consumed directly by the shader in column-vector convention.
+struct EyeCorrectionArgs {
+  mat3 shadingToWorld;
+  mat3 worldToShading;
 };
 
 struct EyeArgs {
@@ -117,9 +118,26 @@ struct EyeArgs {
   float whitesAlbedoScale;
 
   float irisRadius;
-  float irisDepth;
-  uint  pad0;
-  uint  pad1;
+  float irisDepthScale;
+  float limbalRingScale;
+  float roughness;
+
+  float baseReflectivity;
+  uint  enableMotionVectors;
+  uint2 pad0;
+
+  // One real viewmodel space and the single supported virtual portal space.
+  EyeCorrectionArgs corrections[2];
+};
+
+// The view-model camera's world and the main camera's world, linked by the view-model perspective correction.
+// View-model surfaces are lit in the view-model camera's world, because the correction stretches their normals.
+// CPU-computed matrices, consumed directly by the shader in column-vector convention.
+struct ViewModelArgs {
+  mat3 viewModelToWorld;
+  mat3 worldToViewModel;
+  // Keeps the size a multiple of 16 bytes, as C++ aligns the following members to 16 bytes and the shader does not.
+  uint2 pad0;
 };
 
 struct ShadowTerminatorArgs
@@ -133,6 +151,12 @@ struct ShadowTerminatorArgs
 #define OBJECT_PICKING_INVALID (cb.clearColorPicking)
 
 // Constant buffer
+// Bits correspond to remixapi_dxvk_CopyRenderingOutputType values.
+static const uint kRawAovWorldPosition = 1u << 5;
+static const uint kRawAovTexcoords = 1u << 6;
+static const uint kRawAovNormal = 1u << 7;
+static const uint kRawAovAll = kRawAovWorldPosition | kRawAovTexcoords | kRawAovNormal;
+
 struct RaytraceArgs {
   // NOTE: this class should be kept as all structs, then all non-structs.  This is because the padding rules are different between C++ and shaders.
   Camera camera;
@@ -153,17 +177,19 @@ struct RaytraceArgs {
   VolumeArgs volumeArgs;
   OpaqueMaterialArgs opaqueMaterialArgs;
   TranslucentMaterialArgs translucentMaterialArgs;
+  WaterSimArgs waterSimArgs;
   ViewDistanceArgs viewDistanceArgs;
 
   LightRangeInfo lightRanges[lightTypeCount];
 
   TerrainArgs terrainArgs;
   NeeCacheArgs neeCacheArgs;
-  DomeLightArgs domeLightArgs;
   NrcArgs nrcArgs;
+  SharcArgs sharcArgs;
   SssArgs sssArgs;
   EyeArgs eyeArgs;
   AtmosphereArgs atmosphereArgs;
+  ViewModelArgs viewModelArgs;
   ShadowTerminatorArgs shadowTerminatorArgs;
 
   Camera renderTargetCamera;
@@ -206,7 +232,7 @@ struct RaytraceArgs {
   // The number of active Ray Portals (Used for Ray Portal sampling). Always <= RAY_PORTAL_MAX_COUNT
   uint8_t numActiveRayPortals;
   float secondarySpecularFireflyFilteringThreshold;
-  uint secondarySignalPadding;
+  float primaryIndirectSpecularFireflyFilteringThreshold;
 
   // Note: Packed as float16, uses uint16_t due to being shared on C++ side
   uint16_t emissiveBlendOverrideEmissiveIntensity;
@@ -307,6 +333,7 @@ struct RaytraceArgs {
   uint enablePlayerModelPrimaryShadows;
   uint enablePreviousTLAS;
   uint useIntersectionBillboardsOnPrimaryRays;
+  uint enableUvBoundsLooping;
 
   // NV-DXVK [Perf.GbStop]: ablation ladder for the primary-ray dispatch.
   //
@@ -581,6 +608,8 @@ struct RaytraceArgs {
   uint enableRtxdiDiscardEnlargedPixels;
   uint enableDirectLightBoilingFilter;
   uint enableRtxdiBestLightSampling;
+  uint rtxdiGradientResourcesAllocated;
+  uint rtxdiIlluminanceAllocated;
   float directLightBoilingThreshold;
   float rtxdiDisocclusionFrames;
 
@@ -637,7 +666,6 @@ struct RaytraceArgs {
   uint enableReSTIRGIDiscardEnlargedPixels;
   float reSTIRGIHistoryDiscardStrength;
   uint enableReSTIRGITemporalJacobian;
-  float reSTIRGIFireflyThreshold;
   float reSTIRGIRoughnessClamp;
   float reSTIRGIMISRoughness;
   float reSTIRGIMISParallaxAmount;
@@ -677,6 +705,14 @@ struct RaytraceArgs {
   u16vec2 gpuPrintThreadIndex;
   uint gpuPrintElementIndex;
   uint enableObjectPicking;
+  // True only while the PrimaryFirstHitSurfaceIndex image exists, which is for a visible-set request's frame.
+  uint enableFirstHitSurfaceIndex;
+  uint rawAovMask;
+  uint enableCoverageAov;
+  // True only while the frame generation motion vector and depth images exist this frame.
+  uint enableDlfgMotionOutput;
+  // Keeps the first hit in those images at PSR pixels, see rtx.dlfg.useFirstHitMotionAndDepth.
+  uint enableDlfgFirstHitMotion;
 
   // NV-DXVK: scene dump (one-shot per-pixel capture). When sceneDumpEnabled
   // is non-zero, the opaque material shader writes one SceneDumpElement per
@@ -704,6 +740,8 @@ struct RaytraceArgs {
   float hairCardRoughnessScale;
 
   uint forceFirstHitInGBufferPass;
+  uint enableDlssNrControlMask;
+  uint enableDlssNrVolumetricControlMask;
 
   uint enableRaytracedRenderTarget;
   // NRC enablement is controlled by global macros being defined.
@@ -713,6 +751,10 @@ struct RaytraceArgs {
   // Debug override to disallow NRC training when it is enabled in the first place,
   // hence why it is not named enableNrcTraining here
   uint allowNrcTraining;
+
+  // SHaRC enablement is controlled by global macros being defined.
+  // When macros are not used (i.e. in some passes) this variable controls the SHaRC enablement
+  uint enableSharc;
 
   float vertexColorStrength;
   float alphaBlendSurfacePackMult; // for packing/unpacking hitT into Float16 in AlphaBlendSurface
@@ -742,7 +784,25 @@ struct RaytraceArgs {
   // Also gate secondary normal and virtual motion vector, which NRD is the only consumer of.
   uint writeSecondaryDenoisingGuides;
   uint writePrimaryVirtualMotionVector;
+  // Only needed when color before transparency guide is enabled for RR
+  uint writeColorBeforeTransparencyGuide;
+
+  uint enableRtxdiBestLightJitter;
+
+  // rtx.alphaBlendDissolvePattern, rtx.alphaBlendDissolvePatternNoiseScale and rtx.alphaBlendDissolvePatternSpatialScale, the
+  // latter per world unit.
+  AlphaBlendDissolvePattern alphaBlendDissolvePattern;
+  float alphaBlendDissolvePatternNoiseScale;
+  float alphaBlendDissolvePatternSpatialScale;
+
+  // Mean linear scale of the view-model correction applied this frame (1 without view models), for distances
+  // authored at the original size, such as subsurface radii.
+  float viewModelDistanceScale;
 
   // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
   // NOTE: bool does not work in debug builds, use uint instead.
 };
+
+#ifdef __cplusplus
+static_assert(sizeof(RaytraceArgs) % 16 == 0, "RaytraceArgs must preserve constant-buffer alignment");
+#endif

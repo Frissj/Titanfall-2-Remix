@@ -24,6 +24,8 @@
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/utility/shader_types.h"
 
+#define POINT_INSTANCER_CULLING_THREAD_GROUP_SIZE 64
+
 struct PointInstancerCullingConstants {
   mat4 objectToWorld;         // Column-major object-to-world matrix for this instancer
   mat4 prevObjectToWorld;     // Column-major previous-frame object-to-world (for motion vectors)
@@ -38,12 +40,15 @@ struct PointInstancerCullingConstants {
   uint blasRefLo;             // Lower 32 bits of BLAS device address
   uint blasRefHi;             // Upper 32 bits of BLAS device address
   uint instanceBufferOffset;  // Byte offset of first placeholder in the TLAS instance buffer
+  uint flags;                 // POINT_INSTANCER_CULLING_FLAG_*
+  uint firstTransform;        // Index of this batch's first transform in the packed transforms
+  uint firstWorkgroup;        // First of this batch's consecutive workgroups
   // NV-DXVK [PIWrite]: gate for the per-surface record of what this dispatch
   // wrote into the TLAS instance entry (coverage regions 79-82). Driven by
   // rtx.logResolveCensus so the two halves of the join can never be enabled
-  // separately and produce a half-populated log. Takes over pad0 rather than
-  // growing the struct, so the constant buffer size is unchanged.
+  // separately and produce a half-populated log.
   uint enableWriteCensus;
+  uint pad0;
   uint pad1;
   uint pad2;
   // NV-DXVK [SceneCull] slice 9: the scene cull's verdict runs per instance
@@ -56,11 +61,15 @@ struct PointInstancerCullingConstants {
   uint sceneCullVerdictBase;
 };
 
+// Skip writing surfaces because the primary batch already did that
+#define POINT_INSTANCER_CULLING_FLAG_SKIP_SURFACE_WRITES (1u << 0)
+#define POINT_INSTANCER_CULLING_FLAG_WRITE_CULLED_SURFACES (1u << 1)
+
 #define POINT_INSTANCER_CULLING_BINDING_CONSTANTS         50
 #define POINT_INSTANCER_CULLING_BINDING_TRANSFORMS_INPUT  51
 #define POINT_INSTANCER_CULLING_BINDING_INSTANCE_BUFFER   52
 #define POINT_INSTANCER_CULLING_BINDING_SURFACE_BUFFER    53
-#define POINT_INSTANCER_CULLING_BINDING_MATERIAL_BUFFER   54
+#define POINT_INSTANCER_CULLING_BINDING_WORKGROUP_BATCHES 54
 // NV-DXVK [PIWrite]: the shared surface-coverage buffer, so this pass can
 // record per-surfaceIndex what it wrote and the CPU can join it to
 // [ResolveCensus] without a second GPU->host path.

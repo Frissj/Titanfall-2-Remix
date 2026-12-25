@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -24,6 +24,7 @@
 #include "rtx/utility/build_switches.h"
 #include "rtx/utility/common.slangh"
 #include "rtx/utility/math.slangh"
+#include "rtx/utility/render_target_motion.slangh"
 #include "rtx/utility/packing.slangh"
 #include "rtx/concept/ray/ray.h"
 #include "rtx/concept/surface/eye.slangh"
@@ -48,6 +49,26 @@ static const bool SurfaceGenerateTangents = true;
 static const bool SurfaceIgnoreTangents = false;
 
 // Surface Interaction Helper Functions
+
+bool textureCoordinateBoundsDefined(vec4 textureCoordinateBounds)
+{
+  return cb.enableUvBoundsLooping && any(textureCoordinateBounds.xy != textureCoordinateBounds.zw);
+}
+
+vec2 wrapTextureCoordinateToBounds(vec2 textureCoordinate, vec4 textureCoordinateBounds)
+{
+  const vec2 boundsSize = textureCoordinateBounds.zw - textureCoordinateBounds.xy;
+  return all(boundsSize > 0.f)
+    ? textureCoordinateBounds.xy + frac((textureCoordinate - textureCoordinateBounds.xy) / boundsSize) * boundsSize
+    : textureCoordinate;
+}
+
+vec2 wrapTextureCoordinateIfBounded(vec2 textureCoordinate, vec4 textureCoordinateBounds)
+{
+  return textureCoordinateBoundsDefined(textureCoordinateBounds)
+    ? wrapTextureCoordinateToBounds(textureCoordinate, textureCoordinateBounds)
+    : textureCoordinate;
+}
 
 // Texture Gradient from Ray Cone Helper
 // [2021, "Improved Shader and Texture Level of Detail Using Ray Cones"] (Listing 1)
@@ -877,6 +898,60 @@ void calcSpritesheetValues(
   uvBias = vec2(frame % spriteSheetCols, frame / spriteSheetCols) * uvSize;
 }
 
+// NV-DXVK [EngineCutoutNormal]: none of TF2's pixel shaders reads SV_IsFrontFace, so
+// the engine shades both sides of a leaf with the vertex normal as authored: seen from
+// below, a leaf lit from above is as bright as from above. Flipping it here turned the
+// whole underside of a canopy black.
+bool surfaceKeepsAuthoredNormal(Surface surface)
+{
+  return !surface.isFullyOpaque && surface.isBlendingDisabled;
+}
+
+// Reads and processes the normal of one vertex of a triangle for surfaceInteractionCreate.
+vec3 surfaceInteractionCalcVertexNormal(
+  Surface surface, uint vertexIndex, vec3 triangleNormal, vec3 flippedTriangleNormal)
+{
+  const uint normalBufferIndex = surface.normalBufferIndex;
+  const uint normalElementIndex = (vertexIndex * uint(surface.normalStride) + surface.normalOffset) / 4;
+
+  vec3 normal;
+
+  if (surface.normalsEncoded)
+  {
+    const uint encodedNormal = floatBitsToUint(BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex));
+
+    // Note: The decoded normal is always finite and normalized, so only the transformed normal is normalized.
+    normal = unsignedOctahedralToSphereDirection(vec2(
+      unorm16ToF32(uint16_t(encodedNormal >> 0)),
+      unorm16ToF32(uint16_t(encodedNormal >> 16))
+    ));
+  }
+  else
+  {
+    normal.x = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 0);
+    normal.y = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 1);
+    normal.z = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 2);
+
+    normal = safeNormalize(normal, triangleNormal);
+    normal = sanitize(normal, triangleNormal);
+  }
+
+  // Note: Second normalization required as vector may be scaled through a normal transformation
+  normal = safeNormalize(mul(surface.normalObjectToWorld, normal), triangleNormal);
+
+  // Really the only reason to flip this normal is for double-sided geometry.  Do not flip based on view vector!
+  if (!surfaceKeepsAuthoredNormal(surface))
+  {
+    normal *= dot(normal, flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+  }
+
+  return normal;
+}
+
+// Note: ComputeMotionAndShadowTerminator is false for callers that never read the motion or the shadow terminator offset of
+// the result, see surfaceInteractionCreateWithoutMotion. That avoids the previous position loads, and lets the interpolated
+// normal be accumulated one vertex at a time instead of holding all three vertex normals live.
+//
 // NV-DXVK [Perf.ZeroInit]: writes into a caller-owned SurfaceInteraction instead
 // of declaring its own.
 //
@@ -884,11 +959,11 @@ void calcSpritesheetValues(
 // was zeroed on every call - ~40 scalars per candidate, on top of the one the
 // caller already owns. Taking it as inout means the hot path pays that once per
 // pixel instead of twice per candidate. surfaceInteractionCreate below is kept as
-// a thin wrapper so the six cold call sites are unchanged.
-void surfaceInteractionCreateInto<let GenerateTangents : bool>(
+// a thin wrapper so the cold call sites are unchanged.
+void surfaceInteractionCreateIntoImpl<let GenerateTangents : bool, let ComputeMotionAndShadowTerminator : bool>(
   Surface surface, RayInteraction rayInteraction, Ray ray,
   inout SurfaceInteraction surfaceInteraction,
-  bool usePreviousPositions = false, uint footprintMode = kFootprintFromRayDirection)
+  bool usePreviousPositions, uint footprintMode, bool computePreviousTextureBasis = false)
 {
   // NV-DXVK [Perf.ShaderClock]: one function-scope timer, closed and restarted at
   // block boundaries, so the sub-regions stay part of the same flat partition as
@@ -993,7 +1068,12 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   // use, so taking a caller-owned (and possibly dirty) struct is safe - with the
   // one exception of the early-return SICut rungs, which return a partially built
   // interaction by design and whose output is discarded at the uno=2 stacking they
-  // are meant to be used with.
+  // are meant to be used with. The fields below are only written on some paths, so
+  // they are reset here: a previous candidate's value must not survive.
+  surfaceInteraction.shadowTerminatorOffset = 0.0f;
+  surfaceInteraction.cutoutFacingNormal = vec3(0.0f);
+  surfaceInteraction.textureCoordinateBounds = vec4(0.0f);
+  surfaceInteraction.previousTextureBasisValid = false;
 
   // Calculate vertex position in world space
   // Note: World space positions needed to compute the texture gradients, a bit expensive but probably easier than transforming
@@ -1118,9 +1198,10 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   const bool triangleNormalSameDirection = dot(triangleNormal, rayInteraction.viewDirection) >= 0.0f;
   const vec3 flippedTriangleNormal = triangleNormalSameDirection ? triangleNormal : -triangleNormal;
 
+  surfaceInteraction.triangleNormal = flippedTriangleNormal;
+
 #ifdef GBUFFER_FEATURE_DEBUG_VIEW
 #if GBUFFER_FEATURE_DEBUG_VIEW
-  surfaceInteraction.debugTriangleNormal = flippedTriangleNormal;
   surfaceInteraction.debugInterpolatedVertexNormal = flippedTriangleNormal;
 #endif
 #endif
@@ -1146,6 +1227,27 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   {
     surfaceInteraction.geometryNormal = flippedTriangleNormal;
   }
+  else if (!ComputeMotionAndShadowTerminator)
+  {
+    // Note: Same arithmetic as interpolateHitAttribute over the processed vertex normals, accumulated one vertex at a time.
+    vec3 summedNormal = vec3(0.0f);
+
+    [loop]
+    for (uint i = 0; i < 3; i++)
+    {
+      const vec3 vertexNormal = surfaceInteractionCalcVertexNormal(surface, idx[i], triangleNormal, flippedTriangleNormal);
+      const float vertexWeight = i == 0 ? bary.x : (i == 1 ? bary.y : bary.z);
+
+      summedNormal = i == 0 ? vertexNormal * vertexWeight : summedNormal + vertexNormal * vertexWeight;
+    }
+
+    const vec3 interpolatedNormal = safeNormalize(summedNormal, triangleNormal);
+
+    // NV-DXVK [EngineCutoutNormal]: as in the branch below.
+    const bool keepAuthoredNormal = surfaceKeepsAuthoredNormal(surface);
+    surfaceInteraction.geometryNormal = keepAuthoredNormal ? interpolatedNormal : getBentNormal(flippedTriangleNormal, interpolatedNormal, ray.direction);
+    surfaceInteraction.cutoutFacingNormal = keepAuthoredNormal ? flippedTriangleNormal : vec3(0.0f);
+  }
   else
   {
     vec3 normals[3];
@@ -1160,46 +1262,31 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
       if (surface.normalsEncoded)
       {
         const uint encodedNormal = floatBitsToUint(BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex));
-        const vec3 decodedNormal = unsignedOctahedralToSphereDirection(vec2(
+
+        // Note: The decoded normal is always finite and normalized, so only the transformed normal is normalized.
+        normals[i] = unsignedOctahedralToSphereDirection(vec2(
           unorm16ToF32(uint16_t(encodedNormal >> 0)),
           unorm16ToF32(uint16_t(encodedNormal >> 16))
         ));
-
-        normals[i] = decodedNormal;
       }
       else
       {
         normals[i].x = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 0);
         normals[i].y = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 1);
         normals[i].z = BUFFER_ARRAY(geometries, normalBufferIndex, normalElementIndex + 2);
+
+        // Note: Source applications may provide degenerate, NaN or Inf normals, which fall back to the triangle normal.
+        normals[i] = safeNormalize(normals[i], triangleNormal);
+        normals[i] = sanitize(normals[i], triangleNormal);
       }
     }
-
-    // Note: Fall back to the triangle normal when an interpolated normal cannot be derived. Note this will not produce a
-    // valid normal for cases where the positional data itself is NaN/Inf, but these cases likely indicate corruption in
-    // the original data to begin with.
-    normals[0] = safeNormalize(normals[0], triangleNormal);
-    normals[1] = safeNormalize(normals[1], triangleNormal);
-    normals[2] = safeNormalize(normals[2], triangleNormal);
-
-    // Note: This is done due to input data from source applications potentially containing NaNs/Infs and thus needing to be sanitized before being
-    // used in Remix. This is done here rather than earlier when normals are read from the buffer to only sanitize once rather than for
-    // each of the 3 vertex normals. Do note however that keeping this as close to the interpolation step as possible is important to avoid
-    // hiding invalid values from other logic in Remix.
-    normals[0] = sanitize(normals[0], triangleNormal);
-    normals[1] = sanitize(normals[1], triangleNormal);
-    normals[2] = sanitize(normals[2], triangleNormal);
 
     // Note: Second normalization required as vector may be scaled through a normal transformation
     normals[0] = safeNormalize(mul(surface.normalObjectToWorld, normals[0]), triangleNormal);
     normals[1] = safeNormalize(mul(surface.normalObjectToWorld, normals[1]), triangleNormal);
     normals[2] = safeNormalize(mul(surface.normalObjectToWorld, normals[2]), triangleNormal);
 
-    // NV-DXVK [EngineCutoutNormal]: none of TF2's pixel shaders reads SV_IsFrontFace, so
-    // the engine shades both sides of a leaf with the vertex normal as authored: seen from
-    // below, a leaf lit from above is as bright as from above. Flipping it here turned the
-    // whole underside of a canopy black.
-    const bool keepAuthoredNormal = !surface.isFullyOpaque && surface.isBlendingDisabled;
+    const bool keepAuthoredNormal = surfaceKeepsAuthoredNormal(surface);
 
     // Really the only reason to flip this normal is for double-sided geometry.  Do not flip based on view vector!
     if (!keepAuthoredNormal)
@@ -1247,17 +1334,22 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   }
 #endif
 
+  vec3 previousWorldPositions[3];
+  if (computePreviousTextureBasis)
+  {
+    previousWorldPositions = worldPositions;
+  }
+
   // Compute motion
   // Note: Ignore the motion if the caller needs previous positions, we don't know it.
 
-  if (!surface.isStatic && !usePreviousPositions)
+  if (ComputeMotionAndShadowTerminator && !surface.isStatic && !usePreviousPositions)
   {
-    vec3 prevObjectPosition = interpolateHitAttribute(positions, bary);
+    const vec3 objectPosition = interpolateHitAttribute(positions, bary);
+    vec3 prevPositions[3] = positions;
 
     if (surface.previousPositionBufferIndex != BINDING_INDEX_INVALID)
     {
-      vec3 prevPositions[3];
-
       for (uint i = 0; i < 3; i++)
       {
         const uint currentIndex = idx[i];
@@ -1270,12 +1362,24 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
         prevPositions[i].z = BUFFER_ARRAY(geometries, previousPositionBufferIndex, previousPositionElementIndex + 2);
       }
 
-      prevObjectPosition = interpolateHitAttribute(prevPositions, bary);
     }
 
-    const vec3 prevPosition = mul(surface.prevObjectToWorld, vec4(prevObjectPosition, 1.0f));
+    if (computePreviousTextureBasis)
+    {
+      for (uint i = 0; i < 3; ++i)
+      {
+        previousWorldPositions[i] = mul(surface.prevObjectToWorld, vec4(prevPositions[i], 1.0f));
+      }
+    }
+    const vec3 prevObjectPosition = interpolateHitAttribute(prevPositions, bary);
 
-    surfaceInteraction.motion = prevPosition - hitPosition;
+    // Translation and local-position deltas are formed separately so the world-sized translations cancel before rounding.
+    const vec3 translationDelta =
+      mul(surface.prevObjectToWorld, vec4(0.0f, 0.0f, 0.0f, 1.0f)) - mul(surface.objectToWorld, vec4(0.0f, 0.0f, 0.0f, 1.0f));
+    const vec3 rotatedDelta =
+      mul(surface.prevObjectToWorld, vec4(prevObjectPosition, 0.0f)) - mul(surface.objectToWorld, vec4(objectPosition, 0.0f));
+
+    surfaceInteraction.motion = translationDelta + rotatedDelta;
   }
   else
   {
@@ -1395,6 +1499,36 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
       texcoords[i] = transformedTextureCoordinate;
     }
 
+    if (computePreviousTextureBasis)
+    {
+      vec2 previousTexcoords[3] = texcoords;
+      for (uint i = 0; i < 3; ++i)
+      {
+        if (surface.texcoordGenerationMode == uint(TexGenMode::ViewPositions))
+        {
+          previousTexcoords[i] = mul(surface.textureTransform,
+            mul(cb.camera.worldToView, float4(previousWorldPositions[i], 1.0f)));
+        }
+        if (cb.eyeArgs.enableEyes && surface.isEye)
+        {
+          const EyeData eye = eyes[surface.eyeDataIndex];
+          previousTexcoords[i] = eyeCalcUvWhites(previousWorldPositions[i], eye.basisU, eye.basisV, eye.origin);
+        }
+        previousTexcoords[i] = sanitize(previousTexcoords[i], vec2(0.0f));
+        if (!surface.skipSurfaceInteractionSpritesheetAdjustment)
+        {
+          vec2 gradientX = 0.0f;
+          vec2 gradientY = 0.0f;
+          calcSpriteSheetAdjustment(previousTexcoords[i], gradientX, gradientY, cb.timeSinceStartSeconds,
+            surface.spriteSheetRows, surface.spriteSheetCols, surface.spriteSheetFPS);
+        }
+      }
+      surfaceInteraction.previousTextureBasisValid = renderTargetTextureBasis(previousWorldPositions, previousTexcoords,
+        surfaceInteraction.previousTextureDpDu, surfaceInteraction.previousTextureDpDv);
+      // Terrain cascade selection is non-affine and does not define one screen-image basis.
+      surfaceInteraction.previousTextureBasisValid &= surface.texcoordGenerationMode != uint(TexGenMode::CascadedViewPositions);
+    }
+
     const vec2 interpolatedTextureCoordinates = interpolateHitAttribute(texcoords, bary);
     // Note: This is done due to input data from source applications potentially containing NaNs/Infs and thus needing to be sanitized before being
     // used in Remix. This is done here rather than earlier when texture coordinates are read from the buffer to only sanitize once rather than for
@@ -1471,7 +1605,7 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
       // it removes the need to keep the object space positions around which should ideally reduce register pressure.
       genTangSpace(
       texcoords, worldPositions, surfaceInteraction.geometryNormal,
-      surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent, surfaceInteraction.rawTangent, surfaceInteraction.rawBitangent);
+      surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent, surfaceInteraction.rawTangent, surfaceInteraction.rawBitangent, surfaceInteraction.rawTangentScale);
     }
 
     // Convert texcoords from the 1st cascade to a corresponding cascade in a combined tiled cascades texture space
@@ -1669,18 +1803,20 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   // Calculate normals for an eye, with a slight bump on a cornea
   if (cb.eyeArgs.enableEyes && surface.isEye)
   {
-    vec2 uvWhites = eyeCalcUvWhites(hitPosition, surface.eyeBasisU, surface.eyeBasisV, surface.eyeOrigin);
+    const EyeData eye = eyes[surface.eyeDataIndex];
+    vec2 uvWhites = eyeCalcUvWhites(hitPosition, eye.basisU, eye.basisV, eye.origin);
 
     vec3 enormal, etangent, ebitangent;
     eyeCalcNormalFrame(
       hitPosition,
-      surfaceInteraction.geometryNormal,
+      flippedTriangleNormal,
       rayInteraction.viewDirection,
-      surface.eyeBasisU,
-      surface.eyeBasisV,
-      surface.eyeOrigin,
+      eye.basisU,
+      eye.basisV,
+      eye.origin,
       cb.eyeArgs.irisRadius + 0.04, // cornea (lens) is slightly larger than the iris itself
       uvWhites,
+      eye.correctionIndex,
       enormal,
       etangent,
       ebitangent
@@ -1709,6 +1845,25 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
       surface.spriteSheetRows,
       surface.spriteSheetCols,
       surface.spriteSheetFPS);
+  }
+
+  // Note: A VGUI surface keeps its font, image and style buffer indices in the texcoord bounds words (see surface.h).
+  if (cb.enableUvBoundsLooping && !surface.isEye && !surface.isVgui && surface.texcoordBoundsBufferIndex != BINDING_INDEX_INVALID)
+  {
+    const uint texcoordBoundsElementIndex = (idx[0] * uint(surface.texcoordBoundsStride) + surface.texcoordBoundsOffset) / 4;
+    const uint packedMin = floatBitsToUint(BUFFER_ARRAY(geometries, surface.texcoordBoundsBufferIndex, texcoordBoundsElementIndex + 0));
+    const uint packedMax = floatBitsToUint(BUFFER_ARRAY(geometries, surface.texcoordBoundsBufferIndex, texcoordBoundsElementIndex + 1));
+
+    surfaceInteraction.textureCoordinateBounds = vec4(
+      float2(unpackFloat2x16(packedMin)),
+      float2(unpackFloat2x16(packedMax)));
+
+    if (textureCoordinateBoundsDefined(surfaceInteraction.textureCoordinateBounds))
+    {
+      surfaceInteraction.textureCoordinates = wrapTextureCoordinateToBounds(
+        surfaceInteraction.textureCoordinates,
+        surfaceInteraction.textureCoordinateBounds);
+    }
   }
 
   // Baked terrain is the only surface using cascaded view positions, so key off of that.
@@ -1769,6 +1924,25 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
   REMIX_CLOCK_END(clkSI, SHADER_CLOCK_SI_REST);
 }
 
+void surfaceInteractionCreateInto<let GenerateTangents : bool>(
+  Surface surface, RayInteraction rayInteraction, Ray ray,
+  inout SurfaceInteraction surfaceInteraction,
+  bool usePreviousPositions = false, uint footprintMode = kFootprintFromRayDirection, bool computePreviousTextureBasis = false)
+{
+  surfaceInteractionCreateIntoImpl<GenerateTangents, true>(
+    surface, rayInteraction, ray, surfaceInteraction, usePreviousPositions, footprintMode, computePreviousTextureBasis);
+}
+
+// As surfaceInteractionCreateWithoutMotion, for a caller-owned SurfaceInteraction.
+void surfaceInteractionCreateIntoWithoutMotion<let GenerateTangents : bool>(
+  Surface surface, RayInteraction rayInteraction, Ray ray,
+  inout SurfaceInteraction surfaceInteraction,
+  bool usePreviousPositions = false, uint footprintMode = kFootprintFromRayDirection)
+{
+  surfaceInteractionCreateIntoImpl<GenerateTangents, false>(
+    surface, rayInteraction, ray, surfaceInteraction, usePreviousPositions, footprintMode);
+}
+
 // NV-DXVK [Perf.ZeroInit]: value-returning wrapper, kept so the cold call sites
 // (visibility, nee_cache_light, rtxcr_material, the two geometry_resolver
 // temporaries) are unchanged. It still pays one zero-init per call, which is fine
@@ -1776,11 +1950,25 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
 // surfaceInteractionCreateInto directly against an already-hoisted struct.
 SurfaceInteraction surfaceInteractionCreate<let GenerateTangents : bool>(
   Surface surface, RayInteraction rayInteraction, Ray ray,
+  bool usePreviousPositions = false, uint footprintMode = kFootprintFromRayDirection, bool computePreviousTextureBasis = false)
+{
+  SurfaceInteraction result;
+
+  surfaceInteractionCreateIntoImpl<GenerateTangents, true>(
+    surface, rayInteraction, ray, result, usePreviousPositions, footprintMode, computePreviousTextureBasis);
+
+  return result;
+}
+
+// Creates a surface interaction whose motion and shadow terminator offset are left at zero.
+// Only for callers that never read them, such as visibility rays.
+SurfaceInteraction surfaceInteractionCreateWithoutMotion<let GenerateTangents : bool>(
+  Surface surface, RayInteraction rayInteraction, Ray ray,
   bool usePreviousPositions = false, uint footprintMode = kFootprintFromRayDirection)
 {
   SurfaceInteraction result;
 
-  surfaceInteractionCreateInto<GenerateTangents>(
+  surfaceInteractionCreateIntoImpl<GenerateTangents, false>(
     surface, rayInteraction, ray, result, usePreviousPositions, footprintMode);
 
   return result;

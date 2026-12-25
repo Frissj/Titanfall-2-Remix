@@ -37,8 +37,51 @@
 #include "rtx/utility/geometry_flags.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
+#include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
 
 groupshared uint samplePixel[16 * 8];
+
+// Bounds the search budget that sparse rendering scales up at low sampling rates.
+static const int kMaxSparseSearchIterationCount = 32;
+// Number of matching neighbours whose lighting match averaging averages.
+static const int kMaxSearchMatchCount = 4;
+
+// Returns the lighting of an active neighbour, applied to the alpha blend surface's color.
+vec3 calculateNeighborLight(uvec2 compactedNeighborCoordinate, int2 neighborPixel, AlphaBlendSurface surface)
+{
+  vec3 diffuseLight = 0;
+  diffuseLight += PrimaryDirectDiffuseRadianceHitDistance[compactedNeighborCoordinate].xyz * surface.color.xyz;
+  if (cb.enableSeparatedDenoisers)
+  {
+    diffuseLight += PrimaryIndirectDiffuseRadianceHitDistance[compactedNeighborCoordinate].xyz * surface.color.xyz;
+  }
+
+  float perceptualRoughness = PrimaryVirtualWorldNormalPerceptualRoughness[compactedNeighborCoordinate].a;
+
+  float roughnessFactor = 1.0;
+  if (cb.demodulateRoughness)
+  {
+    roughnessFactor = getRoughnessDemodulationFactor(perceptualRoughness, cb.roughnessDemodulationOffset);
+  }
+
+  const vec3 primarySpecularAlbedo = PrimarySpecularAlbedo[compactedNeighborCoordinate].xyz;
+  vec3 specularLight = PrimaryDirectSpecularRadianceHitDistance[compactedNeighborCoordinate].xyz;
+  if (cb.enableSeparatedDenoisers)
+  {
+    specularLight += PrimaryIndirectSpecularRadianceHitDistance[compactedNeighborCoordinate].xyz;
+  }
+  specularLight = primarySpecularAlbedo * specularLight / roughnessFactor;
+
+  vec3 neighborLight = diffuseLight + specularLight;
+
+  // Demodulate scales active radiance by the inverse sampling rate, but the particle is lit at every pixel.
+  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  {
+    neighborLight *= calculateEffectiveSamplingRate(SparseRenderingPixelSamplingRate[neighborPixel], cb.sparseRenderingArgs);
+  }
+
+  return neighborLight;
+}
 
 [shader("compute")]
 [numthreads(COMPOSITE_THREAD_GROUP_WIDTH, COMPOSITE_THREAD_GROUP_HEIGHT, 1)]
@@ -83,18 +126,50 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
 
     if (cb.stochasticAlphaBlendUseNeighborSearch)
     {
-      for (int i = 0; i < cb.stochasticAlphaBlendSearchIteration; ++i)
+      // Holds the compacted coordinate of the neighbour that the search settles on, which is always active.
+      // It is read only once `found` is set, right after a lookup wrote it.
+      uvec2 compactedNeighborCoordinate = uvec2(kInvalidCompactedCoordinate);
+
+      const bool isSparseAwareSearchActive =
+        cb.sparseRenderingArgs.mode != SparseRenderingMode::Off && cb.sparseRenderingArgs.enableSparseAwareAlphaBlendSearch;
+      const bool isMatchAveragingActive = cb.stochasticAlphaBlendAverageSearchMatches;
+
+      // Only active pixels have lighting, so the sparse-aware search scales the budget to keep the number of attempts that land on one.
+      // The budget uses the uniform rate, or the target average rate in Importance mode,
+      // which keeps the count, and the barrier below, the same for every thread.
+      int searchIterationCount = cb.stochasticAlphaBlendSearchIteration;
+      if (isSparseAwareSearchActive)
+      {
+        searchIterationCount = min(
+          int(ceil(searchIterationCount / calculateEffectiveSamplingRate(cb.sparseRenderingArgs.pixelSamplingRate, cb.sparseRenderingArgs))),
+          kMaxSparseSearchIterationCount);
+      }
+
+      // A single matching neighbour's noisy lighting flickers, so match averaging averages several matches.
+      vec3 accumulatedNeighborLight = vec3(0.0f);
+      int matchCount = 0;
+
+      for (int i = 0; i < searchIterationCount; ++i)
       {
         if (!found)
         {
-          if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off && !isActivePixelFromMask(SparseRenderingActivePixelMask, uvec2(neighborPixel)))
+          // Activity and storage slot must come from the same lookup.
+          // The active-pixel mask is built before compaction assigns slots,
+          // so it still reports a pixel dropped past the storage capacity as active,
+          // while that pixel's table entry resolves to the never-written scratch slot.
+          const bool neighborIsActive = compactedCoordinateFromPixelIfActive(
+            CompactedPixelIndices, TileActiveCounts, uint2(neighborPixel.xy), cb.sparseRenderingArgs, compactedNeighborCoordinate);
+
+          // An inactive pixel has no lighting but says nothing about the area, so the sparse-aware search keeps the radius.
+          if (!neighborIsActive && !isSparseAwareSearchActive)
           {
             radius *= cb.stochasticAlphaBlendRadiusExpandFactor;
           }
-          else
+
+          if (neighborIsActive)
           {
             float neighborViewZ = texelFetch(PrimaryLinearViewZ, neighborPixel, 0).x;
-            const vec4 neighborNormalData = PrimaryVirtualWorldNormalPerceptualRoughness[neighborPixel.xy];
+            const vec4 neighborNormalData = PrimaryVirtualWorldNormalPerceptualRoughness[compactedNeighborCoordinate];
             const vec3 neighborNormal = neighborNormalData.xyz * 2-1;
             const CameraDirections neighborRayDirections = cameraPixelCoordinateToDirection(cb.camera, neighborPixel.xy);
             float neighborDistance = abs(neighborViewZ / neighborRayDirections.viewDirection.z);
@@ -109,13 +184,26 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
             bool isSameGeometry = true;
             if (cb.stochasticAlphaBlendSearchTheSameObject)
             {
-              uint16_t neighborGeometryHash = AlphaBlendSurface.createFromPacked(AlphaBlendGBuffer[neighborPixel], cb.alphaBlendSurfacePackMult).geometryHash;
-              isSameGeometry = (i == 0) || surface.geometryHash == neighborGeometryHash;
+              if (i != 0)
+              {
+                uint16_t neighborGeometryHash = AlphaBlendSurface.createFromPacked(AlphaBlendGBuffer[neighborPixel], cb.alphaBlendSurfacePackMult).geometryHash;
+                isSameGeometry = surface.geometryHash == neighborGeometryHash;
+              }
             }
             if (!isMiss && (isCoplanar || isDepthSimilar) && isNormalSimilar && isSameGeometry)
             {
-              found = true;
               samplePixel[localIndex.y * 16 + localIndex.x] = (neighborPixel.x << 16) | neighborPixel.y;
+
+              if (isMatchAveragingActive)
+              {
+                accumulatedNeighborLight += calculateNeighborLight(compactedNeighborCoordinate, neighborPixel, surface);
+                ++matchCount;
+                found = matchCount >= kMaxSearchMatchCount;
+              }
+              else
+              {
+                found = true;
+              }
             }
             else
             {
@@ -131,14 +219,17 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
           vec2 offset = vec2(getNextSampleBlueNoise(randomState), getNextSampleBlueNoise(randomState)) * 2 - 1;
 
           uint neighborResult = -1;
-          for (int i = 0; i < 4; ++i)
+          if (cb.stochasticAlphaBlendShareNeighbors)
           {
-            int2 idx = int2(i&1, i>>1) * 2 - 1;
-            int2 neighborLocalIndex = clamp(localIndex, 1, int2(16 ,8) - 2) + idx;
-            neighborResult = samplePixel[neighborLocalIndex.y * 16 + neighborLocalIndex.x];
-            if (neighborResult != -1)
+            for (int i = 0; i < 4; ++i)
             {
-              break;
+              int2 idx = int2(i&1, i>>1) * 2 - 1;
+              int2 neighborLocalIndex = clamp(localIndex, 1, int2(16 ,8) - 2) + idx;
+              neighborResult = samplePixel[neighborLocalIndex.y * 16 + neighborLocalIndex.x];
+              if (neighborResult != -1)
+              {
+                break;
+              }
             }
           }
 
@@ -157,34 +248,18 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
       }
       centerPixel = neighborPixel;
 
-      if (found)
+      if (isMatchAveragingActive)
       {
-        int2 neighborPixel = centerPixel;
-        vec3 diffuseLight = 0;
-        diffuseLight += PrimaryDirectDiffuseRadianceHitDistance[neighborPixel].xyz * surface.color.xyz;
-        if (cb.enableSeparatedDenoisers)
+        found = matchCount > 0;
+        if (found)
         {
-          diffuseLight += PrimaryIndirectDiffuseRadianceHitDistance[neighborPixel].xyz * surface.color.xyz;
+          surfaceLight += accumulatedNeighborLight / float(matchCount);
+          alphaBlendLightSource = 1;
         }
-
-        float perceptualRoughness = PrimaryVirtualWorldNormalPerceptualRoughness[neighborPixel].a;
-
-        float roughnessFactor = 1.0;
-        if (cb.demodulateRoughness)
-        {
-          roughnessFactor = getRoughnessDemodulationFactor(perceptualRoughness, cb.roughnessDemodulationOffset);
-        }
-
-        const vec3 primarySpecularAlbedo = PrimarySpecularAlbedo[neighborPixel].xyz;
-        vec3 specularLight = PrimaryDirectSpecularRadianceHitDistance[neighborPixel].xyz;
-        if (cb.enableSeparatedDenoisers)
-        {
-          specularLight += PrimaryIndirectSpecularRadianceHitDistance[neighborPixel].xyz;
-        }
-        specularLight = primarySpecularAlbedo * specularLight / roughnessFactor;
-
-        
-        surfaceLight += vec3(diffuseLight + specularLight);
+      }
+      else if (found)
+      {
+        surfaceLight += calculateNeighborLight(compactedNeighborCoordinate, neighborPixel, surface);
         alphaBlendLightSource = 1;
       }
     }
@@ -213,7 +288,11 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
     surfaceLight = vec3(surface.color.xyz);
   }
 
-  AlphaBlendRadiance[thread_id.xy] = vec4(surfaceLight * surface.color.a,1);
+  // Both readers only read it where the surface is valid.
+  if (surface.isValid())
+  {
+    AlphaBlendRadiance[thread_id.xy] = vec4(surfaceLight * surface.color.a,1);
+  }
 
   // [CloudEdgeDebug] Alpha-blend surface lighting diagnostics. These views
   // expose the light the cloud/translucent surface received — the white

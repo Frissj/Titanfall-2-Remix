@@ -39,12 +39,16 @@ namespace dxvk::util {
 bool createDirectories(const std::filesystem::path& path);
 std::optional<std::ofstream> createDirectoriesAndOpenFile(const std::filesystem::path& filePath);
 
+// Checks that a new file in the folder accepts data.
+bool isDirWritable(const std::filesystem::path& dir);
+
 class RtxFileSys {
 public:
   enum Id {
     Mods,
     Captures,
     Logs,
+    Remix,
     kNumIds
   };
 private:
@@ -62,7 +66,8 @@ private:
   static inline const std::array<PathSpec,kNumIds> s_pathSpecs = {
     PathSpec{ Mods,     join(".", "rtx-remix", "mods"),     "DEFAULT_MODS_DIR"  },
     PathSpec{ Captures, join(".", "rtx-remix", "captures"), "DXVK_CAPTURE_PATH" },
-    PathSpec{ Logs,     join(".", "rtx-remix", "logs"),     "DXVK_LOG_PATH"     }
+    PathSpec{ Logs,     join(".", "rtx-remix", "logs"),     "DXVK_LOG_PATH"     },
+    PathSpec{ Remix,    join(".", "rtx-remix"), "" }
   };
 
   static bool s_bInit;
@@ -70,13 +75,17 @@ private:
   using PathArray = std::array<fspath, kNumIds>;
   static PathArray s_paths;
 
+  static void lazyInit();
+
 public:
   static void init(const std::string rootPath);
   static bool isInitialized() {
     return s_bInit;
   }
   static inline const fspath& rootPath() {
-    assert(s_bInit && "[RtxFileSys] Not yet init.");
+    if (!isInitialized()) {
+      lazyInit();
+    }
     return s_rootPath;
   }
   static inline const fspath path(const Id id) {
@@ -87,6 +96,11 @@ public:
     // (e.g. Logger::getFilePath) already handle an empty path by falling back
     // to the current working directory, so returning an empty fspath here is
     // the correct pre-init behaviour.
+    //
+    // Upstream calls lazyInit() here instead. That is not safe for the static
+    // initializers above: s_paths lives in another translation unit and may not
+    // be constructed yet, so its constructor would later wipe the paths while
+    // s_bInit stays true, and init() would then refuse to run.
     if (!s_bInit) {
       return fspath{};
     }

@@ -33,11 +33,17 @@
 
 struct CompositeArgs {
   Camera camera;
-  DomeLightArgs domeLightArgs;
   RayPortalHitInfo rayPortalHitInfos[maxRayPortalCount * 2];
   VolumeArgs volumeArgs;
   AccumulationArgs accumulationArgs;
   SparseRenderingArgs sparseRenderingArgs;
+  ViewDistanceArgs viewDistanceArgs;
+  // NV-DXVK [AerialPerspective]: atmosphere args + sky mode plumbed into
+  // composite so the final radiance output gets distance-based haze.
+  // skyMode mirrors the C++ enum (0=SkyboxRasterization, 1=PhysicalAtmosphere,
+  // 2=Hybrid). AP only fires when skyMode != 0 AND
+  // atmosphereArgs.aerialPerspectiveStrength > 0.
+  AtmosphereArgs atmosphereArgs;
 
   // -- Struct objects should go above this line to preserve alignment --
 
@@ -108,13 +114,16 @@ struct CompositeArgs {
   uint writeRayReconstructionHitDistance;
   uint timeSinceStartMS;
 
-  // NV-DXVK [AerialPerspective]: atmosphere args + sky mode plumbed into
-  // composite so the final radiance output gets distance-based haze.
-  // skyMode mirrors the C++ enum (0=SkyboxRasterization, 1=PhysicalAtmosphere,
-  // 2=Hybrid). AP only fires when skyMode != 0 AND
-  // atmosphereArgs.aerialPerspectiveStrength > 0.
-  AtmosphereArgs atmosphereArgs;
-  uint           skyMode;
+  uint enableDlssNrVolumetricControlMask;
+  uint stochasticAlphaBlendAverageSearchMatches;
+  uint skyUseProbeForPrimaryRays;
+  uint skyMode; // NV-DXVK [AerialPerspective]: see atmosphereArgs
+
+  uint isZUp;
+  uint enableCoverageAov;
+  uint writeColorBeforeTransparencyGuide;
+  uint startInMediumMaterialIndex;
+
   // NV-DXVK [SkyMissMagentaProbe]: when non-zero, the composite shader
   // overrides the final colour of any pixel where primaryMiss == true
   // with a bright magenta (1,0,1). Used to diagnose whether the black
@@ -125,6 +134,7 @@ struct CompositeArgs {
   // STILL black, no ray actually misses there → far-Z geometry is
   // occluding and the bug is in the sub-view extent / dome geo.
   uint           debugVisualizeMisses;
+  uint           apPad0;
   uint           apPad1;
   uint           apPad2;
 };

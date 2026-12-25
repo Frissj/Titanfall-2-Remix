@@ -48,8 +48,13 @@ vec4 textureRead(uint16_t textureIndex, uint16_t samplerIndex, SurfaceInteractio
   // both gradient axes (mip = log2(|grad|*texSize)+bias).
   const vec2 gx = surfaceInteraction.textureGradientX * exp2(lodBias);
   const vec2 gy = surfaceInteraction.textureGradientY * exp2(lodBias);
-  return textures[nonuniformEXT(uint(textureIndex))].SampleGrad(
-    samplers[nonuniformEXT(uint(samplerIndex))],
+
+  // Note: The nonuniform decoration on the texture index here and returned Sampler2D does not propagate through function calls due to a rather
+  // annoying exception in the specification (See: https://github.com/KhronosGroup/GLSL/blob/master/extensions/ext/GL_EXT_nonuniform_qualifier.txt).
+  // As such, no functions are used here and SampleGrad is called directly on the retrieved Sampler2D rather than using the GLSL-style textureGrad
+  // helper we had before. This ensures the nonuniform decoration will propagate correctly as otherwise all threads in a warp may potentially sample
+  // from the same texture and cause blocky artifacts on some hardware.
+  return textures[nonuniformEXT(uint(textureIndex))].SampleGrad(samplers[nonuniformEXT(uint(samplerIndex))],
     surfaceInteraction.textureCoordinates,
     gx, gy);
 }

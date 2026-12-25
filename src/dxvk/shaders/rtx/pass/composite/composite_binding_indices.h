@@ -61,16 +61,28 @@
 #define COMPOSITE_SKY_LIGHT_TEXTURE                                 26
 #define COMPOSITE_ACTIVE_PIXEL_MASK_INPUT                           27
 #define COMPOSITE_ACTIVE_LOCAL_PIXEL_COORDS_INPUT                   28
-#define COMPOSITE_PIXEL_SAMPLING_RATE_INPUT                         58
+
+// These bindings map a pixel to its compacted slot under sparse rendering, for reads at pixels other than the thread's own.
+#define COMPOSITE_COMPACTED_PIXEL_INDICES_INPUT                     29
+#define COMPOSITE_TILE_ACTIVE_COUNTS_INPUT                          30
+
+#define COMPOSITE_PIXEL_SAMPLING_RATE_INPUT                         31
+#define COMPOSITE_PRIMARY_SURFACE_FLAGS_INPUT                       32
+#define COMPOSITE_SKY_PROBE_TEXTURE                                 33
+#define COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT                     34
+#define COMPOSITE_PRIMARY_FOREGROUND_RADIANCE_INPUT                 35
+#define COMPOSITE_PRIMARY_FOREGROUND_ATTENUATION_INPUT              36
+#define COMPOSITE_SURFACE_MATERIAL_DATA_INPUT                       37
+
 // NV-DXVK [AerialPerspective]: 3D LUT bound here as Sampler3D so the
 // composite pass can apply distance-based haze to the FINAL radiance
 // (covers direct + indirect + bounce, not just primary emissive).
-#define COMPOSITE_AERIAL_PERSPECTIVE_LUT_INPUT                      29
+#define COMPOSITE_AERIAL_PERSPECTIVE_LUT_INPUT                      58
 
 // Inputs/Outputs
 
-#define COMPOSITE_PRIMARY_ALBEDO_INPUT_OUTPUT                       30
-#define COMPOSITE_ACCUMULATED_FINAL_OUTPUT_INPUT_OUTPUT             31
+#define COMPOSITE_PRIMARY_ALBEDO_INPUT_OUTPUT                       40
+#define COMPOSITE_ACCUMULATED_FINAL_OUTPUT_INPUT_OUTPUT             41
 
 // Outputs
 
@@ -80,3 +92,7 @@
 
 #define COMPOSITE_DEBUG_VIEW_OUTPUT                                 54
 #define COMPOSITE_RAY_RECONSTRUCTION_HIT_DISTANCE_OUTPUT            55
+#define COMPOSITE_PRIMARY_COVERAGE_OUTPUT                           56
+#define COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT                       59
+#define COMPOSITE_NOISELESS_LUMINANCE_OUTPUT                        60
+#define COMPOSITE_COLOR_BEFORE_TRANSPARENCY_OUTPUT                  61

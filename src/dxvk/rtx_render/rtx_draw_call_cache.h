@@ -58,11 +58,15 @@ public:
   CacheState get(const DrawCallState& drawCall, BlasEntry** out);
 
   MultimapType& getEntries() {return m_entries;}
+  // Erase entries with erase(), which also drops them from the exact match index
+  MultimapType::iterator erase(MultimapType::iterator iter);
 
   void clear() {
     m_engineClassIndex.clear();
     m_liveEntries.clear();
     m_entries.clear();
+    m_exactMatchIndex.clear();
+    m_exactMatchKeys.clear();
   }
 
   // NV-DXVK: the RtInstance spatial maps stay on BlasEntry in this fork (the
@@ -87,6 +91,11 @@ public:
                                  const std::function<void(BlasEntry&)>& fn);
 private:
   MultimapType m_entries;
+  // The entry that last matched a draw exactly, by a hash of the draw's exactMatch fields.
+  // An entry's input can change after that, so get() checks a hit with exactMatch.
+  std::unordered_map<XXH64_hash_t, BlasEntry*, XXH64_hash_passthrough> m_exactMatchIndex;
+  // The index key of each indexed entry, so erase() can drop its slot
+  std::unordered_map<const BlasEntry*, XXH64_hash_t> m_exactMatchKeys;
 
   // NV-DXVK [MatBind identity]: secondary index of the SAME BlasEntries,
   // keyed by engine identity (matsys IMaterial* + vertex shader hash)
@@ -108,6 +117,8 @@ private:
   // the entry's class key before dereferencing it as a sibling.
   std::unordered_set<BlasEntry*> m_liveEntries;
 
+  void unindex(const BlasEntry* entry);
+  CacheState findInBucket(const DrawCallState& drawCall, BlasEntry** out);
   BlasEntry* allocateEntry(XXH64_hash_t hash, const DrawCallState& drawCall);
 };
 

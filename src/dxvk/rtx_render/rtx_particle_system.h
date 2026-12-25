@@ -26,6 +26,7 @@
 #include "../dxvk_include.h"
 
 #include "rtx_resources.h"
+#include "rtx_particle_spawn_cache.h"
 #include "rtx/pass/particles/particle_system_binding_indices.h"
 #include <random>
 #include <unordered_map>
@@ -45,13 +46,24 @@ namespace dxvk {
     * - Rendering the particle geometry (vertex and index buffers).
     */
   class RtxParticleSystemManager : public CommonDeviceObject {
+    friend struct ParticleSystemLookupTestAccess;
 
     struct SpawnContext {
       uint32_t numberOfParticles;
       uint32_t instanceId;
+      uint64_t instanceIdentity;
       XXH64_hash_t particleSystemHash;
+      vec4 spawnMaskConstant;
+      bool spawnMaskSupported = false;
+      bool spawnMaskHasTexture = false;
+      uint32_t spawnMaskTextureIndex = BINDING_INDEX_INVALID;
       uint32_t particleOffset;
+      uint32_t particleMapOffset;
+      uint32_t emitterObjectPickingValue;
     };
+
+    static const RtInstance* resolveSpawnInstance(const SpawnContext& spawn, const std::vector<RtInstance*>& instances,
+      std::unordered_map<uint64_t, const RtInstance*>& identities, bool& identitiesBuilt);
 
     class ConservativeCounter : public RcObject {
       const uint32_t m_framesInFlight;
@@ -81,15 +93,23 @@ namespace dxvk {
       Rc<DxvkBuffer> m_spawnContextParticleMapBuffer;
       Rc<DxvkBuffer> m_vb;
       Rc<DxvkBuffer> m_ib;
+      Rc<DxvkBuffer> m_objectPicking;
+      // Stores picking IDs in the draw order of the vertex snapshot taken in submitDrawState().
+      Rc<DxvkBuffer> m_objectPickingSnapshot;
+      // Is set while the picking buffers have just been created by not populated by the geometry pass
+      bool m_populateObjectPickingSnapshot = false;
       Rc<ConservativeCounter> m_count;
       Resources::Resource m_animationState;
 
       XXH64_hash_t m_cachedHash = kEmptyHash;
+      // Container identity uses the original material; rendering identity can use a replacement.
+      const XXH64_hash_t m_lookupHash;
 
     public:
       const MaterialData materialData;
       const LegacyMaterialData legacyMaterialData;
       const CategoryFlags categories;
+      const bool isExternalDraw;
 
       uint64_t lastSpawnTimeMs;
 
@@ -107,16 +127,21 @@ namespace dxvk {
       } animationData;
 
       std::vector<uint16_t> spawnContextParticleMap;
+      std::vector<uint32_t> areaSpawnContexts;
 
       std::mt19937 generator;
 
       uint32_t generationIdx = 0;
 
       ParticleSystem() = delete;
-      ParticleSystem(const RtxParticleSystemDesc& desc, const MaterialData& matData, const LegacyMaterialData& legacyMatData, const CategoryFlags& cats, const uint32_t seed);
+      ParticleSystem(const RtxParticleSystemDesc& desc, const MaterialData& matData, const LegacyMaterialData& legacyMatData, const CategoryFlags& cats, const bool isExternal, const uint32_t seed);
 
       XXH64_hash_t getHash() const {
         return m_cachedHash;
+      }
+
+      XXH64_hash_t getLookupHash() const {
+        return m_lookupHash;
       }
 
       const Rc<ConservativeCounter>& getCounter() const {
@@ -137,6 +162,14 @@ namespace dxvk {
 
       const Rc<DxvkBuffer>& getIndexBuffer() const {
         return m_ib;
+      }
+
+      const Rc<DxvkBuffer>& getObjectPickingBuffer() const {
+        return m_objectPicking;
+      }
+
+      const Rc<DxvkBuffer>& getObjectPickingSnapshotBuffer() const {
+        return m_objectPickingSnapshot;
       }
 
       const Rc<DxvkImageView>& getAnimationDataTexture() const {
@@ -164,12 +197,36 @@ namespace dxvk {
       }
 
       void allocStaticBuffers(DxvkContext* pCtx);
+      void prepareObjectPickingBuffer(DxvkContext* pCtx, bool enabled);
+      void snapshotObjectPickingBuffer(DxvkContext* pCtx, uint32_t numParticles);
+
+    private:
+      void populateObjectPickingSnapshot(DxvkContext* pCtx);
     };
 
     Rc<DxvkBuffer> m_cb;
 
     fast_unordered_cache<std::shared_ptr<ParticleSystem>> m_particleSystems;
     Rc<DxvkBuffer> m_spawnContextsBuffer;
+    Rc<DxvkBuffer> m_spawnDistributionConstants;
+
+    struct SpawnDistribution {
+      Rc<DxvkBuffer> buffer;
+      const BlasEntry* geometry = nullptr;
+      VkDescriptorBufferInfo positions = {};
+      VkDescriptorBufferInfo indices = {};
+      ParticleSpawnAreaMetric metric = {};
+      uint32_t geometryCreated = kInvalidFrameIndex;
+      uint32_t geometryUpdated = kInvalidFrameIndex;
+      uint32_t triangleCount = 0;
+      uint32_t positionOffset = 0;
+      uint16_t positionStride = 0;
+      uint16_t indices32bit = 0;
+      uint32_t frameLastUsed = 0;
+    };
+
+    std::unordered_map<uint64_t, SpawnDistribution> m_spawnDistributionCache;
+    std::vector<Rc<DxvkBuffer>> m_spawnDistributions;
 
     // Monotonically increases as new particle systems are created.  Never decrements.
     uint32_t m_particleSystemCounter = 0;
@@ -216,6 +273,10 @@ namespace dxvk {
     RTX_OPTION("rtx.particles.globalPreset", Vector3, maxSpawnVelocity, Vector3(-1.f), "Maximum velocity of a particle in world space (in centimeters per second) to be used at spawn time.  Negative values imply unlimited.");
     RTX_OPTION("rtx.particles.globalPreset", Vector3, maxTargetVelocity, Vector3(-1.f), "Maximum velocity of a particle in world space (in centimeters per second) at a particles end of life.  Negative values imply unlimited.");
     RTX_OPTION("rtx.particles.globalPreset", bool, useSpawnTexcoords, false, "Use the texture coordinates of the emitter mesh when spawning particles.");
+    RTX_OPTION("rtx.particles.globalPreset", uint32_t, spawnMaskSource, 0, "Birth mask. 0: Off, 1: Source alpha, 2: Linear luminance, 3: Alpha times linear luminance. Rejected births reduce the emission rate.");
+    RTX_OPTION("rtx.particles.globalPreset", uint32_t, spawnMaskResponse, 0, "Birth mask response. 0: Grayscale probability, 1: Cutout threshold.");
+    RTX_OPTION_ARGS("rtx.particles.globalPreset", float, spawnMaskThreshold, 0.5f, "Normalized birth mask cutoff for the Cutout response.", args.minValue = 0.f, args.maxValue = 1.f);
+    RTX_OPTION("rtx.particles.globalPreset", ParticleSpawnDistribution, spawnDistribution, ParticleSpawnDistribution::ByTriangle, "Emitter triangle selection. 0: Equal probability per triangle. 1: Probability proportional to current world-space surface area.");
     RTX_OPTION("rtx.particles.globalPreset", bool, alignParticlesToVelocity, false, "Rotates the particles such that they are always aligned with their direction of travel, in this mode we ignore rotation speed.");
     RTX_OPTION("rtx.particles.globalPreset", bool, enableCollisionDetection, false, "Enables particle collisions with the world.");
     RTX_OPTION("rtx.particles.globalPreset", float, collisionRestitution, .5, "The fraction of velocity retained after a collision with scene geometry. 1.0 = perfectly elastic (no speed loss), 0.0 = completely inelastic (velocity zeroed). Values outside [0,1] will be clamped to this range.");
@@ -243,6 +304,7 @@ namespace dxvk {
 
     void allocStaticBuffers(DxvkContext* ctx);
     void writeSpawnContextsToGpu(RtxContext* ctx);
+    Rc<DxvkBuffer> prepareSpawnDistribution(RtxContext* ctx, const RtInstance& instance, const GpuSpawnContext& spawnContext);
 
     // Returns the spawn prev transform, collapsing it to currTransform on a motion discontinuity.
     Matrix4 resolveSpawnPrevTransform(const RtInstance& instance, const Matrix4& currTransform, const Matrix4& prevTransform, uint32_t currentFrameId);
@@ -276,11 +338,11 @@ namespace dxvk {
       *
       * \param ctx                Command list to perform any potential allocation clears with.
       * \param desc               Description for the particle system.
-      * \param instanceIdx        This is the index into the vector of instances held by instance manager.
+      * \param instance           Emitter whose stable identity survives scene compaction.
       * \param drawCallState      The current draw call state referencing material info.
       * \param renderMaterialData The material preference to apply to particle system
       */
-    void spawnParticles(DxvkContext* ctx, const RtxParticleSystemDesc& desc, const uint32_t instanceIdx, const DrawCallState& drawCallState, const MaterialData& overrideMaterial);
+    void spawnParticles(DxvkContext* ctx, const RtxParticleSystemDesc& desc, const RtInstance& instance, const DrawCallState& drawCallState, const MaterialData& overrideMaterial);
 
     /**
       * Issues the draw state (vertex buffer, index buffer) for rendering particles

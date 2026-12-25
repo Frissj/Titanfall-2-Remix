@@ -34,6 +34,10 @@
 //
 
 
+// eyeBasisU/eyeBasisV/eyeballOrigin below are decoded on the CPU from the game's per-draw-call eye
+// data; see the texTransform layout comment in InstanceManager::updateInstance (rtx_instance_manager.cpp)
+// for what the game actually sends and how these values are derived from it.
+
 // Calculate eye whites tex.coords from a world-space position
 float2 eyeCalcUvWhites(
   const float3 hitPosition, // world space ray hit position on an eye surface
@@ -42,20 +46,76 @@ float2 eyeCalcUvWhites(
   const float3 eyeballOrigin
 )
 {
-  // project world position into eye UV space
-  float2 uvWhites = float2(
-    dot(hitPosition, eyeBasisU), //
-    dot(hitPosition, eyeBasisV)  //
-  );
-
-  // offset by eyeball position, so eyeball is centered at (0,0) UV
-  uvWhites.x += -dot(eyeballOrigin, eyeBasisU);
-  uvWhites.y += -dot(eyeballOrigin, eyeBasisV);
+  // Subtract nearby positions before projecting, rather than cancelling two large dots.
+  const float3 offset = hitPosition - eyeballOrigin;
+  float2 uvWhites = float2(dot(offset, eyeBasisU), dot(offset, eyeBasisV));
 
   // remap the range, as the projection gives [-1,1], but UV is [0,1]
   uvWhites = uvWhites * 0.5 + 0.5f;
 
   return uvWhites;
+}
+
+// Largest eye-texture movement in one frame treated as motion. Larger jumps are a new pose, such as a cut or a different eye.
+static const float kEyeTextureMotionMaxUvDelta = 0.5f;
+// Smallest squared sine of the angle between the previous U and V for which the eye plane is solved.
+static const float kEyeTextureMotionMinBasisSine2 = 1e-6f;
+// Smallest cosine between the eye axis and the surface normal for which a texel is moved along the axis onto the surface.
+static const float kEyeTextureMotionMinAxisCosine = 0.25f;
+
+// Returns in offset where the eye texel currentUv was in the previous frame, relative to the mesh point's previous position.
+// previousOffsetFromOrigin is that previous position minus the previous eyeball origin.
+// Games turn an eye by moving its planar texture projection over still geometry.
+// Adding offset to the geometric motion makes the motion follow the texture.
+// The offset lies on the plane through the previous position with the normal surfaceNormal, the hit triangle's normal.
+// Returns false with offset = 0 when the previous basis is degenerate or the eye axis is nearly parallel to the surface.
+// Returns false with offset = 0 when the texel moved more than kEyeTextureMotionMaxUvDelta or the result is not finite.
+bool eyeCalcTextureMotionOffset(
+  const float2 currentUv, const float3 previousOffsetFromOrigin, const float3 surfaceNormal,
+  const float3 previousEyeBasisU, const float3 previousEyeBasisV,
+  out float3 offset)
+{
+  offset = 0.f;
+
+  const float2 previousUv = eyeCalcUvWhites(previousOffsetFromOrigin, previousEyeBasisU, previousEyeBasisV, float3(0.f));
+  const float2 delta = currentUv - previousUv;
+  if (any(abs(delta) > kEyeTextureMotionMaxUvDelta))
+  {
+    return false;
+  }
+
+  // Solve dot(offset, U) = projected.x and dot(offset, V) = projected.y for an offset in span(U, V),
+  // undoing the [-1,1] -> [0,1] remap of eyeCalcUvWhites.
+  const float2 projected = 2.f * delta;
+  const float uu = dot(previousEyeBasisU, previousEyeBasisU);
+  const float uvDot = dot(previousEyeBasisU, previousEyeBasisV);
+  const float vv = dot(previousEyeBasisV, previousEyeBasisV);
+  const float det = uu * vv - uvDot * uvDot;
+  if (!(det > kEyeTextureMotionMinBasisSine2 * uu * vv))
+  {
+    return false;
+  }
+
+  const float a = (vv * projected.x - uvDot * projected.y) / det;
+  const float b = (uu * projected.y - uvDot * projected.x) / det;
+  const float3 offsetInEyePlane = a * previousEyeBasisU + b * previousEyeBasisV;
+
+  // Moving along the eye axis keeps the texel, since the axis is perpendicular to U and V.
+  const float3 eyeAxis = cross(previousEyeBasisU, previousEyeBasisV);
+  const float axisDotNormal = dot(eyeAxis, surfaceNormal);
+  if (!(abs(axisDotNormal) > kEyeTextureMotionMinAxisCosine * length(eyeAxis)))
+  {
+    return false;
+  }
+
+  const float3 result = offsetInEyePlane - eyeAxis * (dot(offsetInEyePlane, surfaceNormal) / axisDotNormal);
+  if (!all(isfinite(result)))
+  {
+    return false;
+  }
+
+  offset = result;
+  return true;
 }
 
 
@@ -67,99 +127,213 @@ float eyeIsIris(float2 uvWhites, float irisRadius, float transitionSoftness = 0.
 }
 
 
+
+void eyeCalcTangentFrame(float3 u, float3 v, float3 normal,
+  out float3 tangent, out float3 bitangent)
+{
+  const float3 projectedU = u - dot(u, normal) * normal;
+  if (dot(projectedU, projectedU) > 1e-8f)
+  {
+    tangent = normalize(projectedU);
+    bitangent = cross(normal, tangent);
+    bitangent *= dot(bitangent, v) < 0.f ? -1.f : 1.f;
+  }
+  else
+  {
+    // A valid eye projection can still have U parallel to the dome normal.
+    calcOrthonormalBasis(normal, tangent, bitangent);
+  }
+}
+
 void eyeCalcNormalFrame(
-  const float3 hitPosition,
-  const float3 hitTriangleNormal,
-  const float3 viewDirection,
-  const float3 eyeBasisU,
-  const float3 eyeBasisV,
-  const float3 eyeballOrigin,
+  float3 hitPosition,
+  float3 hitTriangleNormal,
+  float3 viewDirection,
+  float3 eyeBasisU,
+  float3 eyeBasisV,
+  float3 eyeballOrigin,
   const float  corneaRadius,
   const float2 uvWhites,
+  const uint   eyeViewModelMode,
   inout float3 outNormal,
   inout float3 outTangent,
   inout float3 outBitangent
 )
 {
+  const float3 worldTriangleNormal = hitTriangleNormal;
+  const float3 worldViewDirection = viewDirection;
+  if (eyeViewModelMode != 0)
+  {
+    const float3x3 toWorld = cb.eyeArgs.corrections[eyeViewModelMode - 1].shadingToWorld;
+    const float3x3 toShading = cb.eyeArgs.corrections[eyeViewModelMode - 1].worldToShading;
+    // Preserve the game's original-world metric, including originally scaled models.
+    // UV covectors alone do not preserve spheres, distances, or reflection angles.
+    hitPosition = mul(toShading, hitPosition - eyeballOrigin);
+    eyeballOrigin = 0.f;
+    hitTriangleNormal = normalize(mul(hitTriangleNormal, toWorld));
+    viewDirection = normalize(mul(toShading, viewDirection));
+    eyeBasisU = mul(eyeBasisU, toWorld);
+    eyeBasisV = mul(eyeBasisV, toWorld);
+  }
+
   float3 eyedir = -normalize(cross(eyeBasisU, eyeBasisV));
 
-  // offset sphere center along eye direction for more bent normals
-  // use different centers for cornea and eyeball, as cornea has a different curvature
-  float3 originForNormal = mix(
-    eyeballOrigin + eyedir * cb.eyeArgs.normalBendingEyeball,
-    eyeballOrigin + eyedir * cb.eyeArgs.normalBendingCornea,
-    eyeIsIris(uvWhites, corneaRadius) //
-  );
+  // eyeballOrigin's depth along eyedir is unreliable (see the texTransform comment in
+  // InstanceManager::updateInstance, rtx_instance_manager.cpp); only its lateral position is used below.
+  float3 offsetFromOrigin = hitPosition - eyeballOrigin;
+  float3 lateralOffset = offsetFromOrigin - eyedir * dot(offsetFromOrigin, eyedir);
 
-  // just a sphere normal
-  outNormal = normalize(hitPosition - originForNormal);
-  // but there's a case when sphere normal can be facing away from view direction
-  // so fix it up so it always produces a normal so that reflection vector would be correct
+  float radius = mix(cb.eyeArgs.normalBendingEyeball, cb.eyeArgs.normalBendingCornea, eyeIsIris(uvWhites, corneaRadius));
+  // Past the dome's edge the normal keeps tilting slowly instead of turning fully sideways,
+  // which gave grazing, over-bright reflections and dark whites toward the eye corners.
+  float domeHeight = sqrt(max(radius * radius - dot(lateralOffset, lateralOffset), 0.2f * radius * radius));
+  // A turned eye shows the eyeball past its equator, which faces back along the eye's axis, as its triangle does.
+  domeHeight *= dot(hitTriangleNormal, eyedir) < 0.f ? -1.f : 1.f;
+
+  // just a sphere normal: eyedir is the eye's forward axis, so the dome bulges along it
+  outNormal = normalize(lateralOffset + eyedir * domeHeight);
+
+  // Match the visible triangle's hemisphere before enforcing reflection clearance.
+  // Reflection is invariant under N -> -N, but lighting is not.
+  outNormal *= dot(outNormal, hitTriangleNormal) < 0.f ? -1.f : 1.f;
   outNormal = getBentNormal(hitTriangleNormal, outNormal, -viewDirection);
 
   // NOTE: eye whites should have a slight noise/variation on normals to look less like a glass,
   //       an approximation might be to sample whites albedo and perturb normals a bit
 
-  outTangent   = normalize(eyeBasisU);
-  outBitangent = normalize(eyeBasisV);
+  eyeCalcTangentFrame(eyeBasisU, eyeBasisV, outNormal, outTangent, outBitangent);
 
-  // orthogonalize tangent
-  outTangent = normalize(outTangent - dot(outTangent, outNormal) * outNormal);
-  // and bitangent
-  outBitangent =
-    normalize(outBitangent - dot(outBitangent, outNormal) * outNormal - dot(outBitangent, outTangent) * outTangent);
+  if (eyeViewModelMode != 0)
+  {
+    outNormal = normalize(mul(outNormal, cb.eyeArgs.corrections[eyeViewModelMode - 1].worldToShading));
+    // Reflection clearance is Euclidean too: enforce it in the final lighting space,
+    // without moving the iris projection along with this safety adjustment.
+    outNormal = getBentNormal(worldTriangleNormal, outNormal, -worldViewDirection);
+    const float3x3 toWorld = cb.eyeArgs.corrections[eyeViewModelMode - 1].shadingToWorld;
+    eyeCalcTangentFrame(mul(toWorld, outTangent), mul(toWorld, outBitangent),
+      outNormal, outTangent, outBitangent);
+  }
 }
 
 
-float2 eyeParallaxUv(
-  float3   eyeballLookDirection, // normal of a iris plane
-  float3   hitNormal,
-  float3   cameraDirection,
-  float    irisDepth,
-  float3x3 worldToTangentSpace
-)
+// Returns whether the view ray reaches the iris through the cornea.
+// Outputs the hit-to-iris shift in whites texture coordinates.
+// Eye radii: eyeball 12 mm, limbus 6 mm, cornea sphere 7.8 mm; the iris is 3.78 mm under the cornea apex.
+// The limbus maps to corneaRadius in whites texture coordinates, which sets the eye's scale.
+bool eyeCalcParallaxOffset(
+  float3 eyeBasisU, float3 eyeBasisV, float3 eyeballOrigin, float3 hitPosition,
+  float3 viewDirection, const float corneaRadius, uint eyeViewModelMode, out float2 parallaxOffset)
 {
-  float3 lensRefractDir = refract(-cameraDirection, hitNormal, 1.0);
+  parallaxOffset = 0.f;
 
-  float heightInLookDir = abs(dot(eyeballLookDirection, -lensRefractDir));
+  if (eyeViewModelMode != 0)
+  {
+    const float3x3 toWorld = cb.eyeArgs.corrections[eyeViewModelMode - 1].shadingToWorld;
+    const float3x3 toShading = cb.eyeArgs.corrections[eyeViewModelMode - 1].worldToShading;
+    hitPosition = mul(toShading, hitPosition - eyeballOrigin);
+    eyeballOrigin = 0.f;
+    eyeBasisU = mul(eyeBasisU, toWorld);
+    eyeBasisV = mul(eyeBasisV, toWorld);
+    viewDirection = normalize(mul(toShading, viewDirection));
+  }
 
-  float3 parallaxOffset = lensRefractDir * (irisDepth / max(heightInLookDir, 0.00001));
+  // Eye space in millimetres, +z along the eye's forward axis (see eyeCalcNormalFrame).
+  const float eyeballRadius = 12.f;
+  const float limbusRadius = 6.f;
+  const float corneaSphereRadius = 1.3f * limbusRadius;
+  const float limbusZ = sqrt(eyeballRadius * eyeballRadius - limbusRadius * limbusRadius);
+  const float corneaZ = limbusZ - sqrt(corneaSphereRadius * corneaSphereRadius - limbusRadius * limbusRadius);
+  const float irisZ = corneaZ + corneaSphereRadius - 3.78f * cb.eyeArgs.irisDepthScale;
+  const float3 axisZ = -normalize(cross(eyeBasisU, eyeBasisV));
+  const float3 axisX = normalize(eyeBasisU);
+  const float3 axisY = cross(axisZ, axisX);
+  // corneaRadius in whites texture coordinates is 2 * corneaRadius / |U| world units (see eyeCalcUvWhites).
+  const float scale = 2.f * corneaRadius / (length(eyeBasisU) * limbusRadius);
 
-  // project world space into tangent/UV space
-  return mul(worldToTangentSpace, parallaxOffset).xy;
+  // The depth of the eye's centre is unknown, so the eye is placed so that its surface passes through the hit at the
+  // hit's distance from the axis: on the cornea within the limbus, on the eyeball outside it.
+  const float3 offset = hitPosition - eyeballOrigin;
+  const float2 lateral = float2(dot(offset, axisX), dot(offset, axisY)) / scale;
+  const float hitRho = length(lateral);
+  const float3 hit = float3(lateral, hitRho < limbusRadius ?
+    corneaZ + sqrt(corneaSphereRadius * corneaSphereRadius - hitRho * hitRho) :
+    sqrt(max(eyeballRadius * eyeballRadius - hitRho * hitRho, 0.f)));
+  const float3 direction = -float3(dot(viewDirection, axisX), dot(viewDirection, axisY), dot(viewDirection, axisZ));
+
+  // The view ray's first entry into the eyeball or the cornea sphere, from a little before the hit.
+  // Note: the nearer entry is chosen with branches, not min() of two ternaries, which Slang miscompiles.
+  const float3 origin = hit - direction * 2.f;
+  const float3 corneaOffset = origin - float3(0.f, 0.f, corneaZ);
+  const float corneaB = dot(corneaOffset, direction);
+  const float corneaDiscriminant = corneaB * corneaB - dot(corneaOffset, corneaOffset) + corneaSphereRadius * corneaSphereRadius;
+  const float eyeballB = dot(origin, direction);
+  const float eyeballDiscriminant = eyeballB * eyeballB - dot(origin, origin) + eyeballRadius * eyeballRadius;
+  float t = -eyeballB - sqrt(max(eyeballDiscriminant, 0.f));
+  if (corneaDiscriminant >= 0.f && (eyeballDiscriminant < 0.f || -corneaB - sqrt(corneaDiscriminant) < t))
+  {
+    t = -corneaB - sqrt(corneaDiscriminant);
+  }
+  if (corneaDiscriminant < 0.f && eyeballDiscriminant < 0.f)
+  {
+    return false;
+  }
+  const float3 entry = origin + direction * t;
+
+  // Refraction at the eye's normal, the eyeball's and the cornea's blended across the limbus.
+  const float corneaWeight = entry.z < 0.f ? 0.f :
+    1.f - smoothstep(limbusRadius - 0.6f, limbusRadius + 0.6f, length(entry.xy));
+  const float3 normal = normalize(lerp(normalize(entry), normalize(entry - float3(0.f, 0.f, corneaZ)), corneaWeight));
+  const float3 refracted = refract(direction, normal, 1.f / 1.376f);
+  if (dot(refracted, refracted) < 1e-6f || refracted.z > -1e-4f)
+  {
+    return false;
+  }
+
+  // The iris recedes by 0.06 per millimetre past the pupil margin (1.6 mm).
+  const float3 irisDirection = normalize(refracted);
+  float irisT = 0.f;
+  for (uint i = 0; i < 3; ++i)
+  {
+    irisT = (irisZ - 0.06f * max(length(entry.xy + irisDirection.xy * irisT) - 1.6f, 0.f) - entry.z) / irisDirection.z;
+  }
+  const float3 iris = entry + irisDirection * irisT;
+  if (length(iris.xy) > limbusRadius + 0.5f)
+  {
+    return false;
+  }
+
+  // The iris point is projected like the whites (eyeCalcUvWhites).
+  const float3 shift = (axisX * (iris.x - hit.x) + axisY * (iris.y - hit.y) + axisZ * (iris.z - hit.z)) * scale;
+  parallaxOffset = 0.5f * float2(dot(shift, eyeBasisU), dot(shift, eyeBasisV));
+  return true;
 }
-
 
 float2 eyeCalcIrisUvParallaxed(
   const float2   uvWhites,
-  const float3   eyeBasisU,
-  const float3   eyeBasisV,
-  const float3   eyeSurfaceHitNormal,
-  const float3x3 worldToTangent, // can be calculated with eyeCalcNormalFrame
-  const float3   viewDirection,
-  const float    irisRadius,
-  const float    irisDepth
+  const float2   parallaxOffset
 )
 {
   float2 uvIris = uvWhites;
   uvIris -= 0.5; // set center to 0
 
-  float3 eyedir           = -normalize(cross(eyeBasisU, eyeBasisV));
-  float  parallaxStrength = eyeIsIris(uvWhites, irisRadius, 0.02);
-
-  uvIris += parallaxStrength * eyeParallaxUv(eyedir, eyeSurfaceHitNormal, viewDirection, irisDepth, worldToTangent);
-
-  // corner case: if parallax moves uv outside iris radius, clamp it back,
-  //              so we don't sample whites texture from iris area
-  float len = length(uvIris);
-  if (parallaxStrength > 0.000001 && len > irisRadius)
-  {
-    uvIris = (uvIris / len) * irisRadius;
-  }
+  uvIris += parallaxOffset;
 
   // NOTE: an eye dilation can be simulated by scaling uvIris
 
   uvIris *= 2;   // iris needs to be 2 times smaller compared to whites in world space
   uvIris += 0.5; // back to center at 0.5
   return uvIris;
+}
+
+// Limbal ring: the iris darkens toward the limbus, to about half at 0.86 of its radius in real eyes.
+// Seen at an angle, the view crosses more of the semi-clear limbus, so the ring darkens and widens.
+// viewCosine is the cosine between the view and the eye's axis.
+float eyeCalcLimbalRing(const float2 uvIris, const float viewCosine)
+{
+  // The limbus is at the cornea edge: irisRadius + 0.04 in whites coordinates, twice that in iris coordinates.
+  const float r = length(uvIris - 0.5f) / (2.f * (cb.eyeArgs.irisRadius + 0.04f));
+  // Light through the limbus falls off with the path length, 1 / cosine: half of it at a head-on view.
+  const float cosine = max(viewCosine, 0.5f);
+  const float strength = (1.f - pow(0.5f, 1.f / cosine)) * cb.eyeArgs.limbalRingScale;
+  return 1.f - strength * smoothstep(mix(0.45f, 0.65f, cosine), 0.92f, r);
 }

@@ -75,6 +75,7 @@
 #include "rtx_texture_manager.h"
 #include "rtx_texture.h"
 #include "rtx_neural_radiance_cache.h"
+#include "rtx_spatially_hashed_radiance_cache.h"
 #include "rtx_ray_reconstruction.h"
 #include "rtx_xess.h"
 #include "rtx_rtxdi_rayquery.h"
@@ -96,6 +97,7 @@
 #include <rtx_shaders/tlas_probe.h>
 #include "rtx_nrd_settings.h"
 #include "rtx_scene_manager.h"
+#include "rtx_sky_compositor.h"
 #include "rtx_sparse_rendering.h"
 
 #include "rtx_cb_types.h"
@@ -112,7 +114,6 @@
 
 #include <ctime>
 #include <fstream>
-#include <nvapi.h>
 
 #include <NvLowLatencyVk.h>
 #include <pclstats.h>
@@ -138,6 +139,14 @@ namespace dxvk {
   namespace tf2 {
     extern std::atomic<uint32_t> g_engineHookCaptureCount;
   }
+
+  struct PendingExternalSkyDraws {
+    using Draw = std::variant<ExternalDrawState, DomeLight>;
+    std::vector<Draw> draws;
+  };
+
+  // Remix API sky layers are linear HDR, so they use a float format for the sky matte and probe.
+  constexpr VkFormat kApiSkyFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
   Metrics Metrics::s_instance;
 
@@ -561,6 +570,8 @@ namespace dxvk {
       static_cast<RtxContext*>(ctx)->markGpuStage();
     };
 
+    m_pendingExternalSkyDraws = std::make_unique<PendingExternalSkyDraws>();
+
     // Note: This may not be the best place to check for these features/properties, they ideally would be specified as
     // required upfront, but there's no good place to do that for this RTX extension (the D3D11 frontend does it before device
     // creation), so instead we just check for what is needed.
@@ -612,7 +623,7 @@ namespace dxvk {
 
     checkOpacityMicromapSupport();
     checkShaderExecutionReorderingSupport();
-    checkNeuralRadianceCacheSupport();
+    checkIndirectLightingSupport();
     reportCpuSimdSupport();
 
     GlobalTime::get().init(RtxOptions::timeDeltaBetweenFrames() * 0.001f);
@@ -713,13 +724,26 @@ namespace dxvk {
   }
 
   void RtxContext::resetScreenResolution(const VkExtent3D& upscaleExtent) {
+    // Defer NGX-dependent resolution setup until a scene needs a camera. This
+    // keeps device creation and raster loading screens independent of NGX, without
+    // temporarily choosing a fallback resolution that would alter camera jitter.
+    if (RtxOptions::isDLSSOrRayReconstructionEnabled() && !m_common->metaNGXContext().isInitializationComplete()) {
+      m_pendingScreenResolution = upscaleExtent;
+      return;
+    }
+    m_pendingScreenResolution.reset();
+
     // Calculate extents based on if DLSS is enabled or not
     const VkExtent3D downscaleExtent = setDownscaleExtent(upscaleExtent);
 
-    // Resize the RT screen dependant buffers (if needed)
+    // Resize the RT screen dependent buffers (if needed)
     getResourceManager().onResize(this, downscaleExtent, upscaleExtent);
 
     uint32_t renderSize[] = { downscaleExtent.width, downscaleExtent.height };
+    uint32_t displaySize[] = { upscaleExtent.width, upscaleExtent.height };
+
+    DlssNeuralRendering& dlssnr = m_common->metaDlssNeuralRendering();
+    dlssnr.setDlssNeuralRenderingSettings(displaySize);
 
     setCameraResolutions(getSceneManager().getCameraManager(), downscaleExtent, upscaleExtent);
 
@@ -733,6 +757,14 @@ namespace dxvk {
     // Therefore reloadTextureWhenResolutionChanged is set to OFF by default to improve performance. 
     if (RtxOptions::reloadTextureWhenResolutionChanged()) {
       getSceneManager().requestTextureVramFree();
+    }
+  }
+
+  void RtxContext::prepareScreenResolution() {
+    if (m_pendingScreenResolution) {
+      const VkExtent3D upscaleExtent = *m_pendingScreenResolution;
+      m_common->metaNGXContext().waitForInitialization();
+      resetScreenResolution(upscaleExtent);
     }
   }
 
@@ -776,17 +808,17 @@ namespace dxvk {
     if (RtxOptions::coveragePickRegionOnly())
       return;
 
-    Rc<DxvkImage> viewZImg    = rtOutput.m_primaryLinearViewZ.image;                                            // R32_SFLOAT
-    Rc<DxvkImage> albedoImg   = rtOutput.m_primaryAlbedo.image;                                                 // A2B10G10R10_UNORM_PACK32
+    Rc<DxvkImage> viewZImg    = rtOutput.m_downscaled.primaryLinearViewZ.image;                                            // R32_SFLOAT
+    Rc<DxvkImage> albedoImg   = rtOutput.m_downscaled.primaryAlbedo.image;                                                 // A2B10G10R10_UNORM_PACK32
     // isAccessedByGPU=false on the aliased reads: with rtx.useDenoiser=False these buffers can be
     // re-aliased (e.g. "RTXDI Confidence 0" handed to "Secondary Cone Radius") before this read,
     // tripping the dev-build WAR-hazard assert (rtx_resources.cpp:325). false skips that bookkeeping
     // for our read-only diagnostic copy; data is valid in the normal (denoiser-on) path.
-    Rc<DxvkImage> directImg   = rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read, false);     // R16G16B16A16_SFLOAT
-    Rc<DxvkImage> indirectImg = rtOutput.m_primaryIndirectDiffuseRadiance.image(Resources::AccessType::Read, false);   // R16G16B16A16_SFLOAT
-    Rc<DxvkImage> normalImg   = rtOutput.m_primaryWorldShadingNormal.image;                                            // R32_UINT (snorm2x16 signed-octahedral)
-    Rc<DxvkImage> illumImg    = rtOutput.m_primaryRtxdiIlluminance[0].image(Resources::AccessType::Read, false);       // R16_SFLOAT (direct illuminance from RTXDI)
-    Rc<DxvkImage> surfIdxImg  = rtOutput.m_sharedSurfaceIndex.image(Resources::AccessType::Read, false);               // R32_UINT (per-pixel surfaceIndex -> RtInstance)
+    Rc<DxvkImage> directImg   = rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read, false);     // R16G16B16A16_SFLOAT
+    Rc<DxvkImage> indirectImg = rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.image(Resources::AccessType::Read, false);   // R16G16B16A16_SFLOAT
+    Rc<DxvkImage> normalImg   = rtOutput.m_downscaled.primaryWorldShadingNormal.image;                                            // R32_UINT (snorm2x16 signed-octahedral)
+    Rc<DxvkImage> illumImg    = rtOutput.m_downscaled.primaryRtxdiIlluminance[0].image(Resources::AccessType::Read, false);       // R16_SFLOAT (direct illuminance from RTXDI)
+    Rc<DxvkImage> surfIdxImg  = rtOutput.m_downscaled.sharedSurfaceIndex.image(Resources::AccessType::Read, false);               // R32_UINT (per-pixel surfaceIndex -> RtInstance)
     // NV-DXVK [MtnConf]: the RTXDI denoiser confidence (R16_SFLOAT) fed to NRD. Captured HERE
     // (after dispatchConfidence, before dispatchDenoise consumes+aliases it) — the composite
     // probe is too late, this buffer gets re-aliased. Theory: confidence~0 on the backdrop
@@ -799,7 +831,7 @@ namespace dxvk {
     // geo is the root (gradient floors confidence -> black; same broken reproject = streak).
     // If it reads large/correct, the gradient is high for another reason (temporal reservoir
     // rejecting the per-frame world-pos drift), not the MV.
-    Rc<DxvkImage> ssmvImg     = rtOutput.m_primaryScreenSpaceMotionVector.image;                                // R16G16_SFLOAT
+    Rc<DxvkImage> ssmvImg     = rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image;                                // R16G16_SFLOAT
     if (viewZImg == nullptr || albedoImg == nullptr || directImg == nullptr || indirectImg == nullptr ||
         normalImg == nullptr || illumImg == nullptr || surfIdxImg == nullptr || confImg == nullptr ||
         ssmvImg == nullptr)
@@ -1506,7 +1538,7 @@ namespace dxvk {
     if (!RtxOptions::logSurfaceCoverage())
       return;
 
-    Rc<DxvkImage> inImg  = rtOutput.m_compositeOutput.image(Resources::AccessType::Read); // R16G16B16A16_SFLOAT (HDR)
+    Rc<DxvkImage> inImg  = rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read); // R16G16B16A16_SFLOAT (HDR)
     Rc<DxvkImage> outImg = rtOutput.m_finalOutput.image(Resources::AccessType::Read);     // R16G16B16A16_SFLOAT ([0,1])
     if (inImg == nullptr || outImg == nullptr)
       return;
@@ -1732,19 +1764,19 @@ namespace dxvk {
     if (!RtxOptions::logSurfaceCoverage())
       return;
 
-    Rc<DxvkImage> compImg    = rtOutput.m_compositeOutput.image(Resources::AccessType::Read, false);   // R16G16B16A16_SFLOAT
-    Rc<DxvkImage> surfIdxImg = rtOutput.m_sharedSurfaceIndex.image(Resources::AccessType::Read, false); // R32_UINT
+    Rc<DxvkImage> compImg    = rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read, false);   // R16G16B16A16_SFLOAT
+    Rc<DxvkImage> surfIdxImg = rtOutput.m_downscaled.sharedSurfaceIndex.image(Resources::AccessType::Read, false); // R32_UINT
     // NV-DXVK [MtnFlags]: also read the per-pixel GeometryFlags (R16_UINT) so we can prove,
     // per black mountain pixel, WHY it is black — specifically whether the primary surface was
     // NOT selected for integration (bit0=primarySelectedIntegrationSurface). Alpha-tested
     // (not-fully-opaque) surfaces are the ones that can flip this bit off, which makes the
     // demodulate pass write zero primary direct radiance -> black after composite.
-    Rc<DxvkImage> flagsImg   = rtOutput.m_sharedFlags.image;                                     // R16_UINT (GeometryFlags) — plain Resource, .image is a field
+    Rc<DxvkImage> flagsImg   = rtOutput.m_downscaled.sharedFlags.image;                                     // R16_UINT (GeometryFlags) — plain Resource, .image is a field
     // NV-DXVK [MtnAtten]: composite multiplies remodulated radiance by primaryAttenuation
     // (R32_UINT packed R11G11B10 UNORM). If a black mtn pixel has atten~0, that multiply is
     // what zeroes it; if atten~1, the kill is the denoiser (demodulate already ran, primSel=1,
     // albedo!=0). This is the elimination probe for the remaining two suspects.
-    Rc<DxvkImage> attenImg   = rtOutput.m_primaryAttenuation.image;                              // R32_UINT (R11G11B10 UNORM)
+    Rc<DxvkImage> attenImg   = rtOutput.m_downscaled.primaryAttenuation.image;                              // R32_UINT (R11G11B10 UNORM)
     // NV-DXVK [MtnDenoise]: m_primaryDirectDiffuseRadiance is denoised IN PLACE (denoise writes
     // back into the same buffer the radiance probe read pre-denoise). This probe runs AFTER
     // dispatchDenoise, so reading it HERE gives the DENOISED direct-diffuse output. Cross-ref:
@@ -1757,23 +1789,23 @@ namespace dxvk {
     // (rtx_resources.cpp:325) — newly exposed when rtx.useDenoiser=False changes the alias ownership.
     // Passing false skips that bookkeeping for our read-only diagnostic copy. Data is valid while the
     // denoiser runs (matches blackPct); meaningless-but-harmless when the denoiser is off.
-    Rc<DxvkImage> denoImg    = rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read, false);  // R16G16B16A16_SFLOAT (DENOISED here)
+    Rc<DxvkImage> denoImg    = rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read, false);  // R16G16B16A16_SFLOAT (DENOISED here)
     // NV-DXVK [MtnNrdIn]: the three NRD inputs we have NOT yet ruled out, to discover WHY the
     // denoiser zeroes these lit pixels. Split per-VS into BLACK vs LIT pixels and compare:
     //   viewZ   (R32F)            — extreme/discontinuous viewZ breaks NRD edge-stopping
     //   normal  (A2B10G10R10)     — degenerate/missing normals (this VS has nb=0) collapse NRD weights
     //   disoccMix (R16F)          — NRD's own disocclusion signal; high on black px = NRD disoccluding
     // If BLACK px differ from LIT px of the SAME surface on any of these, that input is the kill driver.
-    Rc<DxvkImage> vzImg      = rtOutput.m_primaryLinearViewZ.image;                                                                        // R32_SFLOAT
-    Rc<DxvkImage> nrImg      = rtOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.image(Resources::AccessType::Read, false);  // A2B10G10R10 (NRD normal input)
-    Rc<DxvkImage> dmImg      = rtOutput.m_primaryDisocclusionThresholdMix.image;                                                            // R16_SFLOAT
+    Rc<DxvkImage> vzImg      = rtOutput.m_downscaled.primaryLinearViewZ.image;                                                                        // R32_SFLOAT
+    Rc<DxvkImage> nrImg      = rtOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.image(Resources::AccessType::Read, false);  // A2B10G10R10 (NRD normal input)
+    Rc<DxvkImage> dmImg      = rtOutput.m_downscaled.primaryDisocclusionThresholdMix.image;                                                            // R16_SFLOAT
     // NV-DXVK [MtnNrdIn] the motion vector NRD ACTUALLY reprojects its temporal history with
     // (denoiseInput.motionVector = m_primaryVirtualMotionVector, NOT the screen-space MV the
     // earlier ssmv probe read). The "black clears in BLOCKS when something passes in front"
     // symptom = NRD accumulating bad history via wrong reprojection, reset on disocclusion. If
     // the VIRTUAL MV is large/wrong on the black px vs lit px, that is the reprojection driving
     // the accumulate-to-black. R16G16B16A16_SFLOAT.
-    Rc<DxvkImage> mvImg      = rtOutput.m_primaryVirtualMotionVector.image(Resources::AccessType::Read, false);                             // R16G16B16A16_SFLOAT
+    Rc<DxvkImage> mvImg      = rtOutput.m_downscaled.primaryVirtualMotionVector.image(Resources::AccessType::Read, false);                             // R16G16B16A16_SFLOAT
     if (compImg == nullptr || surfIdxImg == nullptr || flagsImg == nullptr || attenImg == nullptr || denoImg == nullptr ||
         vzImg == nullptr || nrImg == nullptr || dmImg == nullptr || mvImg == nullptr)
       return;
@@ -2154,7 +2186,7 @@ namespace dxvk {
     if ((frameId % kPeriod) != 0u)
       return;
 
-    Rc<DxvkImage> compImg = rtOutput.m_compositeOutput.image(Resources::AccessType::Read);  // R16G16B16A16_SFLOAT
+    Rc<DxvkImage> compImg = rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read);  // R16G16B16A16_SFLOAT
     if (compImg == nullptr)
       return;
     const VkExtent3D ext = compImg->info().extent;
@@ -2261,7 +2293,7 @@ namespace dxvk {
     }));
   }
 
-  VkExtent3D RtxContext::onInjectRtxFrameBegin(const VkExtent3D& upscaledExtent) {
+  void RtxContext::onInjectRtxFrameBegin(const VkExtent3D& downscaledExtent, const VkExtent3D& upscaledExtent) {
     auto logRenderPassRaytraceModeRayQuery = [=](const char* renderPassName, auto mode) {
       switch (mode) {
       case decltype(mode)::RayQuery:
@@ -2314,26 +2346,10 @@ namespace dxvk {
       m_resetHistory = true;
     }
 
-    // Calculate extents based on if DLSS is enabled or not
-    VkExtent3D downscaledExtent = setDownscaleExtent(upscaledExtent);
-
-    if (!getResourceManager().validateRaytracingOutput(downscaledExtent, upscaledExtent)) {
-      Logger::debug("Raytracing output resources were not available to use this frame, so we must re-create inline.");
-
-      resetScreenResolution(upscaledExtent);
-    }
-    // The outputs can be the right size while the cameras are new: a live code
-    // reload rebuilds the scene and not the outputs.
-    setCameraResolutions(getSceneManager().getCameraManager(), downscaledExtent, upscaledExtent);
-
     const RtCamera& mainCamera = getSceneManager().getCamera();
     m_resetHistory = m_resetHistory || mainCamera.isViewHistoryInvalidated(m_device->getCurrentFrameId());
 
-    // Call onFrameBegin callbacks for RtxPases
-    // Note: this needs to be called after resetScreenResolution() call in a frame
-    // since an RtxPass may alias some of its resources with the ones created in createRaytracingOutput()
-    getResourceManager().onFrameBegin(this, getCommonObjects()->getTextureManager(), getSceneManager(), downscaledExtent,
-                                      upscaledExtent, m_resetHistory, mainCamera.isCameraCut());
+    checkIndirectLightingSupport();
 
     // NV-DXVK [ResetHistoryTrigger]: m_resetHistory is what actually blanks the
     // denoiser/integrate history -> path-traced GEOMETRY goes near-black for one
@@ -2350,6 +2366,19 @@ namespace dxvk {
       m_resetHistory = true;
       m_prevIntegrateIndirectMode = RtxOptions::integrateIndirectMode();
     }
+
+    // Force history reset on sparse rendering sampling rate change, so the image converges at the new rate from scratch
+    const float sparseRenderingSamplingRate = m_common->metaSparseRendering().getSamplingRate();
+    if (sparseRenderingSamplingRate != m_prevSparseRenderingSamplingRate) {
+      m_resetHistory = true;
+      m_prevSparseRenderingSamplingRate = sparseRenderingSamplingRate;
+    }
+
+    // Call onFrameBegin callbacks for RtxPases
+    // Note: this needs to be called after resetScreenResolution() call in a frame
+    // since an RtxPass may alias some of its resources with the ones created in Resources::onResize()
+    getResourceManager().onFrameBegin(this, getCommonObjects()->getTextureManager(), getSceneManager(), downscaledExtent,
+                                      upscaledExtent, m_resetHistory, mainCamera.isCameraCut());
 
     const bool rhNrcReset = (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache &&
                              m_common->metaNeuralRadianceCache().isResettingHistory());
@@ -2395,8 +2424,6 @@ namespace dxvk {
         dlss.release();
       }
     }
-
-    return downscaledExtent;
   }
 
   void RtxContext::onInjectRtxFrameEnd(bool rayTracedThisFrame) {
@@ -2404,6 +2431,7 @@ namespace dxvk {
       Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
       m_common->metaNeuralRadianceCache().onFrameEnd(rtOutput);
+      m_common->metaSpatiallyHashedRadianceCache().onFrameEnd(rtOutput);
       rtOutput.onFrameEnd();
     }
 
@@ -2652,10 +2680,15 @@ namespace dxvk {
 
     m_device->setPresentThrottleDelay(computedPresentThrottleDelay);
 
+    // Scheduled capture requests are queued before the early outs below so they stay pending until a ray traced frame services them.
+    const Rc<GameCapturer> capturer = common->capturer();
+    capturer->triggerScheduledCapture(m_device->getCurrentFrameId());
+
     // Early out if ray tracing is not supported or if Remix has already been injected
 
     if (!m_rayTracingSupported) {
       ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing doesn't appear to be supported on this HW.")));
+      capturer->reportPendingCaptureBlocked("ray tracing is not supported on this hardware");
       return;
     }
 
@@ -2672,11 +2705,22 @@ namespace dxvk {
       m_frameLastInjected = m_device->getCurrentFrameId();
     }
 
-    if (RtxOptions::upscalerType() == UpscalerType::DLSS && !common->metaDLSS().supportsDLSS()) {
+    // Loading screens can present while NGX initializes, but the first ray-traced
+    // scene must wait for its capabilities. Skipping valid scene frames here would
+    // make temporal history and frame-based screenshots/captures depend on NGX timing.
+    auto& ngxContext = common->metaNGXContext();
+    if (isRaytracingEnabled && isCameraValid && !asyncShaderCompilationActive && !ngxContext.isInitializationComplete()) {
+      ngxContext.waitForInitialization();
+    }
+    const bool ngxInitializationComplete = ngxContext.isInitializationComplete();
+
+    // Pending capabilities are not unsupported capabilities. Preserve the user's
+    // requested features while the loading screen is being rendered.
+    if (ngxInitializationComplete && RtxOptions::upscalerType() == UpscalerType::DLSS && !common->metaDLSS().supportsDLSS()) {
       RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
     }
 
-    if (DxvkDLFG::enable() && !common->metaDLFG().supportsDLFG()) {
+    if (ngxInitializationComplete && DxvkDLFG::enable() && !common->metaDLFG().supportsDLFG()) {
       DxvkDLFG::enable.setDeferred(false);
     }
     
@@ -2713,7 +2757,7 @@ namespace dxvk {
     testTraceSample.effectiveDeltaMs = GlobalTime::get().deltaTimeMs();
     testTraceSample.realWallDeltaMs = GlobalTime::get().realDeltaTimeMs();
     testTraceSample.gpuIdleTimeMs = gpuIdleTimeMilliseconds;
-    testTraceSample.surfaceCount = getSceneManager().getAccelManager().getSurfaceCount();
+    testTraceSample.surfaceCount = getSceneManager().getSurfaceCount();
     testTraceSample.shaderCompileInflightCount = getCommonObjects()->pipelineManager().remixShaderCompilationCount();
     testTraceSample.debugViewMode = m_common->metaDebugView().getDebugViewIndex();
     testTraceSample.compositeDebugViewMode = m_common->metaDebugView().getCompositeDebugViewIndex();
@@ -2728,7 +2772,8 @@ namespace dxvk {
     bool raytracedThisFrame = false;
 
     // Note: Only engage ray tracing when it is enabled, the camera is valid and when no shaders are currently being compiled asynchronously (as
-    // trying to render before shaders are done compiling will cause Remix to block).
+    // trying to render before shaders are done compiling will cause Remix to block). NGX capabilities are ready
+    // here because a renderable scene waits for initialization above.
     if (isRaytracingEnabled && isCameraValid && !asyncShaderCompilationActive) {
       if (targetImage == nullptr) {
         targetImage = m_state.om.renderTargets.color[0].view->image();  
@@ -2750,11 +2795,6 @@ namespace dxvk {
       const bool captureScreenImage = s_triggerScreenshot || (captureTestScreenshot && !s_capturePrePresentTestScreenshot);
       const bool captureDebugImage = RtxOptions::captureDebugImage();
       
-      if (s_triggerUsdCapture) {
-        s_triggerUsdCapture = false;
-        m_common->capturer()->triggerNewCapture();
-      }
-
       if (captureTestScreenshot) {
         Logger::info(str::format("RTX: Test screenshot capture triggered"));
         Logger::info(str::format("RTX: Use separate denoiser ", RtxOptions::denoiseDirectAndIndirectLightingSeparately()));
@@ -2777,8 +2817,24 @@ namespace dxvk {
       // point takeScreenshot()/dumpImageToFile() is already used.
       dumpOnScreenAlbedosOnce();
 
-      RtxParticleSystemManager& particles = m_device->getCommon()->metaParticleSystem();
-      particles.submitDrawState(this);
+      // A resize flushes the command list.
+      // It runs before the scene's textures are tracked on that list, because the frame's descriptors refer to them.
+      const VkExtent3D downscaledExtent = setDownscaleExtent(targetImage->info().extent);
+
+      if (!getResourceManager().validateRaytracingOutput(downscaledExtent, targetImage->info().extent)) {
+        Logger::debug("Raytracing output resources were not available to use this frame, so we must re-create inline.");
+
+        resetScreenResolution(targetImage->info().extent);
+      }
+      // The outputs can be the right size while the cameras are new: a live code
+      // reload rebuilds the scene and not the outputs.
+      setCameraResolutions(getSceneManager().getCameraManager(), downscaledExtent, targetImage->info().extent);
+
+      {
+        ScopedGpuProfileZone(this, "Particle Draw State");
+        RtxParticleSystemManager& particles = m_device->getCommon()->metaParticleSystem();
+        particles.submitDrawState(this);
+      }
 
       this->spillRenderPass(false);
       markTail(tTail, perfFrame.tail_preTexUs);
@@ -2793,11 +2849,18 @@ namespace dxvk {
       beginGpuStageFrame();
       markGpuStage();  // t0
 
-      getCommonObjects()->getTextureManager().submitTexturesToDeviceLocal(this, m_execBarriers, m_execAcquires);
-      markTail(tTail, perfFrame.tail_texUploadUs);
-      markGpuStage();  // texUpload
+      {
+        ScopedGpuProfileZone(this, "Texture Upload");
 
-      m_execBarriers.recordCommands(m_cmd);
+        // GPU-resident Remix API materials register their textures here,
+        // so texture upload and bindless descriptor generation see the same texture table this frame.
+        getSceneManager().prepareSceneResources();
+        getCommonObjects()->getTextureManager().submitTexturesToDeviceLocal(this, m_execBarriers, m_execAcquires);
+        markTail(tTail, perfFrame.tail_texUploadUs);
+        markGpuStage();  // texUpload
+
+        m_execBarriers.recordCommands(m_cmd);
+      }
 
       ScopedGpuProfileZone(this, "InjectRTX");
 
@@ -2978,7 +3041,7 @@ namespace dxvk {
       // place in front of the scene build, so no frame's collection is skipped.
       if (s_gcDeferredPending) {
         s_gcDeferredPending = false;
-        getSceneManager().garbageCollection();
+        getSceneManager().garbageCollection(this);
       }
 
       // Update all the GPU buffers needed to describe the scene
@@ -3023,7 +3086,7 @@ namespace dxvk {
       if (!tlasReady) {
         ONCE(Logger::warn("[RTX] Skipping RT dispatch this frame: Opaque TLAS is not yet built (no valid geometry submitted, or BLAS build pending)"));
       }
-      if (getSceneManager().getSurfaceBuffer() != nullptr && tlasReady) {
+      if (getSceneManager().hasRenderableScene() && tlasReady) {
 
         // [Perf.Frame] per-stage CPU wall time. Fills the outer perfFrame; the actual log line is
         // emitted at end-of-injectRTX (ungated, 5s wallclock throttle).
@@ -3060,19 +3123,21 @@ namespace dxvk {
         //     91 ms of GPU work, and the next split goes inside it.
         markGpuStage();  // gpuDrain — GPU catch-up before onFrameBegin records anything
 
-        VkExtent3D downscaledExtent = onInjectRtxFrameBegin(targetImage->info().extent);
+        onInjectRtxFrameBegin(downscaledExtent, targetImage->info().extent);
+        rasterizePendingExternalSkyDraws();
         markStage(tStage, perfFrame.onFrameBeginUs);
         markGpuStage();
 
         Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
-        if (common->metaNGXContext().supportsDLFG()) {
-          rtOutput.m_primaryDepthQueue.next();
-          rtOutput.m_primaryScreenSpaceMotionVectorQueue.next();
+        // The queues are empty while frame generation is off, see Resources::createDlfgResourceQueues.
+        if (rtOutput.m_downscaled.dlfgDepthQueue[1].isValid()) {
+          rtOutput.m_downscaled.dlfgScreenSpaceMotionVectorQueue.next();
+          rtOutput.m_downscaled.dlfgDepthQueue.next();
         }
 
-        rtOutput.m_primaryDepth = rtOutput.m_primaryDepthQueue.get();
-        rtOutput.m_primaryScreenSpaceMotionVector = rtOutput.m_primaryScreenSpaceMotionVectorQueue.get();
+        rtOutput.m_downscaled.dlfgScreenSpaceMotionVector = rtOutput.m_downscaled.dlfgScreenSpaceMotionVectorQueue.get();
+        rtOutput.m_downscaled.dlfgDepth = rtOutput.m_downscaled.dlfgDepthQueue.get();
 
         getCommonObjects()->getTextureManager().prepareSamplerFeedback(this);
 
@@ -3138,9 +3203,14 @@ namespace dxvk {
         captureMountainRadianceProbe(rtOutput);
 
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("baseReflectivity", rtOutput.m_primaryBaseReflectivity.image(Resources::AccessType::Read));
-          takeScreenshot("sharedSubsurfaceData", rtOutput.m_sharedSubsurfaceData.image);
-          takeScreenshot("sharedSubsurfaceDiffusionProfileData", rtOutput.m_sharedSubsurfaceDiffusionProfileData.image);
+          takeScreenshot("baseReflectivity", rtOutput.m_downscaled.primaryBaseReflectivity.image(Resources::AccessType::Read));
+          // The subsurface buffers only exist while the scene has subsurface or thin opaque materials, see Resources::onFrameBegin.
+          if (rtOutput.m_downscaled.sharedSubsurfaceData.isValid()) {
+            takeScreenshot("sharedSubsurfaceData", rtOutput.m_downscaled.sharedSubsurfaceData.image);
+          }
+          if (rtOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.isValid()) {
+            takeScreenshot("sharedSubsurfaceDiffusionProfileData", rtOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.image);
+          }
         }
 
         // Demodulation
@@ -3150,8 +3220,8 @@ namespace dxvk {
 
         // Note: Primary direct diffuse/specular radiance textures noisy and in a demodulated state after demodulation step.
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("noisyDiffuse", rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
-          takeScreenshot("noisySpecular", rtOutput.m_primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("noisyDiffuse", rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("noisySpecular", rtOutput.m_downscaled.primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
         }
 
         // Denoising
@@ -3161,8 +3231,8 @@ namespace dxvk {
 
         // Note: Primary direct diffuse/specular radiance textures denoised but in a still demodulated state after denoising step.
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("denoisedDiffuse", rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
-          takeScreenshot("denoisedSpecular", rtOutput.m_primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("denoisedDiffuse", rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("denoisedSpecular", rtOutput.m_downscaled.primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
         }
 
         // Composition
@@ -3188,7 +3258,7 @@ namespace dxvk {
         markGpuStage();
 
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("rtxImagePostComposite", rtOutput.m_compositeOutput.resource(Resources::AccessType::Read).image);
+          takeScreenshot("rtxImagePostComposite", rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::Read).image);
         }
 
         getCommonObjects()->getTextureManager().copySamplerFeedbackToHost(this);
@@ -3246,11 +3316,17 @@ namespace dxvk {
             rtOutput.m_finalOutput.resource(Resources::AccessType::Write).image,
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             { 0, 0, 0 },
-            rtOutput.m_compositeOutput.image(Resources::AccessType::Read),
+            rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read),
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             { 0, 0, 0 },
-            rtOutput.m_compositeOutputExtent);
+            rtOutput.m_downscaled.compositeOutputExtent);
         }
+
+        // Updates the temporal variance map from the linear HDR output of DLSS-RR, and evaluates the signal importance.
+        // The next frame's importance pass reads the outputs.
+        m_common->metaSparseRendering().dispatchTemporalVarianceMap(
+          *this, rtOutput, rtOutput.m_finalOutput.view(Resources::AccessType::Read));
+
         m_previousUpscaler = m_currentUpscaler;
         markStage(tStage, perfFrame.upscalerUs);
         markGpuStage();
@@ -3271,19 +3347,24 @@ namespace dxvk {
           getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
           rtOutput);
 
+        // Measures the exposure itself when it runs.
+        const bool dlssNrEnabled = dispatchDlssNR(rtOutput);
+
         // Measured here, not at tone mapping: the game measures its scene before the glow goes on.
-        this->spillRenderPass(false);
-        this->unbindComputePipeline();
-        m_common->metaAutoExposure().dispatch(this,
-          getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
-          rtOutput, GlobalTime::get().deltaTimeMs());
+        if (!dlssNrEnabled) {
+          this->spillRenderPass(false);
+          this->unbindComputePipeline();
+          m_common->metaAutoExposure().dispatch(this,
+            getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
+            rtOutput, GlobalTime::get().deltaTimeMs());
+        }
 
         dispatchBloom(rtOutput);
 
         // Motion blur runs before tonemapping while the image is still in linear HDR space.
         dispatchPostFxMotionBlur(rtOutput);
 
-        dispatchToneMapping(rtOutput);
+        dispatchToneMapping(rtOutput, /* updateAutoExposure = */ false);
 
         // Lens effects (chromatic aberration, vignette) run AFTER tonemapping. They are
         // display-space artifacts so they operate on post-tonemap LDR data.
@@ -3314,10 +3395,10 @@ namespace dxvk {
           }
           
           if (captureDebugImage) {
-            takeScreenshot("albedo", rtOutput.m_primaryAlbedo.image);
-            takeScreenshot("worldNormals", rtOutput.m_primaryWorldShadingNormal.image);
-            takeScreenshot("worldMotion", rtOutput.m_primaryVirtualMotionVector.image(Resources::AccessType::Read));
-            takeScreenshot("linearZ", rtOutput.m_primaryLinearViewZ.image);
+            takeScreenshot("albedo", rtOutput.m_downscaled.primaryAlbedo.image);
+            takeScreenshot("worldNormals", rtOutput.m_downscaled.primaryWorldShadingNormal.image);
+            takeScreenshot("worldMotion", rtOutput.m_downscaled.primaryVirtualMotionVector.image(Resources::AccessType::Read));
+            takeScreenshot("linearZ", rtOutput.m_downscaled.primaryLinearViewZ.image);
           }
         }
 
@@ -3426,6 +3507,32 @@ namespace dxvk {
 
       m_framesWithoutValidScene = 0;
     } else {
+      if (!isRaytracingEnabled) {
+        capturer->reportPendingCaptureBlocked("ray tracing is disabled");
+      } else if (!isCameraValid) {
+        capturer->reportPendingCaptureBlocked("no valid camera is detected");
+      } else {
+        capturer->reportPendingCaptureBlocked("shaders are still compiling");
+      }
+
+      if (GpuResidentScene* scene = getSceneManager().tryGpuResidentScene()) {
+        gpuResidentSceneResolveDeferredFrees(
+          *scene,
+          getSceneManager(),
+          [&] {
+            // Frames without a scene skip the per-frame scene preparation,
+            // so the pending removals are submitted here before new uploads reuse their memory.
+            getSceneManager().prepareSceneResources();
+            getCommonObjects()->getTextureManager().submitTexturesToDeviceLocal(
+              this, m_execBarriers, m_execAcquires);
+            m_execBarriers.recordCommands(m_cmd);
+            getSceneManager().prepareSceneData(this, m_execBarriers);
+            m_execBarriers.recordCommands(m_cmd);
+            flushCommandList();
+            m_device->waitForIdleAndReleaseResources();
+          });
+      }
+
       // If raytracing is only disabled because we don't have shaders available, we don't want to clear the scene.
       // This frequently happens for a single frame when a cached shader is being fetched, and causes the Logic 
       // graph state to be reset - which is problematic since Logic graphs often trigger shader fetches.
@@ -3511,7 +3618,7 @@ namespace dxvk {
     if (s_gcDeferredPending) {
       s_gcDeferredPending = false;
       flushCommandList();
-      getSceneManager().garbageCollection();
+      getSceneManager().garbageCollection(this);
     }
 
     onInjectRtxFrameEnd(raytracedThisFrame);
@@ -3631,9 +3738,13 @@ namespace dxvk {
 
     // apply changes to RtxOptions after the frame has ended
     RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
+    // Clears before the next frame, so that it does not render the old scene with the new options.
+    getSceneManager().clearIfRequested(this);
+    // The initializer's clear has no context, so release the bindings to its resources here.
+    getSceneManager().releaseClearedBindings(*this);
 
     // Update stats
-    updateMetrics(gpuIdleTimeMilliseconds);
+    updateMetrics(gpuIdleTimeMilliseconds, raytracedThisFrame);
 
     m_resetHistory = false;
 
@@ -3791,7 +3902,7 @@ namespace dxvk {
       return;
     }
 
-    Rc<DxvkImage> srcImage = rtOutput.m_sharedSurfaceIndex.image(Resources::AccessType::Read);
+    Rc<DxvkImage> srcImage = rtOutput.m_downscaled.sharedSurfaceIndex.image(Resources::AccessType::Read);
     if (srcImage == nullptr) {
       return;
     }
@@ -4167,7 +4278,7 @@ namespace dxvk {
   void RtxContext::recordPrimaryMissCountReadback(
       const Resources::RaytracingOutput& rtOutput,
       float missLinearViewZ) {
-    if (rtOutput.m_primaryLinearViewZ.image == nullptr) {
+    if (rtOutput.m_downscaled.primaryLinearViewZ.image == nullptr) {
       return;
     }
 
@@ -4181,8 +4292,8 @@ namespace dxvk {
         }), tasks.end());
     }
 
-    const VkExtent3D pvzExtent = rtOutput.m_primaryLinearViewZ.image->info().extent;
-    const VkFormat pvzFormat = rtOutput.m_primaryLinearViewZ.image->info().format;
+    const VkExtent3D pvzExtent = rtOutput.m_downscaled.primaryLinearViewZ.image->info().extent;
+    const VkFormat pvzFormat = rtOutput.m_downscaled.primaryLinearViewZ.image->info().format;
     if (pvzFormat != VK_FORMAT_R32_SFLOAT) {
       ONCE(Logger::warn(str::format(
         "[SkyTrace.primaryMiss] expected R32_SFLOAT (",
@@ -4260,7 +4371,7 @@ namespace dxvk {
     // (valid small indices — a shading/material problem, not geometry). In a SKY
     // frame it names the dominant hit surface index (cross-ref to a VS).
     Rc<DxvkImage> surfImg =
-      rtOutput.m_sharedSurfaceIndex.image(Resources::AccessType::Read, /*isAccessedByGPU=*/ false);
+      rtOutput.m_downscaled.sharedSurfaceIndex.image(Resources::AccessType::Read, /*isAccessedByGPU=*/ false);
     Rc<DxvkBuffer> surfReadbackDst;
     bool haveSurf = false;
     if (surfImg != nullptr
@@ -4291,7 +4402,7 @@ namespace dxvk {
       readbackDst, /*dstOffset=*/ 0,
       kBytesPerTexel,                 // dstRowAlignment
       kBytesPerTexel * tileW,         // dstSliceAlignment
-      rtOutput.m_primaryLinearViewZ.image, subres,
+      rtOutput.m_downscaled.primaryLinearViewZ.image, subres,
       VkOffset3D { offX, offY, 0 },
       VkExtent3D { tileW, tileH, 1u });
 
@@ -5189,6 +5300,10 @@ namespace dxvk {
       injectRTX(cachedReflexFrameId, targetImage);
     }
 
+    // Sky draws still waiting for a main camera must not leak into the next frame.
+    m_delayedRayTracedSky.clear();
+    discardPendingExternalSkyDraws();
+
 #ifdef REMIX_DEVELOPMENT
     queryAvailableResourceAliasing();
     analyzeResourceAliasing();
@@ -5227,25 +5342,63 @@ namespace dxvk {
     }
     s_triggerScreenshot = false;
 
-    // Some time in the future kill process
-    if (m_triggerDelayedTerminate &&
-        (m_device->getCurrentFrameId() > m_terminateAppFrameNum) &&
-        m_common->capturer()->isIdle()) {
-      Logger::info(str::format("RTX: Terminating application"));
-      Metrics::serialize();
-      getCommonObjects()->metaExporter().waitForAllExportsToComplete();
+    // Some time in the future kill process.
+    // Captures only advance on frames that can ray trace a scene, so pending requests are cancelled after a timeout.
+    if (m_triggerDelayedTerminate && (m_device->getCurrentFrameId() > m_terminateAppFrameNum)) {
+      const Rc<GameCapturer> capturer = m_common->capturer();
+      const float timeoutSeconds = GameCapturer::pendingRequestTerminateTimeoutSeconds();
+      const auto timeout = std::chrono::duration_cast<CaptureTerminationGuard::Clock::duration>(std::chrono::duration<float>(timeoutSeconds));
+      const CaptureTerminationGuard::Action action =
+        m_captureTerminationGuard.update(!capturer->isIdle(), capturer->hasPendingCapture(), CaptureTerminationGuard::Clock::now(), timeout);
 
-      env::killProcess();
+      if (action == CaptureTerminationGuard::Action::CancelPendingRequest) {
+        capturer->cancelPendingCapture(str::format("DXVK_TERMINATE_APP_FRAME waited ", timeoutSeconds, " seconds for it to start"));
+      }
+
+      if (action != CaptureTerminationGuard::Action::Wait) {
+        Logger::info(str::format("RTX: Terminating application"));
+        Metrics::serialize();
+        getCommonObjects()->metaExporter().waitForAllExportsToComplete();
+
+        env::killProcess();
+      }
     }
 
     // This needs to happen at the end of frame, after ImGUI rendering
     GpuMemoryTracker::onFrameEnd();
   }
 
-  void RtxContext::updateMetrics(const float gpuIdleTimeMilliseconds) const {
+  void RtxContext::updateMetrics(const float gpuIdleTimeMilliseconds, const bool raytracedThisFrame) {
     ScopedCpuProfileZone();
-    Metrics::logRollingAverage(Metric::dxvk_average_frame_time_ms, GlobalTime::get().realDeltaTimeMs()); // In milliseconds
-    Metrics::logRollingAverage(Metric::dxvk_gpu_idle_time_ms, gpuIdleTimeMilliseconds); // In milliseconds
+    const uint32_t frameId = m_device->getCurrentFrameId();
+    if (raytracedThisFrame && m_firstRaytracedFrameId == kInvalidFrameIndex) {
+      m_firstRaytracedFrameId = frameId;
+    }
+
+    // injectRTX can run twice in a frame with an invalid camera, so sample once per frame. GPU idle time from a repeat call carries into the next sample.
+    m_metricsGpuIdleTimeMs += gpuIdleTimeMilliseconds;
+    if (m_lastMetricsFrameId == frameId) {
+      return;
+    }
+    m_lastMetricsFrameId = frameId;
+    const float frameGpuIdleTimeMs = m_metricsGpuIdleTimeMs;
+    m_metricsGpuIdleTimeMs = 0.0f;
+
+    const float timeSinceStartMs = static_cast<float>(GlobalTime::get().realTimeSinceStartMs());
+    Metrics::logFloat(Metric::dxvk_total_time_ms, timeSinceStartMs);
+    Metrics::logFloat(Metric::dxvk_frame_count, static_cast<float>(frameId));
+
+    // Samples taken here measure the previous frame, so warmup ends one frame later than the frame count suggests.
+    const uint32_t warmupFrames = RtxOptions::Automation::metricsWarmupFrames();
+    const bool isWarmup = warmupFrames > 0 &&
+                          (m_firstRaytracedFrameId == kInvalidFrameIndex || frameId <= m_firstRaytracedFrameId + warmupFrames);
+    if (isWarmup) {
+      Metrics::logFloat(Metric::dxvk_warmup_time_ms, timeSinceStartMs);
+      return;
+    }
+
+    Metrics::logAverage(Metric::dxvk_average_frame_time_ms, GlobalTime::get().realDeltaTimeMs()); // In milliseconds
+    Metrics::logAverage(Metric::dxvk_gpu_idle_time_ms, frameGpuIdleTimeMs); // In milliseconds
     uint64_t vidUsageMib = 0;
     uint64_t sysUsageMib = 0;
     const VkPhysicalDeviceMemoryProperties memprops = m_device->adapter()->memoryProperties();
@@ -5260,10 +5413,8 @@ namespace dxvk {
         sysUsageMib += m_device->getMemoryStats(i).totalUsed() >> 20;
       }
     }
-    Metrics::logRollingAverage(Metric::dxvk_vid_memory_usage_mb, static_cast<float>(vidUsageMib)); // In MB
-    Metrics::logRollingAverage(Metric::dxvk_sys_memory_usage_mb, static_cast<float>(sysUsageMib)); // In MB
-    Metrics::logFloat(Metric::dxvk_total_time_ms, static_cast<float>(GlobalTime::get().realTimeSinceStartMs()));
-    Metrics::logFloat(Metric::dxvk_frame_count, static_cast<float>(m_device->getCurrentFrameId()));
+    Metrics::logAverage(Metric::dxvk_vid_memory_usage_mb, static_cast<float>(vidUsageMib)); // In MB
+    Metrics::logAverage(Metric::dxvk_sys_memory_usage_mb, static_cast<float>(sysUsageMib)); // In MB
   }
 
   void RtxContext::addLights(const RtxLegacyLight* pLights, const uint32_t numLights) {
@@ -5597,6 +5748,8 @@ namespace dxvk {
     s_commitFinalizeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - tCommitFin0).count();
     if (futuresReady) {
+      // Camera projection jitter must use the final DLSS/RR render resolution.
+      prepareScreenResolution();
       // NV-DXVK [Phase2b]: the flush-side pre-pass classified EVERY batched
       // draw's camera in arena order (the exact op order this call would have
       // produced) — re-running it here would double-apply the CameraManager's
@@ -5764,7 +5917,8 @@ namespace dxvk {
       // Note: TerrainBaking already applies this transform for TexGenMode::CascadedViewPositions 
       if ((transformData.texgenMode == TexGenMode::ViewPositions
            || transformData.texgenMode == TexGenMode::ViewNormals)
-          && RtCamera::enableFreeCamera()) {
+          && RtCamera::enableFreeCamera()
+          && !drawCallState.isEye()) {
         if (cameraManager.isCameraValid(CameraType::Main)) {
           const RtCamera& camera = cameraManager.getMainCamera();
           // Revert the main camera's viewToWorld transform and then apply the free camera's one
@@ -5866,6 +6020,48 @@ namespace dxvk {
     getSceneManager().submitExternalDraw(this, std::move(state));
   }
 
+  void RtxContext::commitExternalLightToRT(remixapi_LightHandle handle) {
+    LightManager& lightManager = getSceneManager().getLightManager();
+    lightManager.addExternalLightInstance(handle);
+    const DomeLight* dome = lightManager.getExternalDomeLight(handle);
+    if (dome != nullptr && dome->texture.getImageView() != nullptr) {
+      m_pendingExternalSkyDraws->draws.emplace_back(*dome);
+    }
+  }
+
+  void RtxContext::queueExternalSkyDraw(ExternalDrawState&& state) {
+    m_pendingExternalSkyDraws->draws.emplace_back(std::move(state));
+  }
+
+  void RtxContext::rasterizePendingExternalSkyDraws() {
+    ScopedCpuProfileZone();
+    SceneManager& sceneManager = getSceneManager();
+    GpuResidentScene* gpuScene = sceneManager.tryGpuResidentScene();
+    RtxSkyCompositor& skyCompositor = sceneManager.getSkyCompositor();
+
+    for (const PendingExternalSkyDraws::Draw& pendingDraw
+        : m_pendingExternalSkyDraws->draws) {
+      if (const auto* skyDraw = std::get_if<ExternalDrawState>(&pendingDraw)) {
+        skyCompositor.rasterizePrimarySkyMesh(this, *skyDraw);
+        skyCompositor.rasterizeSkyProbeSkyMesh(this, *skyDraw);
+      } else if (const auto* dome = std::get_if<DomeLight>(&pendingDraw)) {
+        skyCompositor.rasterizeDome(this, *dome);
+      }
+      if (gpuScene != nullptr) {
+        gpuResidentSceneRasterizeSky(*gpuScene, this, skyCompositor);
+        gpuScene = nullptr;
+      }
+    }
+    if (gpuScene != nullptr) {
+      gpuResidentSceneRasterizeSky(*gpuScene, this, skyCompositor);
+    }
+    m_pendingExternalSkyDraws->draws.clear();
+  }
+
+  void RtxContext::discardPendingExternalSkyDraws() {
+    m_pendingExternalSkyDraws->draws.clear();
+  }
+
   static uint32_t jenkinsHash(uint32_t a) {
     // http://burtleburtle.net/bob/hash/integer.html
     a = (a + 0x7ed55d16) + (a << 12);
@@ -5928,6 +6124,7 @@ namespace dxvk {
 
     constants.fireflyFilteringLuminanceThreshold = RtxOptions::fireflyFilteringLuminanceThreshold();
     constants.secondarySpecularFireflyFilteringThreshold = RtxOptions::secondarySpecularFireflyFilteringThreshold();
+    constants.primaryIndirectSpecularFireflyFilteringThreshold = RtxOptions::primaryIndirectSpecularFireflyFilteringThreshold();
     constants.primaryRayMaxInteractions = RtxOptions::primaryRayMaxInteractions();
     // NV-DXVK [Perf.GbStop]: ablation ladder, see raytrace_args.h. Zero at
     // default, so the shipped path is bit-identical when unused.
@@ -6103,6 +6300,7 @@ namespace dxvk {
     constants.enablePlayerModelInPrimarySpace = RtxOptions::PlayerModel::enableInPrimarySpace();
     constants.enablePlayerModelPrimaryShadows = RtxOptions::PlayerModel::enablePrimaryShadows();
     constants.enablePreviousTLAS = RtxOptions::enablePreviousTLAS() && m_common->getSceneManager().isPreviousFrameSceneAvailable();
+    constants.enableUvBoundsLooping = MaterialOptions::enableUvBoundsLooping();
 
     constants.pomMode = getSceneManager().getActivePOMCount() > 0 ? RtxOptions::Displacement::mode() : DisplacementMode::Off;
     if (constants.pomMode == DisplacementMode::Off) {
@@ -6125,12 +6323,14 @@ namespace dxvk {
     constants.hairCardRoughnessScale = RtxOptions::hairCardRoughnessScale();
 
     constants.upscaleFactor = float2 {
-      rtOutput.m_compositeOutputExtent.width / static_cast<float>(rtOutput.m_finalOutputExtent.width),
-      rtOutput.m_compositeOutputExtent.height / static_cast<float>(rtOutput.m_finalOutputExtent.height) };
+      rtOutput.m_downscaled.compositeOutputExtent.width / static_cast<float>(rtOutput.m_finalOutputExtent.width),
+      rtOutput.m_downscaled.compositeOutputExtent.height / static_cast<float>(rtOutput.m_finalOutputExtent.height) };
 
     constants.terrainArgs = getSceneManager().getTerrainBaker().getTerrainArgs();
 
     constants.sssArgs.enableThinOpaque = RtxOptions::SubsurfaceScattering::enableThinOpaque();
+    constants.sssArgs.disableThinOpaqueInSecondaryRays =
+      RtxOptions::SubsurfaceScattering::disableThinOpaqueInSecondaryRays();
     constants.sssArgs.enableDiffusionProfile = RtxOptions::SubsurfaceScattering::enableDiffusionProfile();
     constants.sssArgs.diffusionProfileScale = std::max(RtxOptions::SubsurfaceScattering::diffusionProfileScale(), 0.001f);
     constants.enableSssTransmission = RtxOptions::SubsurfaceScattering::enableTransmission();
@@ -6139,6 +6339,9 @@ namespace dxvk {
     constants.sssTransmissionSingleScatteringSampleCount = RtxOptions::SubsurfaceScattering::transmissionSingleScatteringSampleCount();
     constants.enableTransmissionDiffusionProfileCorrection = RtxOptions::SubsurfaceScattering::enableTransmissionDiffusionProfileCorrection();
     constants.metersToWorldUnitScale = RtxOptions::getMeterToWorldUnitScale();
+    constants.viewModelDistanceScale = getSceneManager().getInstanceManager().getViewModelDistanceScale();
+    constants.viewModelArgs.viewModelToWorld = getSceneManager().getInstanceManager().getViewModelToWorld();
+    constants.viewModelArgs.worldToViewModel = getSceneManager().getInstanceManager().getWorldToViewModel();
     constants.enableHeuristicSingleScatteringTransmission = RtxOptions::SubsurfaceScattering::enableHeuristicSingleScatteringTransmission();
     constants.sssArgs.diffusionProfileDebuggingPixel = u16vec2 {
       static_cast<uint16_t>(RtxOptions::SubsurfaceScattering::diffusionProfileDebugPixelPosition().x),
@@ -6182,7 +6385,6 @@ namespace dxvk {
     constants.enableReSTIRGIDiscardEnlargedPixels = restirGI.useDiscardEnlargedPixels();
     constants.reSTIRGIHistoryDiscardStrength = restirGI.historyDiscardStrength();
     constants.enableReSTIRGITemporalJacobian = restirGI.useTemporalJacobian();
-    constants.reSTIRGIFireflyThreshold = restirGI.fireflyThreshold();
     constants.reSTIRGIRoughnessClamp = restirGI.roughnessClamp();
     constants.reSTIRGIMISRoughness = restirGI.misRoughness();
     constants.reSTIRGIMISParallaxAmount = restirGI.parallaxAmount();
@@ -6192,14 +6394,22 @@ namespace dxvk {
     constants.enableReSTIRGIVisibilityValidation = restirGI.validateVisibilityChange();
     constants.reSTIRGIVisibilityValidationRange = 1.0f + restirGI.visibilityValidationRange();
 
+    constants.rtxdiGradientResourcesAllocated = getResourceManager().areRtxdiGradientResourcesAllocated();
+    constants.rtxdiIlluminanceAllocated = getResourceManager().areRtxdiIlluminanceResourcesAllocated();
+
     // Neural Radiance Cache
     NeuralRadianceCache& nrc = m_common->metaNeuralRadianceCache();
     constants.enableNrc = nrc.isActive();
     constants.allowNrcTraining = NeuralRadianceCache::NrcOptions::trainCache();
     nrc.setRaytraceArgs(constants);
 
+    // Spatially Hashed Radiance Cache
+    SpatiallyHashedRadianceCache& sharc = m_common->metaSpatiallyHashedRadianceCache();
+    constants.enableSharc = sharc.isActive();
+    sharc.setRaytraceArgs(*this, constants);
+
     m_common->metaNeeCache().setRaytraceArgs(constants, m_resetHistory);
-    constants.surfaceCount = getSceneManager().getAccelManager().getSurfaceCount();
+    constants.surfaceCount = getSceneManager().getSurfaceCount();
     // NV-DXVK [Coverage]: log cb.surfaceCount being uploaded each frame so
     // we can detect when the GPU sees a stale (large) value vs what the
     // coverage readback sees later in the same frame. If these diverge,
@@ -6218,7 +6428,6 @@ namespace dxvk {
     }
 
     m_common->metaSparseRendering().setSparseRenderingArgs(*this, constants.sparseRenderingArgs);
-    constants.sparseRenderingArgs.nrcArgs = constants.nrcArgs;
 
     auto* cameraTeleportDirectionInfo = getSceneManager().getRayPortalManager().getCameraTeleportationRayPortalDirectionInfo();
     constants.teleportationPortalIndex = cameraTeleportDirectionInfo ? cameraTeleportDirectionInfo->entryPortalInfo.portalIndex + 1 : 0;
@@ -6259,7 +6468,15 @@ namespace dxvk {
 
     // Enable object picking only when resource was created
     // TODO: should be a spec.const
-    constants.enableObjectPicking = bool { rtOutput.m_primaryObjectPicking.isValid() };
+    constants.enableObjectPicking = bool { rtOutput.m_downscaled.primaryObjectPicking.isValid() };
+    constants.enableFirstHitSurfaceIndex = rtOutput.m_downscaled.primaryFirstHitSurfaceIndex.isValid();
+
+    constants.rawAovMask = (rtOutput.m_primaryWorldPositionRaw.isValid() ? kRawAovWorldPosition : 0u)
+                        | (rtOutput.m_primaryTexcoordsRaw.isValid() ? kRawAovTexcoords : 0u)
+                        | (rtOutput.m_primaryNormalF32.isValid() ? kRawAovNormal : 0u);
+    constants.enableCoverageAov = rtOutput.m_primaryCoverage.isValid() ? 1u : 0u;
+    constants.enableDlfgMotionOutput = rtOutput.m_downscaled.dlfgScreenSpaceMotionVector.isValid() && rtOutput.m_downscaled.dlfgDepth.isValid();
+    constants.enableDlfgFirstHitMotion = DxvkDLFG::useFirstHitMotionAndDepth();
 
     // Debug View
     {
@@ -6267,6 +6484,11 @@ namespace dxvk {
       constants.debugView = debugView.debugViewIdx();
       constants.debugKnob = debugView.debugKnob();
       constants.forceFirstHitInGBufferPass = debugView.showFirstGBufferHit();
+      constants.enableDlssNrControlMask =
+        m_common->metaDlssNeuralRendering().useDlssNeuralRendering();
+      constants.enableDlssNrVolumetricControlMask =
+        constants.enableDlssNrControlMask &&
+        DlssNeuralRendering::enableVolumetricControlMask();
       
       constants.gpuPrintThreadIndex = u16vec2 { kInvalidThreadIndex, kInvalidThreadIndex };
       constants.gpuPrintElementIndex = frameIdx % kMaxFramesInFlight;
@@ -6394,14 +6616,12 @@ namespace dxvk {
     constants.startInMediumMaterialIndex = getSceneManager().getStartInMediumMaterialIndex();
     OpaqueMaterialOptions::fillShaderParams(constants.opaqueMaterialArgs);
     TranslucentMaterialOptions::fillShaderParams(constants.translucentMaterialArgs);
+    m_common->metaWaterSim().fillShaderParams(constants.waterSimArgs);
+    constants.waterSimArgs.sludgeWaterMaterialIndex = getSceneManager().getSludgeWaterMaterialIndex();
     ViewDistanceOptions::fillShaderParams(constants.viewDistanceArgs, RtxOptions::getMeterToWorldUnitScale());
     constants.alphaBlendSurfacePackMult = RtxOptions::getMeterToWorldUnitScale();
 
-    // We are going to use this value to perform some animations on GPU, to mitigate precision related issues loop time
-    // at the 24 bit boundary (as we use a 8 bit scalar on top of this time which we want to fit into 32 bits without issues,
-    // plus we also convert this value to a floating point value at some point as well which has 23 bits of precision).
-    // Bitwise and used rather than modulus as well for slightly better performance.
-    constants.timeSinceStartSeconds = (static_cast<uint32_t>(GlobalTime::get().absoluteTimeMs()) & ((1U << 24U) - 1U)) / 1000.f;
+    constants.timeSinceStartSeconds = GlobalTime::get().animationTimeSeconds();
 
     // NV-DXVK: engine c_gameTime captured by d3d11_rtx.cpp::FillMaterialData
     // when a screen-space-emissive PS draw fires. Used as the per-frame
@@ -6432,6 +6652,11 @@ namespace dxvk {
       m_common->metaRtxdiRayQuery().initialSampleCount(),
       RtxGlobalVolumetrics::initialRISSampleCount(),
       RtxOptions::risLightSampleCount());
+
+    // The environment is one more volume RIS candidate, which the library's per-type normalization counts in the total.
+    if (constants.volumeArgs.environmentLightSamplingEnabled) {
+      constants.volumeRISTotalSampleCount += 1;
+    }
 
     constants.resolveTransparencyThreshold = RtxOptions::resolveTransparencyThreshold();
     constants.resolveOpaquenessThreshold = RtxOptions::resolveOpaquenessThreshold();
@@ -6640,39 +6865,8 @@ namespace dxvk {
     constants.isZUp = RtxOptions::zUp();
     constants.enableCullingSecondaryRays = RtxOptions::enableCullingInSecondaryRays();
 
-    constants.domeLightArgs = getSceneManager().getLightManager().getDomeLightArgs();
-    // [SkyTrace.domeArgs] Dome-light is the OTHER consumer of SkyLight in the
-    // composite shader (composite.comp.slang:513). If domeLightArgs.active
-    // got flipped on, the matte we cleared is being sampled as a panoramic
-    // texture via worldToLightTransform — that wraps the white-clear in a
-    // way that can produce tinted output. Logged on-change of (active,
-    // textureIndex, radiance), plus once per 240 frames as a heartbeat.
-    {
-      const DomeLightArgs& d = constants.domeLightArgs;
-      static std::atomic<uint32_t> sActive{ UINT32_MAX };
-      static std::atomic<uint32_t> sTexIdx{ UINT32_MAX };
-      static std::atomic<float> sRadX{ -1.0f };
-      static std::atomic<uint32_t> sLastFrame{ UINT32_MAX };
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      const bool changed =
-        sActive.load(std::memory_order_relaxed) != d.active ||
-        sTexIdx.load(std::memory_order_relaxed) != d.textureIndex ||
-        std::abs(sRadX.load(std::memory_order_relaxed) - d.radiance.x) > 1e-4f;
-      const uint32_t lastLogged = sLastFrame.load(std::memory_order_relaxed);
-      const bool heartbeat = (frameId != lastLogged) && (frameId % 240u == 0u);
-      if (changed || heartbeat) {
-        sActive.store(d.active, std::memory_order_relaxed);
-        sTexIdx.store(d.textureIndex, std::memory_order_relaxed);
-        sRadX.store(d.radiance.x, std::memory_order_relaxed);
-        sLastFrame.store(frameId, std::memory_order_relaxed);
-        Logger::info(str::format(
-          "[SkyTrace.domeArgs] frame=", frameId,
-          " active=", d.active,
-          " textureIndex=", d.textureIndex,
-          " radiance=(", d.radiance.x, ",", d.radiance.y, ",", d.radiance.z, ")",
-          " trigger=", (changed ? "changed" : "heartbeat")));
-      }
-    }
+    // [SkyTrace.domeArgs] was logged here. Dome lights no longer reach the shaders as
+    // cb.domeLightArgs: RtxSkyCompositor draws them into the sky matte and probe.
 
     // Ray miss value handling
     constants.clearColorDepth = getSceneManager().getGlobals().clearColorDepth;
@@ -6683,6 +6877,10 @@ namespace dxvk {
     constants.enableDLSSRR = useRR;
     constants.setLogValueForDisocclusionMaskForDLSSRR = DxvkRayReconstruction::enableDisocclusionMaskBlur();
     constants.invalidateHistoryForAnimatedWater = DxvkRayReconstruction::invalidateHistoryForAnimatedWater();
+    const auto& guideDebugView = m_common->metaDebugView();
+    constants.writeColorBeforeTransparencyGuide = useRR && rtOutput.m_colorBeforeTransparency.isValid()
+      && !RtxOptions::useDenoiserReferenceMode()
+      && !(guideDebugView.isActive() && guideDebugView.shouldRunDispatchPostCompositePass());
 
     // The denoising normals are consumed only by NRD. dispatchDenoise reads these back rather than
     // recomputing the condition, so the GBuffer never writes a guide nothing will read.
@@ -6713,13 +6911,28 @@ namespace dxvk {
     constants.wboitEnergyLossCompensation = RtxOptions::wboitEnergyLossCompensation();
     constants.wboitDepthWeightTuning = RtxOptions::wboitDepthWeightTuning();
     constants.wboitEnabled = RtxOptions::wboitEnabled();
+    constants.alphaBlendDissolvePattern = RtxOptions::alphaBlendDissolvePattern();
+    constants.alphaBlendDissolvePatternNoiseScale = RtxOptions::alphaBlendDissolvePatternNoiseScale();
+    // Per world unit, as rtx.viewDistance.noiseScale.
+    constants.alphaBlendDissolvePatternSpatialScale = RtxOptions::alphaBlendDissolvePatternSpatialScale() / RtxOptions::getMeterToWorldUnitScale();
 
     constants.eyeArgs.enableEyes = RtxOptions::Eye::enable();
     constants.eyeArgs.normalBendingEyeball = RtxOptions::Eye::eyeballSphereOffset();
     constants.eyeArgs.normalBendingCornea = RtxOptions::Eye::corneaSphereOffset();
     constants.eyeArgs.whitesAlbedoScale = RtxOptions::Eye::eyeWhitesAlbedoScale();
     constants.eyeArgs.irisRadius = RtxOptions::Eye::irisRadius();
-    constants.eyeArgs.irisDepth = RtxOptions::Eye::irisDepth();
+    constants.eyeArgs.irisDepthScale = RtxOptions::Eye::irisDepthScale();
+    constants.eyeArgs.limbalRingScale = RtxOptions::Eye::limbalRingScale();
+    constants.eyeArgs.roughness = RtxOptions::Eye::roughness();
+    constants.eyeArgs.baseReflectivity = RtxOptions::Eye::baseReflectivity();
+    constants.eyeArgs.enableMotionVectors = RtxOptions::Eye::enableMotionVectors();
+    const auto& eyeShadingToWorld = getSceneManager().getInstanceManager().getEyeShadingToWorld();
+    const auto& eyeWorldToShading = getSceneManager().getInstanceManager().getEyeWorldToShading();
+
+    for (uint32_t i = 0; i < std::size(constants.eyeArgs.corrections); i++) {
+      constants.eyeArgs.corrections[i].shadingToWorld = eyeShadingToWorld[i];
+      constants.eyeArgs.corrections[i].worldToShading = eyeWorldToShading[i];
+    }
 
     constants.shadowTerminatorArgs.soften = RtxOptions::ShadowTerminator::soften();
 
@@ -6744,6 +6957,7 @@ namespace dxvk {
     Rc<DxvkBuffer> constantsBuffer = getResourceManager().getConstantsBuffer();
     Rc<DxvkBuffer> surfaceBuffer = getSceneManager().getSurfaceBuffer();
     Rc<DxvkBuffer> surfaceMappingBuffer = getSceneManager().getSurfaceMappingBuffer();
+    Rc<DxvkBuffer> eyeDataBuffer = getSceneManager().getEyeDataBuffer();
     Rc<DxvkBuffer> billboardsBuffer = getSceneManager().getBillboardsBuffer();
     Rc<DxvkBuffer> surfaceMaterialBuffer = getSceneManager().getSurfaceMaterialBuffer();
     Rc<DxvkBuffer> surfaceMaterialExtensionBuffer = getSceneManager().getSurfaceMaterialExtensionBuffer();
@@ -6751,11 +6965,12 @@ namespace dxvk {
     Rc<DxvkBuffer> lightBuffer = getSceneManager().getLightManager().getLightBuffer();
     Rc<DxvkBuffer> previousLightBuffer = getSceneManager().getLightManager().getPreviousLightBuffer();
     Rc<DxvkBuffer> lightMappingBuffer = getSceneManager().getLightManager().getLightMappingBuffer();
-    Rc<DxvkBuffer> gpuPrintBuffer = getResourceManager().getRaytracingOutput().m_gpuPrintBuffer;
+    Rc<DxvkBuffer> lightIdentityBuffer = getSceneManager().getLightManager().getLightIdentityBuffer();
+    Rc<DxvkBuffer> gpuPrintBuffer = getResourceManager().getRaytracingOutput().m_downscaled.gpuPrintBuffer;
     Rc<DxvkBuffer> surfaceCoverageBuffer = getResourceManager().getRaytracingOutput().m_surfaceCoverageBuffer;
     Rc<DxvkImageView> valueNoiseLut = getResourceManager().getValueNoiseLut(this);
     Rc<DxvkSampler> linearSampler = getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-    Rc<DxvkBuffer> samplerFeedbackBuffer = getResourceManager().getRaytracingOutput().m_samplerFeedbackDevice;
+    Rc<DxvkBuffer> samplerFeedbackBuffer = getResourceManager().getRaytracingOutput().m_downscaled.samplerFeedbackDevice;
     // NV-DXVK: scene dump buffer — falls back to the 1-element placeholder
     // when no capture is in flight so the descriptor slot stays valid.
     Rc<DxvkBuffer> sceneDumpBuffer = getResourceManager().getRaytracingOutput().m_sceneDumpBuffer.ptr()
@@ -6879,12 +7094,14 @@ namespace dxvk {
     bindAccelerationStructure(BINDING_ACCELERATION_STRUCTURE_SSS,       sssTlas.ptr()       ? sssTlas       : opaqueTlas);
     bindResourceBuffer(BINDING_SURFACE_DATA_BUFFER, DxvkBufferSlice(surfaceBuffer, 0, surfaceBuffer->info().size));
     bindResourceBuffer(BINDING_SURFACE_MAPPING_BUFFER, DxvkBufferSlice(surfaceMappingBuffer, 0, surfaceMappingBuffer.ptr() ? surfaceMappingBuffer->info().size : 0));
+    bindResourceBuffer(BINDING_EYE_DATA_BUFFER, eyeDataBuffer.ptr() ? DxvkBufferSlice(eyeDataBuffer, 0, eyeDataBuffer->info().size) : DxvkBufferSlice());
     bindResourceBuffer(BINDING_SURFACE_MATERIAL_DATA_BUFFER, DxvkBufferSlice(surfaceMaterialBuffer, 0, surfaceMaterialBuffer->info().size));
     bindResourceBuffer(BINDING_SURFACE_MATERIAL_EXT_DATA_BUFFER, surfaceMaterialExtensionBuffer.ptr() ? DxvkBufferSlice(surfaceMaterialExtensionBuffer, 0, surfaceMaterialExtensionBuffer->info().size) : DxvkBufferSlice());
     bindResourceBuffer(BINDING_VOLUME_MATERIAL_DATA_BUFFER, volumeMaterialBuffer.ptr() ? DxvkBufferSlice(volumeMaterialBuffer, 0, volumeMaterialBuffer->info().size) : DxvkBufferSlice());
     bindResourceBuffer(BINDING_LIGHT_DATA_BUFFER, DxvkBufferSlice(lightBuffer, 0, lightBuffer.ptr() ? lightBuffer->info().size : 0));
     bindResourceBuffer(BINDING_PREVIOUS_LIGHT_DATA_BUFFER, DxvkBufferSlice(previousLightBuffer, 0, previousLightBuffer.ptr() ? previousLightBuffer->info().size : 0));
     bindResourceBuffer(BINDING_LIGHT_MAPPING, DxvkBufferSlice(lightMappingBuffer, 0, lightMappingBuffer.ptr() ? lightMappingBuffer->info().size : 0));
+    bindResourceBuffer(BINDING_LIGHT_IDENTITY_BUFFER, lightIdentityBuffer.ptr() ? DxvkBufferSlice(lightIdentityBuffer, 0, lightIdentityBuffer->info().size) : DxvkBufferSlice());
     bindResourceBuffer(BINDING_BILLBOARDS_BUFFER, DxvkBufferSlice(billboardsBuffer, 0, billboardsBuffer.ptr() ? billboardsBuffer->info().size : 0));
     bindResourceView(BINDING_BLUE_NOISE_TEXTURE, getResourceManager().getBlueNoiseTexture(this), nullptr);
     bindResourceBuffer(BINDING_CONSTANTS, DxvkBufferSlice(constantsBuffer, 0, constantsBuffer->info().size));
@@ -6964,9 +7181,6 @@ namespace dxvk {
     
     RtxOptions::enableShaderExecutionReordering = isSERSupported;
 
-    const VkPhysicalDeviceProperties& props = m_device->adapter()->deviceProperties();
-    const NV_GPU_ARCHITECTURE_ID archId = RtxOptions::getNvidiaArch();
-
     Logger::info(str::format("[RTX info] Shader Execution Reordering: ", isSERSupported ? "supported" : "not supported"));
 
     bool isShaderExecutionReorderingEnabled = RtxOptions::isShaderExecutionReorderingInPathtracerGbufferEnabled() ||
@@ -6975,16 +7189,26 @@ namespace dxvk {
     Logger::info(str::format("[RTX info] Shader Execution Reordering: ", isShaderExecutionReorderingEnabled ? "enabled" : "disabled"));
   }
 
-  void RtxContext::checkNeuralRadianceCacheSupport() {
-    // Update RtxOption selection if Neural Radiance Cache was selected but it's not supported
-    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache &&
+  void RtxContext::checkIndirectLightingSupport() {
+    const IntegrateIndirectMode integrateMode = RtxOptions::integrateIndirectMode();
+    const bool sharcSupported = SpatiallyHashedRadianceCache::checkIsSupported(m_device.ptr());
+
+    if (static_cast<uint32_t>(integrateMode) >= static_cast<uint32_t>(IntegrateIndirectMode::Count)) {
+      Logger::warn("[RTX] Unsupported indirect illumination mode selected. Switching to a supported mode.");
+      RtxOptions::integrateIndirectMode.setImmediately(sharcSupported ? IntegrateIndirectMode::SHaRC : IntegrateIndirectMode::ReSTIRGI, RtxOptionLayer::getQualityLayer());
+      return;
+    }
+
+    if (integrateMode == IntegrateIndirectMode::NeuralRadianceCache &&
         !NeuralRadianceCache::checkIsSupported(m_device.ptr())) {
 
-      // Fallback to ReSTIRGI
-      Logger::warn(str::format("[RTX] Neural Radiance Cache is not supported. Switching indirect illumination mode to ReSTIR GI."));
+      Logger::warn("[RTX] Neural Radiance Cache is not supported. Switching indirect illumination mode to ReSTIR GI.");
       // TODO[REMIX-4105] trying to use NRC for a frame when it isn't supported will cause a crash, so this needs to be setImmediately.
       // Should refactor this to use a separate global for the final state, and indicate user preference with the option.
       // Use Quality layer to ensure this overrides the Environment layer (where env vars are stored).
+      RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI, RtxOptionLayer::getQualityLayer());
+    } else if (integrateMode == IntegrateIndirectMode::SHaRC && !sharcSupported) {
+      Logger::warn("[RTX] SHaRC requires shaderInt64 and shaderBufferInt64Atomics. Switching to ReSTIR GI.");
       RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI, RtxOptionLayer::getQualityLayer());
     }
   }
@@ -7011,9 +7235,36 @@ namespace dxvk {
     // Integrate indirect
     {
       ScopedGpuProfileZone(this, "Integrate Indirect Raytracing");
-      setFramePassStage(RtxFramePassStage::IndirectIntegration);
       
-      m_common->metaPathtracerIntegrateIndirect().dispatch(this, rtOutput);
+      SpatiallyHashedRadianceCache& sharc = m_common->metaSpatiallyHashedRadianceCache();
+      const bool isSharcUpdateCombinedWithQuery = sharc.isUpdateCombinedWithQuery();
+
+      // SHaRC Update passes
+      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC && !isSharcUpdateCombinedWithQuery) {
+        // Indirect PT - SHaRC Update pass
+        if (SpatiallyHashedRadianceCache::SharcOptions::enableUpdate())
+        {
+          ScopedGpuProfileZone(this, "Indirect (SHaRC Update)");
+          setFramePassStage(RtxFramePassStage::IndirectIntegrationUpdate);
+
+          const bool doSharcUpdate = true;
+          m_common->metaPathtracerIntegrateIndirect().dispatch(this, rtOutput, doSharcUpdate);
+        }
+
+        sharc.dispatch(*this, rtOutput);
+      }
+
+      // Indirect PT
+      {
+        setFramePassStage(RtxFramePassStage::IndirectIntegration);
+
+        m_common->metaPathtracerIntegrateIndirect().dispatch(this, rtOutput);
+      }
+
+      // The resolve needs the combined dispatch's update samples, so the dispatch's queries read the previous frame's cache.
+      if (isSharcUpdateCombinedWithQuery) {
+        sharc.dispatch(*this, rtOutput);
+      }
     }
 
     // Integrate indirect - NEE Cache pass
@@ -7165,7 +7416,9 @@ namespace dxvk {
         // kGbPrimaryRaysSlot below went 7 -> 8 and the guard's index 6 -> 7.
         "gpuDrain",
         "onFrameBegin", "prep", "volumetrics",
-        "gb_bindWait", "gb_primaryRays", "gb_reflectionPSR", "gb_transmissionPSR",
+        // NV-DXVK: gb_PSR was gb_reflectionPSR + gb_transmissionPSR until Remix
+        // merged the two PSR dispatches into one.
+        "gb_bindWait", "gb_primaryRays", "gb_PSR",
         "pt_gbuffer", "pt_visSurfReadback", "pt_rtxdi", "pt_neeCache", "pt_integrate",
         "pathTracing", "nrc",
         // NV-DXVK: rtxdi_barrierWait splits the ~100 ms interval that owns the
@@ -8411,6 +8664,16 @@ namespace dxvk {
     // which is precisely the class of explanation this probe exists to test.
     dispatchTlasProbe(rtOutput);
 
+    // The lean pass only feeds the importance heuristic, so it runs only in Importance mode, ahead of sparse rendering.
+    // The importance pass then reprojects last frame's signal importance and adds the disocclusion term.
+    if (rtOutput.m_raytraceArgs.sparseRenderingArgs.mode == SparseRenderingMode::Importance) {
+      m_common->metaPathtracerGbuffer().dispatchLean(this, rtOutput);
+    }
+
+    // Sparse Rendering: sampling rates + active-pixel mask + compaction.
+    // Runs before the Gbuffer, which stores active pixels at their compacted coordinates.
+    m_common->metaSparseRendering().dispatch(*this, rtOutput);
+
     // Gbuffer Raytracing
     m_common->metaPathtracerGbuffer().dispatch(this, rtOutput);
     markGpuStage();
@@ -8420,9 +8683,11 @@ namespace dxvk {
     recordVisibleSurfacesReadback(rtOutput);
     markGpuStage();
 
-    // Sparse Rendering: sampling rates + active-pixel mask + compaction.
-    // Runs after Gbuffer so the active-pixel mask can read current-frame SharedFlags.
-    m_common->metaSparseRendering().dispatch(*this, rtOutput);
+    // Reads the full GBuffer's guides, and next frame's importance pass reads its output.
+    m_common->metaSparseRendering().dispatchUnstableThinFeatures(*this, rtOutput);
+
+    // Runs after the GBuffer and sparse-pixel compaction, before direct integration consumes the GBuffer aliases.
+    m_common->metaNeuralRadianceCache().dispatchPrimaryQueries(*this, rtOutput);
 
     // RTXDI
     m_common->metaRtxdiRayQuery().dispatch(this, rtOutput);
@@ -8507,12 +8772,12 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Primary Direct Denoising");
       
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_primaryDirectDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_primaryDirectSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
-      denoiseInput.linearViewZ = &rtOutput.m_primaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_primaryVirtualMotionVector.resource(Resources::AccessType::Read);
-      denoiseInput.disocclusionThresholdMix = &rtOutput.m_primaryDisocclusionThresholdMix;
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.primaryDirectDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.primaryDirectSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.primaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.primaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.disocclusionThresholdMix = &rtOutput.m_downscaled.primaryDisocclusionThresholdMix;
       denoiseInput.reset = m_resetHistory;
 
       if (RtxOptions::useRTXDI() && m_common->metaRtxdiRayQuery().getEnableDenoiserConfidence(*this)) {
@@ -8520,8 +8785,8 @@ namespace dxvk {
       }
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_primaryDirectDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_primaryDirectSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.primaryDirectDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.primaryDirectSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser0, referenceDenoiserSecondLobe0, denoiseInput, denoiseOutput);
     }
@@ -8532,17 +8797,17 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Primary Indirect Denoising");
 
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_primaryIndirectSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
-      denoiseInput.linearViewZ = &rtOutput.m_primaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_primaryVirtualMotionVector.resource(Resources::AccessType::Read);
-      denoiseInput.disocclusionThresholdMix = &rtOutput.m_primaryDisocclusionThresholdMix;
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.primaryIndirectSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.primaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.primaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.disocclusionThresholdMix = &rtOutput.m_downscaled.primaryDisocclusionThresholdMix;
       denoiseInput.reset = m_resetHistory;
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_primaryIndirectSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.primaryIndirectSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser1, referenceDenoiserSecondLobe1, denoiseInput, denoiseOutput);
     } else {
@@ -8555,16 +8820,16 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Secondary Combined Denoising");
 
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising;
-      denoiseInput.linearViewZ = &rtOutput.m_secondaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_secondaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising;
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.secondaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.secondaryVirtualMotionVector.resource(Resources::AccessType::Read);
       denoiseInput.reset = m_resetHistory;
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser2, referenceDenoiserSecondLobe2, denoiseInput, denoiseOutput);
     }
@@ -8609,8 +8874,8 @@ namespace dxvk {
         getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
         mainCamera.getShaderConstants().resolution,
         jitterOffset,
-        rtOutput.m_compositeOutput.resource(Resources::AccessType::Read),
-        rtOutput.m_primaryScreenSpaceMotionVector,
+        rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::Read),
+        rtOutput.m_downscaled.primaryScreenSpaceMotionVector,
         rtOutput.m_finalOutput.resource(Resources::AccessType::Write),
         true);
     }
@@ -8638,7 +8903,40 @@ namespace dxvk {
       rtOutput, settings);
   }
 
-  void RtxContext::dispatchToneMapping(const Resources::RaytracingOutput& rtOutput) {
+  bool RtxContext::dispatchDlssNR(const Resources::RaytracingOutput& rtOutput) {
+    ScopedCpuProfileZone();
+
+    auto& dlssNr = m_common->metaDlssNeuralRendering();
+    if (!dlssNr.useDlssNeuralRendering()) {
+      return false;
+    }
+
+    DxvkToneMapping& toneMapper = m_common->metaToneMapping();
+    DxvkAutoExposure& autoExposure = m_common->metaAutoExposure();
+    autoExposure.dispatch(this,
+      getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
+      rtOutput, GlobalTime::get().deltaTimeMs());
+
+    // DLSS-NR operates in SDR space; inverse tone mapping restores HDR for downstream post-processing.
+    toneMapper.dispatchFastToneMapping(
+      this,
+      autoExposure.getExposureTexture().view,
+      rtOutput,
+      autoExposure.enabled());
+
+    const bool useRayReconstructionGuides = m_currentUpscaler == InternalUpscaler::DLSS_RR;
+    if (dlssNr.dispatch(this, m_execBarriers, rtOutput, m_resetHistory, useRayReconstructionGuides)) {
+      toneMapper.dispatchInverseToneMapping(
+        this,
+        autoExposure.getExposureTexture().view,
+        rtOutput,
+        autoExposure.enabled());
+    }
+
+    return true;
+  }
+
+  void RtxContext::dispatchToneMapping(const Resources::RaytracingOutput& rtOutput, bool updateAutoExposure) {
     ScopedCpuProfileZone();
 
     if (m_common->metaDebugView().debugViewIdx() == DEBUG_VIEW_PRE_TONEMAP_OUTPUT) {
@@ -8649,8 +8947,13 @@ namespace dxvk {
     this->spillRenderPass(false);
     this->unbindComputePipeline();
 
-    // Already measured, before the bloom.
+    // injectRTX passes false: it already measured, before the bloom.
     DxvkAutoExposure& autoExposure = m_common->metaAutoExposure();
+    if (updateAutoExposure) {
+      autoExposure.dispatch(this,
+        getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
+        rtOutput, GlobalTime::get().deltaTimeMs());
+    }
 
     const bool resetToneMapperHistory = m_resetHistory || getSceneManager().getCamera().isCameraCut();
     setFramePassStage(RtxFramePassStage::ToneMapping);
@@ -8866,7 +9169,7 @@ namespace dxvk {
     // Throttled to ~1 Hz, gated on (a) screen-space-emissive ever having
     // fired this run (engineGameTime != 0) so we don't spam before the
     // holo character renders, and (b) the probe sentinel matching 999.0.
-    if (rtOutput.m_gpuPrintBuffer.ptr() != nullptr) {
+    if (rtOutput.m_downscaled.gpuPrintBuffer.ptr() != nullptr) {
       const float currentEngineGt = getSceneManager().getEngineGameTime();
       if (currentEngineGt != 0.0f) {
         using clk = std::chrono::steady_clock;
@@ -8878,7 +9181,7 @@ namespace dxvk {
           const VkDeviceSize sseProbeOffset =
             kMaxFramesInFlight * sizeof(GpuPrintBufferElement);
           GpuPrintBufferElement* sseProbe = reinterpret_cast<GpuPrintBufferElement*>(
-            rtOutput.m_gpuPrintBuffer->mapPtr(sseProbeOffset));
+            rtOutput.m_downscaled.gpuPrintBuffer->mapPtr(sseProbeOffset));
           if (sseProbe != nullptr) {
             const Vector4& d = reinterpret_cast<Vector4&>(sseProbe->writtenData);
             const bool tagOK = (d.w == 999.0f);
@@ -8918,10 +9221,10 @@ namespace dxvk {
     // (after RT resources were already up), so this guard wasn't needed
     // before.
     if ((debugView.gpuPrint.enable() || pathCheckerForceLogReadback)
-        && rtOutput.m_gpuPrintBuffer.ptr() != nullptr) {
+        && rtOutput.m_downscaled.gpuPrintBuffer.ptr() != nullptr) {
       // Read from the oldest element as it is guaranteed to be written on the GPU by now
       VkDeviceSize offset = ((frameIdx + 1) % kMaxFramesInFlight) * sizeof(GpuPrintBufferElement);
-      GpuPrintBufferElement* gpuPrintElement = reinterpret_cast<GpuPrintBufferElement*>(rtOutput.m_gpuPrintBuffer->mapPtr(offset));
+      GpuPrintBufferElement* gpuPrintElement = reinterpret_cast<GpuPrintBufferElement*>(rtOutput.m_downscaled.gpuPrintBuffer->mapPtr(offset));
 
       if (gpuPrintElement && gpuPrintElement->isValid()) {
         static std::string previousString = "";
@@ -9671,7 +9974,7 @@ namespace dxvk {
           if (pb != 0u && e.piBlasLoAny == 0u) { e.piBlasLoAny = pb; }
 
           // NV-DXVK [BlasState]: what the entry's reference actually points at.
-          const PooledBlas* pooled = blas->dynamicBlas.ptr();
+          const PooledBlas* pooled = blas->getLastDynamicBlas().ptr();
           if (pooled == nullptr || pooled->accelStructure == nullptr) {
             ++e.blasNull;
           } else {
@@ -12568,6 +12871,72 @@ namespace dxvk {
     }
   }
 
+  void RtxContext::dispatchFirstHitSurfaceIndexReadback(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent) {
+    ObjectPicking& picking = m_common->metaDebugView().ObjectPicking;
+    Resources::Resource& surfaceIndexSrc = rtOutput.m_downscaled.primaryFirstHitSurfaceIndex;
+
+    erase_if(m_objectPickingReadback.surfaceIndexTasks, [](std::future<void>& f) {
+      return !f.valid() || f.wait_for(std::chrono::duration<int> { 0 }) == std::future_status::ready;
+    });
+
+    if (!picking.containsSurfaceIndexImageRequests()) {
+      surfaceIndexSrc = {};
+      return;
+    }
+
+    // An image created here is first written by the next frame's GBuffer, so it is copied no earlier than then.
+    if (!surfaceIndexSrc.isValid() || !(surfaceIndexSrc.image->info().extent == srcExtent)) {
+      auto thisRef = Rc<DxvkContext> { this };
+      surfaceIndexSrc = Resources::createImageResource(thisRef, "primary first hit surface index", srcExtent, VK_FORMAT_R32_UINT);
+      return;
+    }
+
+    // Reads back one request per frame.
+    std::optional<ObjectPicking::SurfaceIndexImageRequest> request = picking.popSurfaceIndexImageRequest();
+    if (!request.has_value()) {
+      return;
+    }
+
+    constexpr static VkDeviceSize onePixelInBytes = sizeof(uint32_t);
+    assert(surfaceIndexSrc.image->formatInfo()->elementSize == onePixelInBytes);
+
+    auto info = DxvkBufferCreateInfo {};
+    info.size = onePixelInBytes * srcExtent.width * srcExtent.height;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+    info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    Rc<DxvkBuffer> readbackDst = m_device->createBuffer(info,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+      DxvkMemoryStats::Category::RTXBuffer, "First Hit Surface Index Readback Buffer");
+
+    auto subres = VkImageSubresourceLayers {};
+    subres.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    subres.layerCount = 1;
+    copyImageToBuffer(readbackDst, 0, onePixelInBytes, onePixelInBytes,
+      surfaceIndexSrc.image, subres, VkOffset3D { 0, 0, 0 }, srcExtent);
+    this->emitMemoryBarrier(0,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+
+    const uint64_t syncValue = ++m_objectPickingReadback.signalValue;
+    this->signal(m_objectPickingReadback.signal, syncValue);
+    request->onCopied(m_device->getCurrentFrameId());
+
+    m_objectPickingReadback.surfaceIndexTasks.push_back(std::async(
+      std::launch::async,
+      [this, cReadbackDst = std::move(readbackDst), cSyncValueToWait = syncValue,
+       cWidth = srcExtent.width, cHeight = srcExtent.height,
+       cOnResult = std::move(request->onResult)]() {
+        this->m_objectPickingReadback.signal->wait(cSyncValueToWait);
+        const uint32_t* readback = mapAs<const uint32_t*>(cReadbackDst);
+        if (readback == nullptr) {
+          cOnResult(std::nullopt);
+          return;
+        }
+        cOnResult(ObjectPicking::SurfaceIndexImage { readback, cWidth, cHeight });
+      }));
+  }
+
   void RtxContext::dispatchObjectPicking(Resources::RaytracingOutput& rtOutput,
                                          const VkExtent3D& srcExtent,
                                          const VkExtent3D& targetExtent) {
@@ -12590,9 +12959,11 @@ namespace dxvk {
       return true;
     };
 
-    if (rtOutput.m_primaryObjectPicking.isValid()) {
+    dispatchFirstHitSurfaceIndexReadback(rtOutput, srcExtent);
+
+    if (rtOutput.m_downscaled.primaryObjectPicking.isValid()) {
       if (enoughTimeHasPassedToDestroy()) {
-        rtOutput.m_primaryObjectPicking = {};
+        rtOutput.m_downscaled.primaryObjectPicking = {};
         Logger::debug("Object picking image was destroyed");
         return;
       }
@@ -12602,8 +12973,7 @@ namespace dxvk {
       if (!enoughTimeHasPassedToDestroy()) {
         // create and schedule picking to the next frame
         auto thisRef = Rc<DxvkContext> { this };
-        rtOutput.m_primaryObjectPicking =
-          Resources::createImageResource(thisRef, "primary object picking", srcExtent, VK_FORMAT_R32_UINT);
+        rtOutput.m_downscaled.primaryObjectPicking = Resources::createObjectPickingImage(thisRef, srcExtent);
         Logger::debug("Object picking image was created");
       }
       return;
@@ -12618,7 +12988,7 @@ namespace dxvk {
     });
 
 
-    const Resources::Resource& objectPickingSrc = rtOutput.m_primaryObjectPicking;
+    const Resources::Resource& objectPickingSrc = rtOutput.m_downscaled.primaryObjectPicking;
     assert(srcExtent == objectPickingSrc.image->info().extent);
     const float downscale[] = {
       srcExtent.width / static_cast<float>(targetExtent.width),
@@ -12716,7 +13086,13 @@ namespace dxvk {
           }
         ));
       } else {
-        request->callback(std::vector<ObjectPickingValue>{}, std::nullopt);
+        // The callback can call into the Remix API, which may be waiting for this thread, so it must not run inline.
+        m_objectPickingReadback.asyncTasks.push_back(std::async(
+          std::launch::async,
+          [cCallback = std::move(request->callback)]() {
+            cCallback(std::vector<ObjectPickingValue>{}, std::nullopt);
+          }
+        ));
       }
     }
 
@@ -12752,13 +13128,21 @@ namespace dxvk {
 
     Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
+    const Resources::Resource& motionVector = rtOutput.m_downscaled.dlfgScreenSpaceMotionVector;
+    const Resources::Resource& depth = rtOutput.m_downscaled.dlfgDepth;
+
+    // Frame generation can turn on after the queues are allocated at frame begin.
+    if (!motionVector.isValid() || !depth.isValid()) {
+      return;
+    }
+
     DxvkFrameInterpolationInfo dlfgInfo = {
       m_device->getCurrentFrameId(),
       m_device->getCommon()->getSceneManager().getCamera(),
-      rtOutput.m_primaryScreenSpaceMotionVector.view,
-      rtOutput.m_primaryScreenSpaceMotionVector.image->info().layout,
-      rtOutput.m_primaryDepth.view,
-      rtOutput.m_primaryDepth.image->info().layout,
+      motionVector.view,
+      motionVector.image->info().layout,
+      depth.view,
+      depth.image->info().layout,
       false,
       m_common->metaDLFG().getInterpolatedFrameCount(),
     };
@@ -13163,10 +13547,13 @@ namespace dxvk {
       return;
 
     m_skyProbeImage = skyProbeImage;
+    createSkyProbePlaneViews(m_skyProbeImage, m_skyRtColorFormat, m_skyProbeCubePlanes);
+  }
 
+  void RtxContext::createSkyProbePlaneViews(const Rc<DxvkImage>& image, VkFormat format, std::array<Rc<DxvkImageView>, 6>& planes) {
     DxvkImageViewCreateInfo viewInfo;
     viewInfo.type = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = m_skyRtColorFormat;
+    viewInfo.format = format;
     viewInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     viewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     viewInfo.minLevel = 0;
@@ -13176,7 +13563,7 @@ namespace dxvk {
 
     for (uint32_t n = 0; n < 6; n++) {
       viewInfo.minLayer = n;
-      m_skyProbeCubePlanes[n] = m_device->createImageView(m_skyProbeImage, viewInfo);
+      planes[n] = m_device->createImageView(image, viewInfo);
     }
 
     // [SkyTrace.probePrefill] Per-face single-layer STORAGE views. See
@@ -13556,7 +13943,7 @@ namespace dxvk {
     if (!TerrainBaker::debugDisableBaking()) {
 
       // Retrieve the replacement material
-      MaterialData* replacementMaterial = getSceneManager().getAssetReplacer()->getReplacementMaterial(drawCallState.getMaterialData().getHash());
+      std::shared_ptr<MaterialData> replacementMaterial = getSceneManager().getAssetReplacer()->getReplacementMaterial(drawCallState.getMaterialData().getHash());
 
       if (replacementMaterial) {
         if (replacementMaterial->getType() == MaterialDataType::Opaque) {
@@ -13620,7 +14007,7 @@ namespace dxvk {
     
     // Grab and apply replacement texture if any
     // NOTE: only the original color texture will be replaced with albedo-opacity texture
-    MaterialData* replacementMaterial = getSceneManager().getAssetReplacer()->getReplacementMaterial(drawCallState.getMaterialData().getHash());
+    std::shared_ptr<MaterialData> replacementMaterial = getSceneManager().getAssetReplacer()->getReplacementMaterial(drawCallState.getMaterialData().getHash());
     bool replacemenIsLDR = false;
     Rc<DxvkImageView> replacementTexture = {};
     uint32_t replacementTextureSlot = UINT32_MAX;
@@ -13681,6 +14068,40 @@ namespace dxvk {
     if (curColorView != nullptr) {
       bindResourceView(drawCallState.getMaterialData().colorTextureSlot[0], curColorView, nullptr);
     }
+  }
+
+  void RtxContext::prepareApiSkyTargets() {
+    const Rc<DxvkImageView> skyMatteView = getResourceManager().getSkyMatte(this, kApiSkyFormat).view;
+    const Rc<DxvkImage> skyProbeImage = getResourceManager().getSkyProbe(this, kApiSkyFormat).image;
+    if (m_apiSkyProbeImage != skyProbeImage) {
+      m_apiSkyProbeImage = skyProbeImage;
+      createSkyProbePlaneViews(m_apiSkyProbeImage, kApiSkyFormat, m_apiSkyProbeCubePlanes);
+    }
+
+    const uint32_t frame = m_device->getCurrentFrameId();
+    if (m_apiSkyFrame == frame) {
+      return;
+    }
+    m_apiSkyFrame = frame;
+
+    // Remix API sky layers replace the game's sky, so they start from cleared targets in each frame.
+    const VkClearValue clearValue {};
+    DxvkContext::clearRenderTarget(skyMatteView, VK_IMAGE_ASPECT_COLOR_BIT, clearValue);
+    VkImageSubresourceRange range {};
+    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    range.levelCount = 1;
+    range.layerCount = 6;
+    DxvkContext::clearColorImage(m_apiSkyProbeImage, clearValue.color, range);
+  }
+
+  Rc<DxvkImageView> RtxContext::acquireSkyMatteRenderTargetView() {
+    prepareApiSkyTargets();
+    return getResourceManager().getSkyMatte(this).view;
+  }
+
+  const std::array<Rc<DxvkImageView>, 6>& RtxContext::acquireSkyProbeRenderTargetViews() {
+    prepareApiSkyTargets();
+    return m_apiSkyProbeCubePlanes;
   }
 
   void RtxContext::clearRenderTarget(const Rc<DxvkImageView>& imageView,

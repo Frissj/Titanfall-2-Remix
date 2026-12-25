@@ -117,7 +117,10 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 #define OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE (1 << COMMON_MATERIAL_FLAG_TYPE_OFFSET(11))
 
 // GeometryFlags::isSkyCamera, for passes that cannot include geometry_flags.slangh.
-#define GEOMETRY_FLAGS_SKY_CAMERA (1 << 10)
+// Shares the object mask's view-model bit, so it only counts on a surface that is not a view model.
+#define GEOMETRY_FLAGS_VIEW_MODEL (1 << 2)
+#define GEOMETRY_FLAGS_SKY_CAMERA (1 << 11)
+#define GEOMETRY_FLAGS_IS_SKY_CAMERA(flags) (((flags) & (GEOMETRY_FLAGS_VIEW_MODEL | GEOMETRY_FLAGS_SKY_CAMERA)) == GEOMETRY_FLAGS_SKY_CAMERA)
 
 // NV-DXVK: the metallic/spec slot is bound with an sRGB-format view, so the
 // hardware sampler applied an sRGB->linear decode on the way in.
@@ -153,6 +156,14 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 // So this flag SKIPS the software decode, exactly like ALBEDO_IS_SRGB, rather
 // than undoing anything.
 #define OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_IS_SRGB (1 << COMMON_MATERIAL_FLAG_TYPE_OFFSET(13))
+
+// Bits for the flags2 field in OpaqueSurfaceMaterial. The flags field above is full in this fork,
+// so the upstream flags that shared bits 5 to 7 with the flags above live here.
+#define OPAQUE_SURFACE_MATERIAL_FLAG2_IS_HAIR_CARD (1 << 0)
+// NV-DXVK start: Raytraced camera material emission.
+#define OPAQUE_SURFACE_MATERIAL_FLAG2_ENABLE_RENDER_TARGET_EMISSION (1 << 1)
+#define OPAQUE_SURFACE_MATERIAL_FLAG2_ALBEDO_IS_RENDER_TARGET (1 << 2)
+// NV-DXVK end
 
 
 #define OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_HAS_HEIGHT_TEXTURE (1 << 0)

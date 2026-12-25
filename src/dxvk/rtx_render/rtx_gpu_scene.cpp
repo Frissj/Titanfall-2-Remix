@@ -277,6 +277,10 @@ namespace dxvk {
       dirty = true;
     }
     m_valid[index] = gpuRewritesAfter ? uint8_t(0) : uint8_t(1);
+    // writeGPUPadding skips its bytes in a release build, so without this an
+    // element's padding would hold whatever the previous element packed there and
+    // an unchanged element would compare as changed.
+    std::fill(m_scratch.begin(), m_scratch.end(), uint8_t(0));
     return dirty;
   }
 

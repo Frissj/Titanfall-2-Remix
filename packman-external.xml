@@ -1,15 +1,15 @@
 <project toolsVersion="7.20">
     <dependency name="aftermath" linkPath="external/aftermath">
-        <package name="rtx-remix-aftermath" version="1" />
+        <package name="rtx-remix-aftermath" version="2026.3.0.26197" />
     </dependency>
     <dependency name="fonts" linkPath="external/fonts">
         <package name="rtx-remix-fonts" version="2" />
     </dependency>
     <dependency name="usd_release" linkPath="./external/usd_stock_x64/release">
-        <package name="open_usd" version="25.11+07744417-windows-x86_64-release-nopython" />
+        <package name="open_usd" version="25.11+6b50244d-windows-x86_64-release-nopython" />
     </dependency>
     <dependency name="usd_debug" linkPath="./external/usd_stock_x64/debug" tags="non-redist">
-        <package name="open_usd" version="25.11+07744417-windows-x86_64-debug-nopython" />
+        <package name="open_usd" version="25.11+6b50244d-windows-x86_64-debug-nopython" />
     </dependency>
     <dependency name="omni_core_materials" linkPath="external/omni_core_materials">
         <package name="rtx-remix-omni_core_materials" version="16" />
@@ -18,7 +18,7 @@
         <package name="rtx-remix-reflex" version="1" />
     </dependency>
     <dependency name="rtxio" linkPath="external/rtxio">
-        <package name="rtx-remix-rtxio" version="7" />
+        <package name="rtx-remix-rtxio" version="0.6.39757578" />
     </dependency>
     <dependency name="glslangvalidator" linkPath="external/glslangvalidator">
         <package name="rtx-remix-glslangvalidator" version="main-tot-2bfc7ca" />
@@ -29,19 +29,47 @@
     <dependency name="nv_xxd" linkPath="external/nv_xxd">
         <package name="rtx-remix-nv_xxd" version="1" />
     </dependency>
-	<dependency name="ngx_sdk_dlfg" linkPath="external/ngx_sdk_dlfg">
-	    <package name="rtx-remix-ngx_sdk_dlfg" version="4" />
-	</dependency>
-	<dependency name="ngx_sdk_dldn" linkPath="external/ngx_sdk_dldn">
-	    <package name="rtx-remix-ngx_sdk_dldn" version="7" />
-	</dependency>
+    <dependency name="ngx_sdk_dlfg" linkPath="external/ngx_sdk_dlfg">
+        <package name="rtx-remix-ngx_sdk_dlfg" version="5" />
+    </dependency>
+    <dependency name="ngx_sdk_dlnr" linkPath="external/ngx_sdk_dlnr">
+        <package name="rtx-remix-ngx_sdk_dlnr" version="2" />
+    </dependency>
 	<dependency name="nrd" linkPath="external/nrd">
 	    <package name="rtx-remix-nrd" version="4.13" />
 	</dependency>
     <dependency name="spirv_tools" linkPath="external/spirv_tools">
-        <package name="rtx-remix-spirv_tools" version="spirv_tools-vulkan-sdk-1.4.313" />
+        <package name="rtx-remix-spirv_tools" version="spirv_tools-vulkan-sdk-1.4.363" />
     </dependency>
     <dependency name="sentry-native" linkPath="external/sentry-native">
         <package name="rtx-remix-sentry-native" version="0.15.3" />
+    </dependency>
+    <dependency name="nsight_graphics" linkPath="external/nsight_graphics">
+        <package name="rtx-remix-nsight_graphics_sdk" version="2026.1.0-sdk-0.9.0-x64" />
+    </dependency>
+    <!-- Windows on Arm deps -->
+    <dependency name="usd_debug_arm64" linkPath="external/usd_stock_arm64/debug" tags="non-redist">
+        <package name="open_usd" version="25.11+6b50244d-windows-aarch64-debug-nopython"/>
+    </dependency>
+    <dependency name="usd_release_arm64" linkPath="external/usd_stock_arm64/release">
+        <package name="open_usd" version="25.11+6b50244d-windows-aarch64-release-nopython"/>
+    </dependency>
+    <dependency name="nrc_arm64" linkPath="external/nrc_arm64">
+        <package name="rtx-remix-nrc_arm64" version="0.15" />
+    </dependency>
+    <dependency name="nrd_arm64" linkPath="external/nrd_arm64">
+        <package name="rtx-remix-nrd_arm64" version="4.13" />
+    </dependency>
+    <dependency name="reflex_arm64" linkPath="external/reflex_arm64">
+        <package name="rtx-remix-reflex_arm64" version="1.8" />
+    </dependency>
+    <dependency name="sentry-native_arm64" linkPath="external/sentry-native_arm64">
+        <package name="rtx-remix-sentry-native_arm64" version="0.15.3" />
+    </dependency>
+    <dependency name="shader_blob_compress" linkPath="external/shader_blob_compress">
+        <package name="rtx-remix-shader_blob_compress" version="1" />
+    </dependency>
+    <dependency name="xz-utils" linkPath="external/xz-utils">
+        <package name="rtx-remix-xz" version="5.8.5" />
     </dependency>
 </project>

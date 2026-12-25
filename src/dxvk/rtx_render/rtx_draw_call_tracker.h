@@ -59,10 +59,13 @@ public:
     const ReplacementInstance::LookupKey& key);
 
   // Wrapper for the above function that constructs the LookupKey from the DrawCallState.
+  // pRigidBones lists the bones that move parts of the draw's replacement in their instance transforms (ReplacementBucket::rigidBones).
+  // When it is not null, a skinned draw's bones decide between instances that match it equally well, such as ones sharing its objectToWorld.
   ReplacementInstance* findOrCreateReplacementInstance(
       const DrawCallState& drawCallState,
       const RayPortalManager& rayPortalManager,
-      const MaterialData* overrideMaterialData);
+      const MaterialData* overrideMaterialData,
+      const std::vector<uint32_t>* pRigidBones);
 
   // Look up an existing ReplacementInstance by L1 identity hash only. Returns
   // nullptr if no RI exists for this key. Unlike findOrCreateReplacementInstance,
@@ -79,6 +82,11 @@ public:
   void garbageCollectReplacementInstances(
       RtCamera& camera,
       bool isAntiCullingSupported);
+
+  // Repairs draw-order-dependent instance-identity swaps within clusters of interchangeable
+  // instances (same source mesh / spatial-map hash). Must be called once per frame after all draw calls have
+  // been submitted and before the previous-frame temporal state is consumed.
+  void repairClusteredInstanceHistory(uint32_t currentFrameId);
 
   void clear();
 
@@ -108,6 +116,27 @@ private:
   using ReplacementSpatialMap = SpatialMap<ReplacementInstance>;
   std::unordered_map<XXH64_hash_t, ReplacementSpatialMap> m_assetSpatialMaps;
 
+  // Combines a (spatialMapHash, sourceVertexBufferAddress) pair into the m_instanceClusterBucketStats key.
+  static XXH64_hash_t computeInstanceClusterBucketKey(XXH64_hash_t spatialMapHash, const void* sourceVertexBufferAddress) {
+    const uint64_t vertexBufferBits = reinterpret_cast<uint64_t>(sourceVertexBufferAddress);
+    return XXH64(&vertexBufferBits, sizeof(vertexBufferBits), spatialMapHash);
+  }
+
+  // Per (spatialMapHash, sourceVertexBufferAddress) bucket cluster, persisted across frames.
+  // This is used to detect clusters that have been altered and requires rematching of previous-frame state.
+  struct InstanceClusterBucketStats {
+    uint32_t frameLastUpdated = 0;
+    uint32_t currentCount = 0;
+    uint32_t previousCount = 0;
+    uint32_t instanceDeleteCount = 0;
+    bool instanceDestroyedCurrentFrame = false;
+  };
+  std::unordered_map<XXH64_hash_t, InstanceClusterBucketStats> m_instanceClusterBucketStats;
+
+  void updateInstanceClusterCount(XXH64_hash_t spatialMapHash,
+                                  const void* sourceVertexBufferAddress,
+                                  bool isInstanceRemoved);
+
   // Attempts to match a newly created ReplacementInstance through ray portals.
   // If a match is found, destroys the new RI and returns the reassociated match.
   // Returns nullptr if no portal match is found.
@@ -130,6 +159,13 @@ private:
       ReplacementInstance* match,
       const ReplacementInstance::LookupKey& key,
       ReplacementSpatialMap* moveInAssetMap);
+
+  // Resolves the global current/previous position assignment for a single cluster of
+  // interchangeable instances and reassigns previous-frame temporal state accordingly.
+  void repairCluster(std::vector<ReplacementInstance*>& cluster, uint32_t currentFrameId);
+
+  std::unordered_map<XXH64_hash_t,
+      std::unordered_map<const void*, std::vector<ReplacementInstance*>>> m_movedInstanceClusters;
 
   std::vector<std::unique_ptr<ReplacementInstance>> m_replacementInstances;
   uint32_t m_nextReplacementInstanceId = 0;

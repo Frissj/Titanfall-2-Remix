@@ -378,10 +378,55 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
   // relaxed load per draw on the common path.
   bucketRescueFlush(m_device->getCurrentFrameId());
 
+  // A draw that matched an entry exactly before finds it without the bucket walk.
+  // The key hashes the fields exactMatch always compares; its shader test is run on the hit below.
+  const XXH64_hash_t fields[] = {
+    drawCall.cameraType == CameraType::Sky ? 1ull : 0ull,
+    drawCall.getMaterialData().getHash(),
+    drawCall.getGeometryData().getHashForRule<rules::FullGeometryHash>(),
+    drawCall.getSkinningState().boneHash
+  };
+  const XXH64_hash_t exactKey = XXH3_64bits(fields, sizeof(fields));
+  const auto indexed = m_exactMatchIndex.find(exactKey);
+  if (indexed != m_exactMatchIndex.end() && exactMatch(drawCall, *indexed->second)) {
+    *out = indexed->second;
+    return CacheState::kExisted;
+  }
+  const CacheState state = findInBucket(drawCall, out);
+  // New entries and exact matches go to the index, similar matches do not
+  if (exactMatch(drawCall, **out)) {
+    unindex(*out);
+    m_exactMatchIndex[exactKey] = *out;
+    m_exactMatchKeys[*out] = exactKey;
+  }
+  return state;
+}
+
+DrawCallCache::MultimapType::iterator DrawCallCache::erase(MultimapType::iterator iter) {
+  unindex(&iter->second);
+  return m_entries.erase(iter);
+}
+
+void DrawCallCache::unindex(const BlasEntry* entry) {
+  const auto key = m_exactMatchKeys.find(entry);
+  if (key == m_exactMatchKeys.end()) {
+    return;
+  }
+  // The slot may hold a later entry with the same key, which keeps it
+  const auto slot = m_exactMatchIndex.find(key->second);
+  if (slot != m_exactMatchIndex.end() && slot->second == entry) {
+    m_exactMatchIndex.erase(slot);
+  }
+  m_exactMatchKeys.erase(key);
+}
+
+DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawCall, BlasEntry** out) {
   // First, find the right bucket:
   const XXH64_hash_t hash = drawCall.getGeometryData().getHashForRule<rules::TopologicalHash>();
-  auto range = m_entries.equal_range(hash);
-  if (range.first == m_entries.end()) {
+  // Not equal_range: it walks the whole bucket before returning.
+  // Entries with equal keys are adjacent, so the walks below start at find() and stop at the bucket end.
+  const auto first = m_entries.find(hash);
+  if (first == m_entries.end()) {
     // NV-DXVK [MatBind identity]: an unknown topoHash does NOT mean an unknown
     // OBJECT — for re-batched geometry the index bytes (and so this bucket
     // key) change every frame. Entry reuse across a topology change was tried
@@ -396,12 +441,13 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
     *out = allocateEntry(hash, drawCall);
     return CacheState::kNew;
   }
+  auto isInBucket = [this, hash](const MultimapType::iterator& iter) {
+    return iter != m_entries.end() && iter->first == hash;
+  };
   // Handle buckets with 1 entry:
-  auto iter = range.first;
-  iter++;
-  if (iter == range.second) {
+  if (!isInBucket(std::next(first))) {
     // Only 1 element
-    BlasEntry& entry = range.first->second;
+    BlasEntry& entry = first->second;
 
     const bool updatedThisFrame = entry.frameLastTouched == m_device->getCurrentFrameId();
     const bool vertexDataMatches = entry.input.getGeometryData().getHashForRule<rules::VertexDataHash>() == drawCall.getGeometryData().getHashForRule<rules::VertexDataHash>();
@@ -485,8 +531,26 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
   // NV-DXVK [XMatch fix]: recency-major ranking — see the comment block inside
   // the loop. 0 is a safe floor: real candidates always carry a real frame id.
   uint32_t bestTouched = 0;
-  Matrix4 newTransform = drawCall.getTransformData().objectToWorld;
-  const Vector3 newWorldPosition = drawCall.getGeometryData().boundingBox.getTransformedCentroid(newTransform);
+
+  // Read once because RtxOption::operator() takes a global mutex per read.
+  const bool worldSpaceBones = RtxOptions::assumeWorldSpaceSkinnedBones();
+
+  // Pairs a draw with one of several candidates sharing a topological hash. World-placement bones
+  // give every instance the same centroid, so a representative bone from the previous frame is used.
+  auto pairingCentroid = [worldSpaceBones](const DrawCallState& dc) -> Vector3 {
+    const SkinningData& sk = dc.getSkinningState();
+    if (worldSpaceBones &&
+        sk.numBones > sk.minBoneIndex && sk.minBoneIndex < sk.pBoneMatrices.size()) {
+      // Pairing only needs a point near where the instance sat last frame, so the bone's
+      // world position is enough. minBoneIndex stands in for a root bone, because rigging
+      // places roots first and a fast-moving limb would destabilize pairing.
+      // objectToWorld is identity for world-space bones, but external draws retain it.
+      const Matrix4 bonePlacement = dc.getTransformData().objectToWorld * sk.pBoneMatrices[sk.minBoneIndex];
+      return bonePlacement[3].xyz();
+    }
+    return dc.getGeometryData().boundingBox.getTransformedCentroid(dc.getTransformData().objectToWorld);
+  };
+  const Vector3 newWorldPosition = pairingCentroid(drawCall);
 
   // NV-DXVK [EntryReject]: per-clause rejection census for this lookup, so a
   // freshly allocated entry below can be ATTRIBUTED rather than guessed at.
@@ -506,7 +570,7 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
   uint32_t dbgSpaceReject = 0;
   uint32_t dbgShaderReject = 0;
 
-  for (auto bucketIter = range.first; bucketIter != range.second; bucketIter++) {
+  for (auto bucketIter = first; isInBucket(bucketIter); bucketIter++) {
     BlasEntry& blas  = bucketIter->second;
     ++dbgSiblings;
     if (exactMatch(drawCall, blas)) {
@@ -607,10 +671,8 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
     if (blas.input.getMaterialData().getHash() == drawCall.getMaterialData().getHash()) {
       score += 1000.f;
     }
-    // TODO this is only checking the distance to the first instance that created the BlasEntry, not to
-    // each instance.  It also doesn't include the portal logic from InstanceManager.
-    Matrix4 oldTransform = blas.input.getTransformData().objectToWorld;
-    const Vector3 worldPosition = blas.input.getGeometryData().boundingBox.getTransformedCentroid(oldTransform);
+    // Portal logic is omitted. blas.input holds the previous-frame position, so a match is one frame away.
+    const Vector3 worldPosition = pairingCentroid(blas.input);
     score -= lengthSqr(newWorldPosition - worldPosition);
     // 2) Ranking was distance-major, but per-frame-rewritten batches have no
     //    stable centroid: measured median frame-to-frame nearest-neighbour

@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -140,11 +140,15 @@ namespace dxvk {
     // Ensures a texture stays in VidMem
     auto trackAndFinalizeTexture = [&](TextureRef& texture) {
       uint32_t unusedTextureIndex;
-      sceneManager.trackTexture(texture, unusedTextureIndex, hasTexcoords);
+      sceneManager.trackTexture(texture, unusedTextureIndex, hasTexcoords, false);
     };
 
     // Track the source albedo opacity texture to keep it in VidMem as it's needed for baking
     trackAndFinalizeTexture(replacementMaterial->getAlbedoOpacityTexture());
+
+    if (!replacementMaterial->getAlbedoOpacityTexture().getImageView()) {
+      return false;
+    }
 
     const DxvkImageCreateInfo& aoImageInfo = replacementMaterial->getAlbedoOpacityTexture().getImageView()->imageInfo();
 
@@ -704,7 +708,16 @@ sharedState.Stages[kTerrainBakerSecondaryTextureSlot].texturePreOffset = texture
       false,                     // HasScreenSpaceEmissive — TF2-only, off for terrain
       Vector2(1.f, 0.f), Vector2(0.f, 1.f), Vector2(0.f, 0.f), // identity matrix + zero translate
       false,                     // Tf2SkyboxFog — TF2 cloud-billboard-only, off for terrain
-      false                      // AlbedoIsPremultiplied — terrain albedo is non-premult, off
+      false,                     // AlbedoIsPremultiplied — terrain albedo is non-premult, off
+      true, // EnableDLSSControlMask
+      1.f,  // DLSSControlMaskIntensity
+      0.4f, // DLSSControlMaskToneStrength
+      0.8f, // DLSSControlMaskStructuralStrength
+      0.f, // TextureScrollRate
+      0.f, // TextureScrollAngle
+      Vector2(1.f), // TextureScale
+      Vector2(0.f), // TextureOffset
+      0.f          // TextureRotation
     ));
 
     m_hasInitializedMaterialDataThisFrame = true;

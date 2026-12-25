@@ -22,17 +22,20 @@
 
 // GPU compute shader for radius-based culling of USD PointInstancer instances.
 //
-// Every thread writes a full VkAccelerationStructureInstanceKHR entry into the
-// TLAS instance buffer unconditionally.  Visible instances get the real mask;
-// culled instances get mask=0 so the TLAS builder ignores them.  This avoids
-// any divergent early-outs and guarantees no stale data in the buffer.
+// Visible instances get a complete VkAccelerationStructureInstanceKHR entry.
+// Inactive entries only need the null BLAS reference
 //
-// Each PointInstancer instance gets its own surface AND material entry so that it
-// can have a unique surface/material ID in the customInstanceIndex field.  The CPU
-// reserves N contiguous surface and material slots and populates only the first
-// (the "template").  This shader copies the template data to each instance's slot,
-// patches per-instance objectToWorld/prevObjectToWorld/normalObjectToWorld transforms
-// in the surface buffer, and duplicates the material entry (a plain copy).
+// Each PointInstancer instance gets its own surface entry so that it can have a
+// unique surface ID in the customInstanceIndex field.  The CPU reserves N contiguous
+// surface slots and populates only the first (the "template").  This shader copies
+// the template surface to each instance's slot and patches per-instance
+// objectToWorld/prevObjectToWorld/normalObjectToWorld transforms.  The copies keep
+// the template's surfaceMaterialIndex, so material slots are not duplicated.
+//
+// Culled instances get a null BLAS reference which the builder ignores
+// Their surfaces don't need to be written because rays cannot hit them
+// The only exception is that a non-updating NEE cache could potentially read them
+// so in that case write all the surfaces
 
 #include "rtx/pass/instance_culling/point_instancer_culling_bindings.slangh"
 
@@ -40,9 +43,13 @@
 static const uint kVkAccelInstanceSize = 64;
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void main(uint3 threadId : SV_DispatchThreadID) {
-  uint instanceIdx = threadId.x;
+[numthreads(POINT_INSTANCER_CULLING_THREAD_GROUP_SIZE, 1, 1)]
+void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+  // One dispatch culls all batches: each batch owns consecutive workgroups, and a table gives each workgroup its batch
+  const PointInstancerCullingConstants cb = batches[workgroupBatches[groupId.x]];
+
+  // The last workgroup of a batch has threads past its instances
+  uint instanceIdx = (groupId.x - cb.firstWorkgroup) * POINT_INSTANCER_CULLING_THREAD_GROUP_SIZE + groupThreadId.x;
   if (instanceIdx >= cb.totalInstanceCount) {
     return;
   }
@@ -55,7 +62,8 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   // math semantics for both push-constant cb.objectToWorld AND structured-
   // buffer inputTransforms — verified by [SpawnGeomDiag.PIdump] dumps showing
   // sensible orthogonal/rotation columns.)
-  float4x4 instanceToObject = inputTransforms[instanceIdx];
+  // Read the instance-to-object transform (column-major float4x4)
+  float4x4 instanceToObject = inputTransforms[cb.firstTransform + instanceIdx];
 
   // Extract all elements via [row][col] (math convention).
   const float o00 = cb.objectToWorld[0][0], o01 = cb.objectToWorld[0][1], o02 = cb.objectToWorld[0][2], o03 = cb.objectToWorld[0][3];
@@ -146,30 +154,48 @@ void main(uint3 threadId : SV_DispatchThreadID) {
 
   uint mask = visible ? cb.instanceMask : 0;
 
+  const bool skipSurfaceWrites = (cb.flags & POINT_INSTANCER_CULLING_FLAG_SKIP_SURFACE_WRITES) != 0;
+  const bool writeCulledSurfaces = (cb.flags & POINT_INSTANCER_CULLING_FLAG_WRITE_CULLED_SURFACES) != 0;
+
+  // We need to write the first instance surface because it gets mapped across frames
+  const bool writeSurface = !skipSurfaceWrites && (visible || instanceIdx == 0 || writeCulledSurfaces);
+
   // === Per-instance surface data: copy template and patch transforms ===
 
-  // Each instance gets its own surface index: baseSurfaceIndex + instanceIdx.
-  // Copy the template surface, then patch per-instance transforms using
-  // the Surface struct properties so that any future layout changes are
-  // reflected here automatically.
-  Surface surface = surfaceBuffer[cb.baseSurfaceIndex];
+  if (writeSurface) {
+    // per-instance surface index = baseSurfaceIndex + instanceIdx
+    // Copy the template surface and then write instance transforms
+    Surface surface = surfaceBuffer[cb.baseSurfaceIndex];
 
-  float4x4 prevFull = mul(cb.prevObjectToWorld, instanceToObject);
-  float3x3 normalMat = transpose(inverse((float3x3)fullTransform));
+    float4x4 prevFull = mul(cb.prevObjectToWorld, instanceToObject);
+    float3x3 normalMat = transpose(inverse((float3x3)fullTransform));
 
-  surface.objectToWorld       = (mat4x3)fullTransform;
-  surface.prevObjectToWorld   = (mat4x3)prevFull;
-  surface.normalObjectToWorld = normalMat;
+    surface.objectToWorld       = (mat4x3)fullTransform;
+    surface.prevObjectToWorld   = (mat4x3)prevFull;
+    surface.normalObjectToWorld = normalMat;
 
-  surfaceBuffer[cb.baseSurfaceIndex + instanceIdx] = surface;
+    surfaceBuffer[cb.baseSurfaceIndex + instanceIdx] = surface;
+  }
 
-  // === Per-instance material data: copy template ===
-  // Material data is identical for all instances of a PointInstancer;
-  // this is a plain struct copy from the template slot.
-  materialBuffer[cb.baseSurfaceIndex + instanceIdx] = materialBuffer[cb.baseSurfaceIndex];
+  uint byteOffset = cb.instanceBufferOffset + instanceIdx * kVkAccelInstanceSize;
 
-  // === Write VkAccelerationStructureInstanceKHR unconditionally ===
+  // We still need to write the culled entries because the entry positions will move every frame
+  // A null BLAS reference makes the instance inactive so the builder ignores the rest of the entry
+  // Write the null references into the instance buffer at the offsets
+  if (!visible) {
+    instanceBuffer.Store(byteOffset + 48, 0u); // see below: instanceCustomIndex:24 | mask:8
+    instanceBuffer.Store(byteOffset + 56, 0u); // see below: accelerationStructureReference (uint64LE)
+    instanceBuffer.Store(byteOffset + 60, 0u);
 
+    // Only the write census below still has to see a culled entry.
+    if (cb.enableWriteCensus == 0) {
+      return;
+    }
+  }
+
+  uint perInstanceSurfaceIndex = cb.baseSurfaceIndex + instanceIdx;
+
+  if (visible) {
   // VkTransformMatrixKHR is a 3x4 ROW-major matrix (3 rows, 4 cols, translation in col 3).
   // In HLSL/Slang, fullTransform[i] returns row i of the math matrix.
   // For a column-major affine matrix (project convention, see rtx_materials.h:177),
@@ -177,7 +203,6 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   // needs. Write rows directly. The CPU transpose at rtx_accel_manager.cpp:835 reorders
   // BYTES (col-major→row-major) for memcpy; in the shader, accessing fullTransform[i]
   // already gives the math row, so no transpose is needed here.
-  uint byteOffset = cb.instanceBufferOffset + instanceIdx * kVkAccelInstanceSize;
 
   // Write VkTransformMatrixKHR rows from the explicit math elements computed above.
   // VkTransformMatrixKHR row i = (M[i][0], M[i][1], M[i][2], M[i][3]).
@@ -198,7 +223,6 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   instanceBuffer.Store(byteOffset + 44, asuint(f23));
 
   // instanceCustomIndex:24 | mask:8 — each instance gets its own surface index
-  uint perInstanceSurfaceIndex = cb.baseSurfaceIndex + instanceIdx;
   uint customIndexAndMask = (cb.customIndexFlags | (perInstanceSurfaceIndex & CUSTOM_INDEX_SURFACE_MASK)) | (mask << 24);
   instanceBuffer.Store(byteOffset + 48, customIndexAndMask);
 
@@ -208,6 +232,7 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   // accelerationStructureReference (uint64LE)
   instanceBuffer.Store(byteOffset + 56, cb.blasRefLo);
   instanceBuffer.Store(byteOffset + 60, cb.blasRefHi);
+  }
 
   // NV-DXVK [PIWrite]: record what this thread actually wrote, keyed by the
   // SAME surfaceIndex [ResolveCensus] uses. Placed here, after every Store, so

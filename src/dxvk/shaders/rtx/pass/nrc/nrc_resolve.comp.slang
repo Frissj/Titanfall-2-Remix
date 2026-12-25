@@ -49,16 +49,22 @@ StructuredBuffer<vec3> QueryRadiance;
 layout(binding = NRC_RESOLVE_BINDING_NRC_TRAINING_PATH_INFO_INPUT)
 StructuredBuffer<NrcPackedTrainingPathInfo> TrainingPathInfo;
 
-layout(binding = NRC_RESOLVE_BINDING_NRC_DEBUG_TRAINING_PATH_INFO_INPUT_OUTPUT)
-RWStructuredBuffer<NrcDebugTrainingPathInfo> DebugTrainingPathInfo;
-
 layout(r16ui, binding = NRC_RESOLVE_BINDING_SHARED_FLAGS_INPUT)
 Texture2D<uint16_t> SharedFlags;
+
+layout(rgba16ui, binding = NRC_RESOLVE_BINDING_NRC_PATH_DATA1_INPUT)
+Texture2D<uvec4> NrcPathData1;
 
 layout(binding = NRC_RESOLVE_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT)
 Texture2D<uint16_t> ActiveLocalPixelCoords;
 
+layout(binding = NRC_RESOLVE_BINDING_TILE_ACTIVE_COUNTS_INPUT)
+Texture2D<uint2> TileActiveCounts;
+
 // Inputs / Outputs
+
+layout(binding = NRC_RESOLVE_BINDING_NRC_DEBUG_TRAINING_PATH_INFO_INPUT_OUTPUT)
+RWStructuredBuffer<NrcDebugTrainingPathInfo> DebugTrainingPathInfo;
 
 layout(rgba16f, binding = NRC_RESOLVE_BINDING_PRIMARY_DIFFUSE_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT)
 RWTexture2D<vec4> PrimaryDiffuseRadianceHitDistance;
@@ -68,6 +74,18 @@ RWTexture2D<vec4> PrimarySpecularRadianceHitDistance;
 
 layout(rgba16f, binding = NRC_RESOLVE_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT)
 RWTexture2D<vec4> IndirectRadianceHitDistance;
+
+layout(rgba16f, binding = NRC_RESOLVE_BINDING_PRIMARY_DIRECT_DIFFUSE_RADIANCE_INPUT_OUTPUT)
+RWTexture2D<vec4> PrimaryDirectDiffuseRadiance;
+
+layout(rgba16f, binding = NRC_RESOLVE_BINDING_PRIMARY_DIRECT_SPECULAR_RADIANCE_INPUT_OUTPUT)
+RWTexture2D<vec4> PrimaryDirectSpecularRadiance;
+
+layout(rgba16f, binding = NRC_RESOLVE_BINDING_SECONDARY_COMBINED_DIFFUSE_RADIANCE_INPUT_OUTPUT)
+RWTexture2D<vec4> SecondaryCombinedDiffuseRadiance;
+
+layout(rgba16f, binding = NRC_RESOLVE_BINDING_SECONDARY_COMBINED_SPECULAR_RADIANCE_INPUT_OUTPUT)
+RWTexture2D<vec4> SecondaryCombinedSpecularRadiance;
 
 // Outputs
 
@@ -156,7 +174,9 @@ vec3 IndexToColor(uint x)
   return color;
 }
 
-void debugResolve(uint2 pixelIndex, bool pixelIsActive)
+// `compactedPixelIndex` addresses the query paths and is only meaningful for active pixels.
+// The modes that are reachable at inactive pixels are all training-pixel-backed.
+void debugResolve(uint2 pixelIndex, uint2 compactedPixelIndex, bool pixelIsActive)
 {
   // Early out on out-of-frame pixels
   const uint2 frameDimensions = cb.camera.resolution;
@@ -187,7 +207,8 @@ void debugResolve(uint2 pixelIndex, bool pixelIsActive)
 
   const uint samplesPerPixel = push.samplesPerPixel;
 
-  const uint queryPathIndexBase = NrcCalculateQueryPathIndex(frameDimensions, pixelIndex, 0, samplesPerPixel);
+  const uint queryPathIndexBase =
+    NrcCalculateQueryPathIndex(cb.nrcArgs.nrcConstants.frameDimensions, compactedPixelIndex, 0, samplesPerPixel);
 
   // Load corresponding training path info for debug visualizations
   uint2 trainingPixelIndex = Nrc::calculateTrainingPixelCoordinate(pixelIndex, cb.nrcArgs);
@@ -284,8 +305,9 @@ void debugResolve(uint2 pixelIndex, bool pixelIsActive)
   writeToDebugView(outputMode, pixelIndex, outputColor);
 }
 
+// The split primary radiance buffers and IndirectRadianceHitDistance are all compacted.
 vec3 loadIndirectRadiance(
-  uint2 pixelCoordinate,
+  uint2 compactedCoordinate,
   GeometryFlags geometryFlags)
 {
   // Indirect NEE shader already split radiance into diffuse and specular resources for the primary surface
@@ -293,21 +315,22 @@ vec3 loadIndirectRadiance(
   {
     if (geometryFlags.firstSampledLobeIsSpecular)
     {
-      return PrimarySpecularRadianceHitDistance[pixelCoordinate].xyz;
+      return PrimarySpecularRadianceHitDistance[compactedCoordinate].xyz;
     }
     else
     {
-      return PrimaryDiffuseRadianceHitDistance[pixelCoordinate].xyz;
+      return PrimaryDiffuseRadianceHitDistance[compactedCoordinate].xyz;
     }
   }
   else
   {
-    return IndirectRadianceHitDistance[pixelCoordinate].xyz;
+    return IndirectRadianceHitDistance[compactedCoordinate].xyz;
   }
 }
 
 void storeIndirectRadiance(
   uint2 pixelCoordinate,
+  uint2 compactedCoordinate,
   GeometryFlags geometryFlags,
   vec3 indirectRadiance)
 {
@@ -315,22 +338,38 @@ void storeIndirectRadiance(
   {
     if (geometryFlags.firstSampledLobeIsSpecular)
     {
-      PrimarySpecularRadianceHitDistance[pixelCoordinate].xyz = indirectRadiance;
+      PrimarySpecularRadianceHitDistance[compactedCoordinate].xyz = indirectRadiance;
     }
     else
     {
-      PrimaryDiffuseRadianceHitDistance[pixelCoordinate].xyz = indirectRadiance;
+      PrimaryDiffuseRadianceHitDistance[compactedCoordinate].xyz = indirectRadiance;
     }
   }
   else
   {
-    IndirectRadianceHitDistance[pixelCoordinate].xyz = indirectRadiance;
+    IndirectRadianceHitDistance[compactedCoordinate].xyz = indirectRadiance;
   }
 
   if (cb.debugView == DEBUG_VIEW_NRC_RESOLVED_RADIANCE)
   {
     storeInDebugView(pixelCoordinate, indirectRadiance);
   }
+}
+
+void clearDirectLightingOnPrimaryTermination(uint2 compactedCoordinate)
+{
+  const NrcProgressState primaryProgressState = Nrc::decodeNrcProgressState(u16vec4(NrcPathData1[compactedCoordinate]));
+  if (primaryProgressState != NrcProgressState::TerminateImmediately)
+  {
+    return;
+  }
+
+  // Training has consumed these shared inputs; the primary NRC query replaces their direct lighting.
+  const vec4 emptyRadiance = vec4(vec3(0), kEmptyPixelHitDistance);
+  PrimaryDirectDiffuseRadiance[compactedCoordinate] = emptyRadiance;
+  PrimaryDirectSpecularRadiance[compactedCoordinate] = emptyRadiance;
+  SecondaryCombinedDiffuseRadiance[compactedCoordinate] = emptyRadiance;
+  SecondaryCombinedSpecularRadiance[compactedCoordinate] = emptyRadiance;
 }
 
 [shader("compute")]
@@ -342,13 +381,28 @@ void main(uint2 threadIndex: SV_DispatchThreadID)
     return;
   }
 
-  uvec2 pixelCoordinate;
-  const bool pixelIsActive = loadPixelCoordinate(threadIndex, ActiveLocalPixelCoords,
-                                                 cb.camera.resolution, cb.sparseRenderingArgs, pixelCoordinate);
+  // Only the debug outputs need the screen pixel.
+  // The resolve itself uses the compacted coordinate.
+  uvec2 pixelCoordinate = threadIndex;
+  uvec2 compactedCoordinate;
+  bool pixelIsActive;
+
+  if (push.resolveMode != NrcResolveMode::AddQueryResultToOutput ||
+      cb.debugView == DEBUG_VIEW_NRC_RESOLVED_RADIANCE)
+  {
+    pixelIsActive = loadPixelCoordinate(
+      threadIndex, ActiveLocalPixelCoords, TileActiveCounts, cb.camera.resolution, cb.sparseRenderingArgs,
+      pixelCoordinate, compactedCoordinate);
+  }
+  else
+  {
+    pixelIsActive = loadCompactedCoordinateFromDispatchIndex(
+      TileActiveCounts, threadIndex, cb.camera.resolution, cb.sparseRenderingArgs, compactedCoordinate);
+  }
 
   if (push.resolveMode != NrcResolveMode::AddQueryResultToOutput)
   {
-    debugResolve(pixelCoordinate, pixelIsActive);
+    debugResolve(pixelCoordinate, compactedCoordinate, pixelIsActive);
   }
 
   if (!pixelIsActive)
@@ -356,33 +410,40 @@ void main(uint2 threadIndex: SV_DispatchThreadID)
     return;
   }
     
-  const GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
+  const GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(ivec2(compactedCoordinate), SharedFlags);
 
   const uint sampleIndex = 0;
   const uint samplesPerPixel = push.samplesPerPixel;
-
-  const uint pathIndex = NrcCalculateQueryPathIndex(cb.camera.resolution, pixelCoordinate, sampleIndex, samplesPerPixel);
-  const NrcQueryPathInfo queryPathInfo = NrcUnpackQueryPathInfo(QueryPathInfo[pathIndex]);
 
   vec3 indirectRadiance = vec3(0);
 
   if (push.addPathtracedRadiance)
   {
-    indirectRadiance = loadIndirectRadiance(pixelCoordinate, geometryFlags);
+    indirectRadiance = loadIndirectRadiance(compactedCoordinate, geometryFlags);
   }
 
   // Resolve NRC radiance
-  if (queryPathInfo.queryBufferIndex != Nrc::kInvalidQueryBufferIndex)
+  if (push.addNrcRadiance)
   {
-    const vec3 nrcRadiance = queryPathInfo.prefixThroughput * NrcUnpackQueryRadiance(
-      cb.nrcArgs.nrcConstants, QueryRadiance[queryPathInfo.queryBufferIndex]);
+    // Query paths were registered at the compacted coordinate, so they are resolved there too.
+    // The index uses NRC's frame dimensions, which match the compacted storage under sparse rendering.
+    const uint pathIndex = NrcCalculateQueryPathIndex(
+      cb.nrcArgs.nrcConstants.frameDimensions, compactedCoordinate, sampleIndex, samplesPerPixel);
+    const NrcQueryPathInfo queryPathInfo = NrcUnpackQueryPathInfo(QueryPathInfo[pathIndex]);
 
-    if (push.addNrcRadiance &&
-        !NrcIsNan(nrcRadiance) && !NrcIsInf(nrcRadiance))
+    if (queryPathInfo.queryBufferIndex != Nrc::kInvalidQueryBufferIndex)
     {
-      indirectRadiance += nrcRadiance;
-    }
-  }  
+      clearDirectLightingOnPrimaryTermination(compactedCoordinate);
 
-  storeIndirectRadiance(pixelCoordinate, geometryFlags, indirectRadiance);
+      const vec3 nrcRadiance = queryPathInfo.prefixThroughput * NrcUnpackQueryRadiance(
+        cb.nrcArgs.nrcConstants, QueryRadiance[queryPathInfo.queryBufferIndex]);
+
+      if (!NrcIsNan(nrcRadiance) && !NrcIsInf(nrcRadiance))
+      {
+        indirectRadiance += nrcRadiance;
+      }
+    }
+  }
+
+  storeIndirectRadiance(pixelCoordinate, compactedCoordinate, geometryFlags, indirectRadiance);
 }

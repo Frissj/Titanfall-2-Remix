@@ -39,6 +39,17 @@ Texture2D<float2> SharedRadianceRG;
 layout(binding = COMPOSITE_SHARED_RADIANCE_B_INPUT)
 Texture2D<float> SharedRadianceB;
 
+layout(binding = COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT)
+Texture2D<uint> PrimarySkyAttenuation;
+
+// Radiance and attenuation of the transparent surfaces in front of the first opaque surface
+layout(binding = COMPOSITE_PRIMARY_FOREGROUND_RADIANCE_INPUT)
+Texture2D<float4> PrimaryForegroundRadiance;
+layout(binding = COMPOSITE_PRIMARY_FOREGROUND_ATTENUATION_INPUT)
+Texture2D<uint> PrimaryForegroundAttenuation;
+layout(binding = COMPOSITE_SURFACE_MATERIAL_DATA_INPUT)
+StructuredBuffer<MemoryPolymorphicSurfaceMaterial> surfaceMaterials;
+
 layout(binding = COMPOSITE_PRIMARY_ATTENUATION_INPUT)
 RWTexture2D<uint> PrimaryAttenuation;
 layout(binding = COMPOSITE_PRIMARY_SPECULAR_ALBEDO_INPUT)
@@ -105,6 +116,18 @@ Texture2D<uint16_t> ActiveLocalPixelCoords;
 layout(binding = COMPOSITE_AERIAL_PERSPECTIVE_LUT_INPUT)
 Sampler3D<float4> AerialPerspectiveLut;
 
+layout(binding = COMPOSITE_COMPACTED_PIXEL_INDICES_INPUT)
+Texture2D<uint16_t> CompactedPixelIndices;
+
+layout(binding = COMPOSITE_TILE_ACTIVE_COUNTS_INPUT)
+Texture2D<uint2> TileActiveCounts;
+
+layout(binding = COMPOSITE_PRIMARY_SURFACE_FLAGS_INPUT)
+Texture2D<uint> PrimarySurfaceFlags;
+
+layout(binding = COMPOSITE_SKY_PROBE_TEXTURE)
+SamplerCube<float3> SkyProbe;
+
 // Inputs/Outputs
 layout(binding = COMPOSITE_PRIMARY_ALBEDO_INPUT_OUTPUT)
 RWTexture2D<float4> PrimaryAlbedo;
@@ -120,7 +143,18 @@ RWTexture2D<float4> LastFinalOutput;
 layout(binding = COMPOSITE_ALPHA_BLEND_RADIANCE_OUTPUT)
 RWTexture2D<float4> AlphaBlendRadiance;
 
+layout(r32f, binding = COMPOSITE_PRIMARY_COVERAGE_OUTPUT)
+RWTexture2D<float> PrimaryCoverage;
+
 layout(binding = COMPOSITE_DEBUG_VIEW_OUTPUT)
 RWTexture2D<float4> DebugView;
 layout(r16f, binding = COMPOSITE_RAY_RECONSTRUCTION_HIT_DISTANCE_OUTPUT)
 RWTexture2D<float> RayReconstructionHitDistanceOutput;
+[[vk::binding(COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT)]]
+RWTexture2D<float4> DlssNrControlMask;
+// Holds the luminance that composite renders whether or not the pixel is active, for sparse rendering's importance.
+layout(r16f, binding = COMPOSITE_NOISELESS_LUMINANCE_OUTPUT)
+RWTexture2D<float> NoiselessLuminanceOutput;
+// For RR which needs the color of the frame without the transparent layers in front of the first opaque surface
+layout(binding = COMPOSITE_COLOR_BEFORE_TRANSPARENCY_OUTPUT)
+RWTexture2D<float4> ColorBeforeTransparencyOutput;

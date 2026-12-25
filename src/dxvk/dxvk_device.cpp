@@ -78,7 +78,9 @@ namespace dxvk {
 }
 #include "rtx_render/rtx_ray_reconstruction.h"
 #include "rtx_render/rtx_texture_manager.h"
+#include "rtx_render/rtx_geometry_initializer.h"
 #include "rtx_render/rtx_neural_radiance_cache.h"
+#include "rtx_render/rtx_spatially_hashed_radiance_cache.h"
 #include "rtx_render/rtx_rtxdi_rayquery.h"
 #include "rtx_render/rtx_restir_gi_rayquery.h"
 #include "rtx_render/rtx_composite.h"
@@ -620,6 +622,17 @@ namespace dxvk {
   }
   
   
+  // NV-DXVK start: Wait for idle and for released command-list references
+  void DxvkDevice::waitForIdleAndReleaseResources() {
+    waitForIdle();
+    // finishCmdLists recycles a command list before it decrements the pending count.
+    m_submissionQueue.synchronizeUntil([this] {
+      return m_submissionQueue.pendingSubmissions() == 0;
+    });
+  }
+  // NV-DXVK end
+  
+  
   DxvkDevicePerfHints DxvkDevice::getPerfHints() {
     DxvkDevicePerfHints hints;
     hints.preferFbDepthStencilCopy = m_extensions.extShaderStencilExport
@@ -666,6 +679,7 @@ namespace dxvk {
     m_rtResources(m_rtResourcesBlock.get()),
     m_rtInitializer(device),
     m_textureManager { livetail::makeUnique<RtxTextureManager>(device) },
+    m_geometryInitializer { std::make_unique<GeometryInitializer>(device) },
     m_imguiBlock(device),
     m_imgui(m_imguiBlock.get()),
     m_dummyResources(device),
@@ -679,6 +693,7 @@ namespace dxvk {
     m_demodulate(device),
     m_neeCache(device),
     m_neuralRadianceCache(device),
+    m_spatiallyHashedRadianceCache(device),
     m_primaryDirectLightDenoiser(device, DenoiserType::DirectLight),
     m_primaryIndirectLightDenoiser(device, DenoiserType::IndirectLight),
     m_primaryCombinedLightDenoiser(device, DenoiserType::DirectAndIndirectLight),
@@ -690,6 +705,7 @@ namespace dxvk {
     m_referenceDenoiserSecondLobe2(device, DenoiserType::Reference),
     m_dlss(device),
     m_rayReconstruction(device),
+    m_dlssNeuralRendering(device),
     m_nis(device),
     m_taa(device),
     m_xess(device),
@@ -727,11 +743,26 @@ namespace dxvk {
     m_rtInitializer.loadAssets();
   }
 
+  GeometryInitializer& DxvkObjects::getGeometryInitializer() {
+    return *m_geometryInitializer;
+  }
+
+  RtxDustParticles& DxvkObjects::metaDustParticles() {
+    return m_dustParticles.get(m_device);
+  }
+
+  RtxWaterSim& DxvkObjects::metaWaterSim() {
+    return m_waterSim.get(m_device);
+  }
+
   void DxvkObjects::onDestroy() {
     getRtxInitializer().onDestroy();
 
     metaGeometryUtils().onDestroy();
     getSceneManager().onDestroy();
+    getGeometryInitializer().onDestroy();
+    getTextureManager().onDestroy();
+    getImgui().onDestroy();
 
     m_primaryDirectLightDenoiser.get().onDestroy();
     m_primaryIndirectLightDenoiser.get().onDestroy();
@@ -741,7 +772,12 @@ namespace dxvk {
     m_referenceDenoiserSecondLobe1.get().onDestroy();
     m_referenceDenoiserSecondLobe2.get().onDestroy();
     m_rayReconstruction.get().onDestroy();
+    m_dlssNeuralRendering.get().onDestroy();
     m_dlss.get().onDestroy();
     m_dlfg.get().onDestroy();
+    // NV-DXVK start: Shut down NGX after releasing its features
+    m_device->waitForIdle();
+    m_ngxContext.get().shutdown();
+    // NV-DXVK end
   }
 }

@@ -29,6 +29,7 @@
 
 #include "rtx/pass/raytrace_args.h"
 #include "rtx/concept/surface/surface.h"
+#include "rtx/concept/surface/eye_data.h"
 #include "rtx/concept/surface_material/surface_material.h"
 #include "rtx/concept/volume/volume.h"
 #include "rtx/concept/volume_material/volume_material.h"
@@ -74,12 +75,16 @@ StructuredBuffer<Surface> surfaces;
 layout(binding = BINDING_SURFACE_MAPPING_BUFFER) 
 StructuredBuffer<int32_t> surfaceMapping;
 
-// Note: Surface Material array indexed by surface index (max SURFACE_INDEX_MAX_VALUE).
+// Note: Eye data array indexed by Surface.eyeDataIndex of eye surfaces.
+layout(binding = BINDING_EYE_DATA_BUFFER)
+StructuredBuffer<EyeData> eyes;
+
+// Note: Surface Material array indexed by Surface.surfaceMaterialIndex (max MATERIAL_INDEX_MAX_VALUE).
 // The SharedSurfaceIndex and SharedMediumMaterialIndex GBuffer textures are R32_UINT.
 layout(binding = BINDING_SURFACE_MATERIAL_DATA_BUFFER)
 StructuredBuffer<MemoryPolymorphicSurfaceMaterial> surfaceMaterials;
 
-// Note: Surface Material Extension array indexed by surface index (max SURFACE_INDEX_MAX_VALUE).
+// Note: Surface Material Extension array indexed by subsurfaceMaterialIndex (max MATERIAL_INDEX_MAX_VALUE).
 layout(binding = BINDING_SURFACE_MATERIAL_EXT_DATA_BUFFER)
 StructuredBuffer<MemoryPolymorphicSurfaceMaterial> surfaceMaterialExtensions;
 
@@ -98,6 +103,9 @@ StructuredBuffer<MemoryPolymorphicLight> previousLights;
 
 layout(binding = BINDING_LIGHT_MAPPING)
 StructuredBuffer<uint16_t> lightMapping;
+
+layout(binding = BINDING_LIGHT_IDENTITY_BUFFER)
+StructuredBuffer<uint2> lightIdentities;
 
 layout(binding = BINDING_BILLBOARDS_BUFFER) 
 StructuredBuffer<MemoryBillboard> billboards;

@@ -48,8 +48,10 @@
 #define BINDING_GPU_PRINT_BUFFER                 17
 #define BINDING_VALUE_NOISE_SAMPLER              18
 #define BINDING_SAMPLER_READBACK_BUFFER          19
+#define BINDING_LIGHT_IDENTITY_BUFFER            20
+#define BINDING_EYE_DATA_BUFFER                  21
 
-#define COMMON_MAX_BINDING                       BINDING_SAMPLER_READBACK_BUFFER
+#define COMMON_MAX_BINDING                       BINDING_EYE_DATA_BUFFER
 
 // NV-DXVK: per-pixel scene dump (one-shot, ImGui-triggered). Slot 400 is
 // above every pass-specific binding (max observed 301 across all
@@ -997,10 +999,14 @@
 
 #define SAMPLER_FEEDBACK_INVALID           uint16_t(0xFFFF)
 #define SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT uint16_t(0xFFFF)
+#define SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 15 // levels are relative to a 32768 texture, the largest one streamed
+#define SAMPLER_FEEDBACK_LEVEL_COUNT (SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 + 1) // per texture a sample count per level
 
-// Note: Light array may only be up to a size of 2^16-1, allowing the last index to be
+// Note: Light array may only be up to a size of 2^16-2, allowing the last index to be
 // used for an invalid index similar to the max binding index for materials.
 #define LIGHT_INDEX_INVALID (0xFFFF)
+// The index before the invalid index is reserved for the environment light in volumetric ReSTIR reservoirs.
+#define LIGHT_INDEX_ENVIRONMENT (0xFFFE)
 
 #ifdef __cplusplus
 
@@ -1024,6 +1030,8 @@
   RW_STRUCTURED_BUFFER(BINDING_GPU_PRINT_BUFFER)                    \
   SAMPLER3D(BINDING_VALUE_NOISE_SAMPLER)                            \
   RW_STRUCTURED_BUFFER(BINDING_SAMPLER_READBACK_BUFFER)             \
+  STRUCTURED_BUFFER(BINDING_LIGHT_IDENTITY_BUFFER)                  \
+  STRUCTURED_BUFFER(BINDING_EYE_DATA_BUFFER)                        \
   RW_STRUCTURED_BUFFER(BINDING_SCENE_DUMP_BUFFER)                   \
   TEXTURE2D(BINDING_ATMOSPHERE_TRANSMITTANCE_LUT)                   \
   TEXTURE2D(BINDING_ATMOSPHERE_MULTISCATTERING_LUT)                 \

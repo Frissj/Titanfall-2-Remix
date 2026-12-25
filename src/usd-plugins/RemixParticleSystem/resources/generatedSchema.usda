@@ -930,10 +930,90 @@ class "ParticleSystemAPI" (
             }
         )
 
+    float primvars:particle:minScreenSize = 0.0 (
+            doc = "Minimum longest-edge size of the base billboard in internal render-resolution pixels. Zero disables this bound. Both size bounds at zero preserve world sizing and existing culling. Aspect ratio is preserved. Internal render pixels differ from final output pixels when upscaling is enabled."
+            displayGroup = "Visual"
+            displayName = "Min Screen Size (Pixels)"
+            customData = {
+                dictionary limits = {
+                    dictionary hard = {
+                        float minimum = 0
+                        float maximum = 100000
+                        float step = 0.05
+                    }
+                }
+            }
+        )
+
+    float primvars:particle:maxScreenSize = 0.0 (
+            doc = "Maximum longest-edge size of the base billboard in internal render-resolution pixels. Zero disables this bound. Aspect ratio is preserved. This bounds the base billboard size and does not limit added motion-trail length."
+            displayGroup = "Visual"
+            displayName = "Max Screen Size (Pixels)"
+            customData = {
+                dictionary limits = {
+                    dictionary hard = {
+                        float minimum = 0
+                        float maximum = 100000
+                        float step = 0.05
+                    }
+                }
+            }
+        )
+
+    float primvars:particle:screenSizeCoverage = 1.0 (
+            doc = "Opacity compensation when the billboard is enlarged by screen-size limits. 0 preserves authored opacity. 1 approximately preserves integrated coverage by compensating for the larger projected area. Intermediate values blend these behaviors. Shrinking never increases opacity. Ignored when both screen-size bounds are zero."
+            displayGroup = "Visual"
+            displayName = "Coverage Compensation"
+            customData = {
+                dictionary limits = {
+                    dictionary hard = {
+                        float minimum = 0
+                        float maximum = 1
+                        float step = 0.05
+                    }
+                }
+            }
+        )
+
     bool primvars:particle:hideEmitter = false (
             doc = "Hide or show the particle emitter in the rendered output."
             displayGroup = "Spawn"
             displayName = "Hide Emitter"
+        )
+
+    uniform token primvars:particle:spawnDistribution = "ByTriangle" (
+            doc = "ByTriangle gives every emitter triangle equal spawn probability. BySurfaceArea weights triangles by their current world-space area for even surface coverage. Surface-area weighting requires additional GPU work when emitter geometry deforms."
+            displayGroup = "Spawn"
+            displayName = "Spawn Distribution"
+            allowedTokens = ["ByTriangle", "BySurfaceArea"]
+        )
+
+    uniform token primvars:particle:spawnMaskSource = "Off" (
+            doc = "Reject candidate births using the emitter's source material. Alpha reads raw source alpha. Luminance uses normalized linear-color brightness. Both multiplies alpha and luminance. One sample is evaluated per birth; increase the spawn rate manually to compensate. Unsupported sources or texture references without resident descriptors suppress births until valid. Resolver-empty references use material constants."
+            displayGroup = "Spawn"
+            displayName = "Birth Mask Source"
+            allowedTokens = ["Off", "Alpha", "Luminance", "AlphaTimesLuminance"]
+        )
+
+    uniform token primvars:particle:spawnMaskResponse = "Grayscale" (
+            doc = "Grayscale accepts births proportionally to the mask value. Cutout accepts nonzero values at or above the threshold. Rejected births are not retried."
+            displayGroup = "Spawn"
+            displayName = "Birth Mask Response"
+            allowedTokens = ["Grayscale", "Cutout"]
+        )
+
+    float primvars:particle:spawnMaskThreshold = 0.5 (
+            doc = "Normalized cutoff for the Cutout response. Black always rejects. The Grayscale response ignores this value."
+            displayGroup = "Spawn"
+            displayName = "Birth Mask Threshold"
+            customData = {
+                dictionary limits = {
+                    dictionary hard = {
+                        float minimum = 0
+                        float maximum = 1
+                    }
+                }
+            }
         )
 
     bool primvars:particle:useSpawnTexcoords = false (

@@ -19,6 +19,7 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include <algorithm>
 #include <assert.h>
 #include <atomic>
 #include <cstring>
@@ -35,8 +36,10 @@
 
 #include "rtx_context.h"
 #include "rtx_scene_manager.h"
+#include "rtx_asset_replacer.h"
 #include "rtx_instance_manager.h"
 #include "rtx_draw_call_cache.h"
+#include "rtx_alpha_blend_dissolve.h"
 #include "rtx_camera_manager.h"
 #include "rtx_options.h"
 // NV-DXVK [VsColor][perf]: for DebugView::debugViewIdx() and
@@ -47,6 +50,7 @@
 #include "rtx_terrain_baker.h"
 
 #include "rtx_cb_types.h"
+#include "../../util/util_global_time.h"
 #include "rtx_matrix_helpers.h"
 #include "rtx_uv_distortion.h"
 #include "dxvk_scoped_annotation.h"
@@ -347,6 +351,17 @@ namespace dxvk {
         && !instance->getPrimInstanceOwner().isSubPrim();
   }
 
+  // Returns true when a transform has no projective part, so its upper 3x3 maps every direction the same way.
+  static bool isOrdinaryTransform(const Matrix4d& m) {
+    auto isCloseTo = [](auto a, auto b) {
+      return std::abs(a - b) < 0.001;
+    };
+    return isCloseTo(m[0][3], 0.0)
+      && isCloseTo(m[1][3], 0.0)
+      && isCloseTo(m[2][3], 0.0)
+      && isCloseTo(m[3][3], 1.0);
+  }
+
   static bool isMirrorTransform(const Matrix4& m) {
     // Note: Identify if the winding is inverted by checking if the z axis is ever flipped relative to what it's expected to be for clockwise vertices in a lefthanded space
     // (x cross y) through the series of transformations
@@ -553,6 +568,13 @@ namespace dxvk {
       break;
     }
 
+    // A dissolving surface is cut per pixel, so every hit must reach its material, including candidates on visibility rays.
+    // The geometry flags alone cannot guarantee this: a BLAS built while the surface was fully opaque, or shared with other
+    // instances, keeps VK_GEOMETRY_OPAQUE_BIT_KHR until its geometry is rebuilt.
+    if (surface.alphaBlendDissolve != AlphaBlendDissolve::None) {
+      flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+    }
+
     return flags;
   }
 
@@ -748,7 +770,15 @@ namespace dxvk {
       // copyInstanceDataFrom, which the copy ctor now uses); RtSurface lost
       // isInsideFrustum / ignoreTransparencyLayer, gained isPreservePath, and
       // instancesToObject + its owner collapsed into one shared_ptr.
-      static_assert(RtInstanceSize == 984, "RtInstance size has changed.  Fix the copy constructor above this message, then update the expected size.");
+      //
+      // 984 -> 1056 on 2026-12-25, upstream merge: + m_isTracedThroughBillboards
+      // (per-frame, not synced), + m_originalMeshHash, m_originalReplacementIndex
+      // and m_originalMeshReplacements (set by the manager for renderer-created
+      // clones, not synced); RtSurface gained the texcoord-bounds buffer, the
+      // particle picking buffer, isSludge, alphaBlendDissolve, isViewModel,
+      // isRaytracedRenderTargetScreenSpace, additiveBlend, eyeViewModelMode and
+      // textureScrollSpeed, all carried by the whole-surface copy.
+      static_assert(RtInstanceSize == 1056, "RtInstance size has changed.  Fix the copy constructor above this message, then update the expected size.");
     };
     CheckRtInstanceSize<sizeof(RtInstance)> _rtInstanceSizeTest;
   }
@@ -767,6 +797,8 @@ namespace dxvk {
     surface.positionBufferIndex = geo.positionBufferIndex;
     surface.positionOffset      = geo.positionBuffer.offsetFromSlice();
     surface.positionStride      = geo.positionBuffer.stride();
+    surface.particlePickingBufferIndex = static_cast<uint16_t>(geo.particlePickingBufferIndex);
+    surface.particlePickingPrimitivesPerParticle = geo.particlePickingPrimitivesPerParticle;
     surface.normalBufferIndex   = geo.normalBufferIndex;
     surface.normalOffset        = geo.normalBuffer.offsetFromSlice();
     surface.normalStride        = geo.normalBuffer.stride();
@@ -774,6 +806,9 @@ namespace dxvk {
     surface.color0BufferIndex   = geo.color0BufferIndex;
     surface.color0Offset        = geo.color0Buffer.offsetFromSlice();
     surface.color0Stride        = geo.color0Buffer.stride();
+    surface.texcoordBoundsBufferIndex = geo.texcoordBoundsBufferIndex;
+    surface.texcoordBoundsOffset = geo.texcoordBoundsBuffer.offsetFromSlice();
+    surface.texcoordBoundsStride = geo.texcoordBoundsBuffer.stride();
     surface.texcoordBufferIndex = geo.texcoordBufferIndex;
     surface.texcoordOffset      = geo.texcoordBuffer.offsetFromSlice();
     surface.texcoordStride      = geo.texcoordBuffer.stride();
@@ -811,6 +846,17 @@ namespace dxvk {
     m_linkedBlas = src.m_linkedBlas;
     m_materialHash = src.m_materialHash;
     m_materialDataHash = src.m_materialDataHash;
+
+    // Clones have no ReplacementInstance of their own,
+    // so they carry the reference's original mesh hash, replacement index and mesh replacements.
+    const ReplacementInstance* pSrcReplacement = src.m_primInstanceOwner.getReplacementInstance();
+    const bool srcHasOriginal = pSrcReplacement != nullptr && pSrcReplacement->originalMeshHash != kEmptyHash;
+    m_originalMeshHash = srcHasOriginal ? pSrcReplacement->originalMeshHash : src.m_originalMeshHash;
+    m_originalReplacementIndex = srcHasOriginal
+      ? static_cast<uint32_t>(src.m_primInstanceOwner.getReplacementIndex())
+      : src.m_originalReplacementIndex;
+    m_originalMeshReplacements = pSrcReplacement != nullptr ? pSrcReplacement->activeReplacements : src.m_originalMeshReplacements;
+
     m_texcoordHash = src.m_texcoordHash;
     m_indexHash = src.m_indexHash;
     m_vkInstance = src.m_vkInstance;
@@ -854,7 +900,7 @@ namespace dxvk {
     // confirming Tlas::SSS is actually built when clones land in it.
 
     // Intentionally NOT synced (identity / lifecycle / per-build state):
-    //   m_id, m_instanceVectorId, m_cacheIdentity, m_isMarkedForGC, m_isUnlinkedForGC,
+    //   m_id, m_instanceVectorId, m_cacheIdentity, m_isMarkedForGC, m_isTracedThroughBillboards, m_isUnlinkedForGC,
     //   m_isInsideFrustum, m_frameLastUpdated, m_frameCreated,
     //   m_isCreatedByRenderer, m_spatialCacheHash,
     //   OMM request registration state,
@@ -1656,10 +1702,20 @@ namespace dxvk {
 
   void RtInstance::teleportWithHistory(const Matrix4& oldToNew) {
     surface.objectToWorld = oldToNew * surface.objectToWorld;
-    surface.normalObjectToWorld = transpose(inverse(Matrix3(surface.objectToWorld)));
+    // Composed with the existing matrix, which a rigid part of a bone-driven replacement sets to turn normals as skinning does.
+    surface.normalObjectToWorld = transpose(inverse(Matrix3(oldToNew))) * surface.normalObjectToWorld;
     surface.prevObjectToWorld = oldToNew * surface.prevObjectToWorld;
     onTransformChanged();
     m_blasDirty = true;
+
+    if (surface.eyeParams) {
+      // eyeParams are baked in world space (see RtEyeParams), so they follow the instance through the
+      // portal too. Assumes oldToNew is rigid (rotation + translation only), true for every caller today.
+      const Matrix3 oldToNewRotation(oldToNew);
+      surface.eyeParams->eyeballOrigin = (oldToNew * Vector4(surface.eyeParams->eyeballOrigin, 1.0f)).xyz();
+      surface.eyeParams->eyeRightU = oldToNewRotation * surface.eyeParams->eyeRightU;
+      surface.eyeParams->eyeUpV = oldToNewRotation * surface.eyeParams->eyeUpV;
+    }
 
     if (m_primInstanceOwner.isRoot(this)) {
       // this is the root of a replacement - need to update the transform history for all the instances in the replacement.
@@ -1758,6 +1814,7 @@ namespace dxvk {
   bool RtInstance::setFrameLastUpdated(const uint32_t frameIndex) {
     if (m_frameLastUpdated != frameIndex) {
       m_seenCameraTypes.clrAll();
+      m_isTracedThroughBillboards = false;
 
       m_frameLastUpdated = frameIndex;
 
@@ -1825,28 +1882,194 @@ namespace dxvk {
     return m_vkInstance.mask & OBJECT_MASK_VIEWMODEL_VIRTUAL;
   }
 
-  void RtInstance::printDebugInfo() const {
-#ifdef REMIX_DEVELOPMENT
-    Logger::warn(str::format(
-      "=== RtInstance Debug Info ===\n",
-      "ID: ", m_id, "\n",
-      "Vector Index: ", m_instanceVectorId, "\n",
-      "Frame Created: ", m_frameCreated, "\n",
-      "Frame Last Updated: ", m_frameLastUpdated, "\n",
-      "Frame Age: ", getFrameAge(), "\n",
-      "\n",
-      "=== Transform Info ===\n",
-      "World Position: (", getWorldPosition().x, ", ", getWorldPosition().y, ", ", getWorldPosition().z, ")\n",
-      "Transform Matrix:\n",
-      "  [", getTransform()[0][0], ", ", getTransform()[0][1], ", ", getTransform()[0][2], ", ", getTransform()[0][3], "]\n",
-      "  [", getTransform()[1][0], ", ", getTransform()[1][1], ", ", getTransform()[1][2], ", ", getTransform()[1][3], "]\n",
-      "  [", getTransform()[2][0], ", ", getTransform()[2][1], ", ", getTransform()[2][2], ", ", getTransform()[2][3], "]\n",
-      "  [", getTransform()[3][0], ", ", getTransform()[3][1], ", ", getTransform()[3][2], ", ", getTransform()[3][3], "]\n",
-      "Previous World Position: (", getPrevWorldPosition().x, ", ", getPrevWorldPosition().y, ", ", getPrevWorldPosition().z, ")\n",
-      "\n",
-      "=== BLAS Info ===\n",
-      "Linked BLAS: ", m_linkedBlas ? "Valid" : "Null"));
+  bool RtInstance::isTraced() const {
+    // Player-model instances with billboards have a geometric mask of 0, and rays hit only their billboards.
+    return !m_isHidden && (m_vkInstance.mask != 0 || m_isTracedThroughBillboards);
+  }
     
+  std::string RtInstance::asJson(InstanceDetailLevel detail, AssetReplacer* pReplacer, int indentLevel) const {
+    const bool standard = detail >= InstanceDetailLevel::Standard;
+    const bool full = detail >= InstanceDetailLevel::Full;
+    // Nested values sit one level deeper, and stay compact when the instance is.
+    const int nested = indentLevel == str::kJsonCompact ? str::kJsonCompact : indentLevel + 1;
+    const int nestedValue = nested == str::kJsonCompact ? str::kJsonCompact : nested + 1;
+
+    // Returns a nested object, or the empty text that asJsonObject leaves out when the object has no members.
+    const auto group = [nested](std::initializer_list<str::JsonMember> members) {
+      std::string text = str::asJsonObject(members, nested);
+      return text == "{}" ? std::string() : text;
+    };
+
+    // A replaced draw's BLAS carries the replacement's hashes, which match nothing outside the renderer.
+    // The original identity recorded by the tracker is reported instead.
+    // Renderer-created clones carry their reference's original mesh hash.
+    // Untracked draws fall back to the BLAS hashes.
+    const ReplacementInstance* pReplacement = m_primInstanceOwner.getReplacementInstance();
+    const bool hasOriginal = pReplacement != nullptr && pReplacement->originalMeshHash != kEmptyHash;
+    XXH64_hash_t meshHash = kEmptyHash;
+    if (hasOriginal) {
+      meshHash = pReplacement->originalMeshHash;
+    } else if (m_originalMeshHash != kEmptyHash) {
+      meshHash = m_originalMeshHash;
+    } else if (m_linkedBlas != nullptr) {
+      meshHash = m_linkedBlas->input.getHash(RtxOptions::geometryAssetHashRule());
+    }
+    const XXH64_hash_t materialHash = hasOriginal ? pReplacement->materialHash : m_materialDataHash;
+
+    std::string replacement;
+    if (pReplacer != nullptr) {
+      // These are the mesh replacements the renderer drew, which a legacy hash or a variant may have selected,
+      // so they are not looked up again by meshHash.
+      const ReplacementBucket* pMeshReplacements = pReplacement != nullptr
+        ? pReplacement->activeReplacements.get()
+        : m_originalMeshReplacements.get();
+      const bool replaced = pMeshReplacements != nullptr || pReplacer->getReplacementMaterial(materialHash) != nullptr;
+      // The replacement index selects the entry of the mesh's replacement list that this instance draws.
+      const uint32_t replacementIndex = hasOriginal
+        ? static_cast<uint32_t>(m_primInstanceOwner.getReplacementIndex())
+        : m_originalReplacementIndex;
+      std::string primPath;
+      if (pMeshReplacements != nullptr && replacementIndex < pMeshReplacements->replacements.size()
+          && !pMeshReplacements->replacements[replacementIndex].primPath.empty()) {
+        primPath = str::asJson(pMeshReplacements->replacements[replacementIndex].primPath);
+      }
+      replacement = group({
+        { "replaced", str::asJson(replaced) },
+        { "primPath", primPath },
+      });
+    }
+
+    // An instance without geometry leaves out the texture hash and the counts.
+    const bool hasGeometry = standard && m_linkedBlas != nullptr;
+
+    // Lists the camera types that drew the instance this frame, in enum order.
+    std::vector<const char*> cameras;
+    for (uint32_t type = 0; type < CameraType::Count; ++type) {
+      if (m_seenCameraTypes.test(static_cast<CameraType::Enum>(type))) {
+        cameras.push_back(kCameraTypeNames[type]);
+      }
+    }
+
+    // Lists only the first few entries, because a particle system can hold thousands.
+    const auto firstEntries = [](const std::vector<uint32_t>& values) {
+      constexpr size_t kMaxListed = 5;
+      return std::vector<uint32_t>(values.begin(), values.begin() + std::min(values.size(), kMaxListed));
+    };
+
+    // asJsonObject leaves out a member whose value is this empty text.
+    const std::string omitted;
+
+    return str::asJsonObject({
+      // Renderer-created instances carry kInvalidInstanceId, and the member is then omitted.
+      // These include view models, player-model clones and ray-portal virtual instances.
+      { "instanceId", m_id != kInvalidInstanceId ? str::asJson(m_id) : omitted },
+      { "drawCallId", str::asJson(surface.objectPickingValue) },
+      { "ageFrames", standard ? str::asJson(getFrameAge()) : omitted },
+      { "vectorIndex", full ? str::asJson(m_instanceVectorId) : omitted },
+      { "frames", full
+        ? group({
+            { "created", str::asJson(m_frameCreated) },
+            { "lastUpdated", str::asJson(m_frameLastUpdated) },
+          })
+        : omitted },
+      // The previous values differ from the current ones when the game moved the instance since its previous update.
+      // Skinned and vertex-shader animation leave them unchanged.
+      { "transform", standard
+        ? group({
+            { "worldPosition", dxvk::asJson(getWorldPosition(), nestedValue) },
+            { "prevWorldPosition", dxvk::asJson(getPrevTransform()[3].xyz(), nestedValue) },
+            { "world", dxvk::asJson(getTransform(), nestedValue) },
+            { "prevWorld", full ? dxvk::asJson(getPrevTransform(), nestedValue) : omitted },
+          })
+        : omitted },
+      { "hashInfo", group({
+          { "meshHash", str::asJsonHash(meshHash) },
+          { "materialHash", str::asJsonHash(materialHash) },
+          { "instanceMaterialHash", full ? str::asJsonHash(m_materialHash) : omitted },
+          { "materialDataHash", full ? str::asJsonHash(m_materialDataHash) : omitted },
+          { "texcoordHash", full ? str::asJsonHash(m_texcoordHash) : omitted },
+          { "indexHash", full ? str::asJsonHash(m_indexHash) : omitted },
+        }) },
+      { "replacement", replacement },
+      { "vulkan", full
+        ? group({
+            { "mask", str::asJson(static_cast<uint32_t>(m_vkInstance.mask)) },
+            { "flags", str::asJson(static_cast<uint32_t>(m_vkInstance.flags)) },
+            { "customIndex", str::asJson(static_cast<uint32_t>(m_vkInstance.instanceCustomIndex)) },
+            { "sbtRecordOffset", str::asJson(static_cast<uint32_t>(m_vkInstance.instanceShaderBindingTableRecordOffset)) },
+          })
+        : omitted },
+      { "material", standard
+        ? group({
+            { "alphaBlend", str::asJson(!surface.alphaState.isBlendingDisabled) },
+            { "alphaTest", str::asJson(surface.alphaState.alphaTestType != AlphaTestType::kAlways) },
+            { "type", full ? str::asJson(static_cast<uint32_t>(m_materialType)) : omitted },
+            { "albedoOpacityTextureIndex", full ? str::asJson(m_albedoOpacityTextureIndex) : omitted },
+            { "samplerIndex", full ? str::asJson(m_samplerIndex) : omitted },
+            { "secondaryOpacityTextureIndex", full ? str::asJson(m_secondaryOpacityTextureIndex) : omitted },
+            { "secondarySamplerIndex", full ? str::asJson(m_secondarySamplerIndex) : omitted },
+          })
+        : omitted },
+      { "surface", full
+        ? group({
+            // An instance that is not in the frame's surfaces has no index.
+            { "index", m_surfaceIndex != SURFACE_INDEX_INVALID ? str::asJson(m_surfaceIndex) : omitted },
+            { "previousIndex", str::asJson(m_previousSurfaceIndex) },
+          })
+        : omitted },
+      { "geometry", group({
+          { "linkedBlas", standard ? str::asJson(m_linkedBlas != nullptr) : omitted },
+          { "albedoTextureHash", hasGeometry
+            ? str::asJsonHash(m_linkedBlas->input.getMaterialData().getColorTexture().getImageHash())
+            : omitted },
+          { "vertexCount", hasGeometry ? str::asJson(m_linkedBlas->modifiedGeometryData.vertexCount) : omitted },
+          { "indexCount", hasGeometry ? str::asJson(m_linkedBlas->modifiedGeometryData.indexCount) : omitted },
+          { "flags", full ? str::asJson(static_cast<uint32_t>(m_geometryFlags)) : omitted },
+        }) },
+      { "flags", group({
+          { "hidden", str::asJson(m_isHidden) },
+          { "traced", str::asJson(isTraced()) },
+          { "isPlayerModel", standard ? str::asJson(m_isPlayerModel) : omitted },
+          { "createdByRenderer", standard ? str::asJson(m_isCreatedByRenderer) : omitted },
+          { "animated", standard ? str::asJson(isAnimated()) : omitted },
+          { "isWorldSpaceUI", full ? str::asJson(m_isWorldSpaceUI) : omitted },
+          { "isUnordered", full ? str::asJson(m_isUnordered) : omitted },
+          { "isObjectToWorldMirrored", full ? str::asJson(m_isObjectToWorldMirrored) : omitted },
+          { "isFrontFaceFlipped", full ? str::asJson(isFrontFaceFlipped) : omitted },
+          { "isMarkedForGC", full ? str::asJson(m_isMarkedForGC) : omitted },
+        }) },
+      { "viewModel", standard
+        ? group({
+            { "isViewModel", str::asJson(isViewModel()) },
+            { "isNonReference", full ? str::asJson(isViewModelNonReference()) : omitted },
+            { "isReference", full ? str::asJson(isViewModelReference()) : omitted },
+            { "isVirtual", full ? str::asJson(isViewModelVirtual()) : omitted },
+          })
+        : omitted },
+      { "categoryFlags", standard ? str::asJson(m_categoryFlags.raw()) : omitted },
+      { "cameras", standard ? str::asJson(cameras, nested) : omitted },
+      { "billboards", full
+        ? group({
+            { "first", str::asJson(m_firstBillboard) },
+            { "count", str::asJson(m_billboardCount) },
+            { "indicesCount", str::asJson(billboardIndices.size()) },
+            { "firstIndices", str::asJson(firstEntries(billboardIndices), nested) },
+          })
+        : omitted },
+      { "indexOffsets", full
+        ? group({
+            { "count", str::asJson(indexOffsets.size()) },
+            { "first", str::asJson(firstEntries(indexOffsets), nested) },
+          })
+        : omitted },
+    }, indentLevel);
+  }
+
+  void RtInstance::printDebugInfo(AssetReplacer* pReplacer, InstanceDetailLevel detail) const {
+#ifdef REMIX_DEVELOPMENT
+    Logger::warn(asJson(detail, pReplacer, 0));
+
+    // The BLAS, its draw call and the surface describe other objects, and print themselves.
     if (m_linkedBlas) {
       Logger::warn("=== BLAS Entry Debug Info ===");
       m_linkedBlas->printDebugInfo("(from RtInstance)");
@@ -1862,90 +2085,6 @@ namespace dxvk {
     Logger::warn("=== RtSurface Debug Info ===");
     surface.printDebugInfo("(from RtInstance)");
     Logger::warn("=== End RtSurface Debug Info ===");
-    
-    Logger::warn(str::format(
-      "=== Hash Info ===\n",
-      "Material Hash: 0x", std::hex, m_materialHash, std::dec, "\n",
-      "Material Data Hash: 0x", std::hex, m_materialDataHash, std::dec, "\n",
-      "Texcoord Hash: 0x", std::hex, m_texcoordHash, std::dec, "\n",
-      "Index Hash: 0x", std::hex, m_indexHash, std::dec, "\n",
-      "\n",
-      "=== Vulkan Instance Info ===\n",
-      "VK Instance Mask: ", m_vkInstance.mask, "\n",
-      "VK Instance Flags: ", m_vkInstance.flags, "\n",
-      "VK Instance Custom Index: ", m_vkInstance.instanceCustomIndex, "\n",
-      "VK Instance SBT Record Offset: ", m_vkInstance.instanceShaderBindingTableRecordOffset, "\n",
-      "\n",
-      "=== Material Info ===\n",
-      "Material Type: ", static_cast<int>(m_materialType), "\n",
-      "Albedo Opacity Texture Index: ", m_albedoOpacityTextureIndex, "\n",
-      "Sampler Index: ", m_samplerIndex, "\n",
-      "Secondary Opacity Texture Index: ", m_secondaryOpacityTextureIndex, "\n",
-      "Secondary Sampler Index: ", m_secondarySamplerIndex, "\n",
-      "\n",
-      "=== Surface Info ===\n",
-      "Surface Index: ", m_surfaceIndex, "\n",
-      "Previous Surface Index: ", m_previousSurfaceIndex, "\n",
-      "\n",
-      "=== Billboard Info ===\n",
-      "First Billboard Index: ", m_firstBillboard, "\n",
-      "Billboard Count: ", m_billboardCount, "\n",
-      "\n",
-      "=== Geometry Info ===\n",
-      "Geometry Flags: ", m_geometryFlags, "\n",
-      "\n",
-      "=== Boolean Flags ===\n",
-      "Is Hidden: ", m_isHidden ? "true" : "false", "\n",
-      "Is Player Model: ", m_isPlayerModel ? "true" : "false", "\n",
-      "Is World Space UI: ", m_isWorldSpaceUI ? "true" : "false", "\n",
-      "Is Unordered: ", m_isUnordered ? "true" : "false", "\n",
-      "Is Object To World Mirrored: ", m_isObjectToWorldMirrored ? "true" : "false", "\n",
-      "Is Created By Renderer: ", m_isCreatedByRenderer ? "true" : "false", "\n",
-      "Is Animated: ", m_isAnimated ? "true" : "false", "\n",
-      "Is Front Face Flipped: ", isFrontFaceFlipped ? "true" : "false", "\n",
-      "\n",
-      "=== Garbage Collection Flags ===\n",
-      "Is Marked For GC: ", m_isMarkedForGC ? "true" : "false", "\n",
-      "\n",
-      "=== View Model Flags ===\n",
-      "Is View Model: ", isViewModel() ? "true" : "false", "\n",
-      "Is View Model Non Reference: ", isViewModelNonReference() ? "true" : "false", "\n",
-      "Is View Model Reference: ", isViewModelReference() ? "true" : "false", "\n",
-      "Is View Model Virtual: ", isViewModelVirtual() ? "true" : "false", "\n",
-      "\n",
-      "=== Category Info ===\n",
-      "Category Flags: ", m_categoryFlags.raw(), "\n",
-      "\n",
-      "=== Camera Types ===\n",
-      "Seen Camera Types Mask: ", m_seenCameraTypes.raw()));
-
-    for (uint32_t type = 0; type < CameraType::Count; ++type) {
-      if (m_seenCameraTypes.test(static_cast<CameraType::Enum>(type))) {
-        Logger::warn(str::format("  Camera Type: ", type));
-      }
-    }
-    
-    Logger::warn(str::format(
-      "\n=== Billboard Indices ===\n",
-      "Billboard Indices Count: ", billboardIndices.size()));
-    
-    for (size_t i = 0; i < std::min(billboardIndices.size(), size_t(5)); ++i) {
-      Logger::warn(str::format("  Billboard Index ", i, ": ", billboardIndices[i]));
-    }
-    if (billboardIndices.size() > 5) {
-      Logger::warn(str::format("  ... and ", billboardIndices.size() - 5, " more"));
-    }
-    
-    Logger::warn(str::format(
-      "\n=== Index Offsets ===\n",
-      "Index Offsets Count: ", indexOffsets.size()));
-    
-    for (size_t i = 0; i < std::min(indexOffsets.size(), size_t(5)); ++i) {
-      Logger::warn(str::format("  Index Offset ", i, ": ", indexOffsets[i]));
-    }
-    if (indexOffsets.size() > 5) {
-      Logger::warn(str::format("  ... and ", indexOffsets.size() - 5, " more"));
-    }
     
     Logger::warn("=== End RtInstance Debug Info ===");
 #endif
@@ -2064,6 +2203,14 @@ namespace dxvk {
     eraseFromMap(m_persistentViewModelInstances);
     eraseFromMap(m_persistentVirtualViewModelInstances);
     eraseFromMap(m_persistentPlayerModelClones);
+  }
+
+  void InstanceManager::eraseFrameListEntries(RtInstance* dying) {
+    auto eraseFromList = [dying](std::vector<RtInstance*>& list) {
+      list.erase(std::remove(list.begin(), list.end(), dying), list.end());
+    };
+    eraseFromList(m_viewModelCandidates);
+    eraseFromList(m_playerModelInstances);
   }
 
 #ifndef NDEBUG
@@ -4259,6 +4406,7 @@ namespace dxvk {
         // If this instance is tracked in a persistent map (as key or value),
         // remove the entry so we don't leave a dangling pointer.
         erasePersistentMapEntries(pInstance);
+        eraseFrameListEntries(pInstance);
 
         // NOTE: pInstance is now the (previously) last element
         std::swap(pInstance, m_instances.back());
@@ -6762,7 +6910,8 @@ namespace dxvk {
     return currentInstance;
   }
 
-  RtSurface::AlphaState InstanceManager::calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData) {
+  RtSurface::AlphaState InstanceManager::calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData,
+                                                             AlphaBlendDissolve alphaBlendDissolve) {
     RtSurface::AlphaState out{};
 
     // Handle Alpha State for non-Opaque materials
@@ -6822,6 +6971,7 @@ namespace dxvk {
     bool blendEnabled = false;
     BlendType blendType = BlendType::kColor;
     bool invertedBlend = false;
+    bool attenuatesDestination = false;
 
     // Note: Use the Opaque Material Data's blend state information directly if requested,
     // otherwise derive the alpha blend state from the drawcall (via its legacy material data).
@@ -6837,6 +6987,7 @@ namespace dxvk {
       const auto colorBlendOp = drawCall.getMaterialData().blendMode.colorBlendOp;
 
       blendEnabled = true; // Note: Set to false later for cases which don't need it
+      attenuatesDestination = dstColorBlendFactor != VkBlendFactor::VK_BLEND_FACTOR_ONE;
 
       if (colorBlendOp == VkBlendOp::VK_BLEND_OP_ADD) {
         if (srcColorBlendFactor == VkBlendFactor::VK_BLEND_FACTOR_ONE && dstColorBlendFactor == VkBlendFactor::VK_BLEND_FACTOR_ZERO) {
@@ -6972,6 +7123,14 @@ namespace dxvk {
       blendEnabled = false;
     }
 
+    // Dissolved draw calls are alpha tested against noise, see AlphaBlendDissolvePattern, instead of blended or fully opaque.
+    // A replacement dissolved by AlphaBlendDissolve::BlendedFade keeps its own blending on the pixels it keeps.
+    const bool isDissolved = alphaBlendDissolve != AlphaBlendDissolve::None;
+
+    if (isDissolved && alphaBlendDissolve != AlphaBlendDissolve::BlendedFade) {
+      blendEnabled = false;
+    }
+
     // TF2's sheets of running water (rtx_uv_distortion.h) are lit, rippled and mirror the room, but
     // are drawn blended. Blended surfaces get no reflections here, so only what is behind them
     // showed (2026-12-25, pebbles instead of the water wall in the training lobby).
@@ -6990,6 +7149,7 @@ namespace dxvk {
       out.invertedBlend = invertedBlend;
       // Note: Emissive blend flag must match which blend types are expected to use emissive override in the shader to appear emissive.
       out.emissiveBlend = isBlendTypeEmissive(blendType);
+      out.additiveBlend = isBlendTypeAdditive(blendType) && !attenuatesDestination;
 
       // Handle Particle/Decal Flags
       // Note: Particles/Decals currently require blending be enabled, be it through the game's original draw call (if legacy alpha state is used),
@@ -7007,7 +7167,7 @@ namespace dxvk {
     // Note: Fully opaque surfaces can only be signaled when no blending or alpha testing is done as well as no translucency material wise is used.
     // This is important for signaling when to not use the opacity channel in materials when it is not being used for anything.
 
-    out.isFullyOpaque = !blendEnabled && out.alphaTestType == AlphaTestType::kAlways; // use the blend/test type from the output, rather than legacy for this so replacements can override
+    out.isFullyOpaque = !isDissolved && !blendEnabled && out.alphaTestType == AlphaTestType::kAlways; // use the blend/test type from the output, rather than legacy for this so replacements can override
     out.isBlendingDisabled = !blendEnabled;
 
     return out;
@@ -7078,6 +7238,7 @@ namespace dxvk {
   static XXH64_hash_t computeDrawStateKey(const DrawCallState& drawCall,
                                           const MaterialData& materialData,
                                           const RtSurface::AlphaState& alphaState,
+                                          AlphaBlendDissolve alphaBlendDissolve,
                                           bool vsDebugIdConsumed,
                                           uint64_t bindingEpoch) {
     const LegacyMaterialData& lm = drawCall.getMaterialData();
@@ -7115,6 +7276,8 @@ namespace dxvk {
       uint32_t     tFactor;            //                               (surf)
       uint32_t     texArgOps;          // six arg/op enums, 5 bits each (surf)
       uint32_t     alphaAndMisc;       // alpha state + misc flag bits  (surf + tail)
+      uint32_t     dissolveAndMisc;    // alphaAndMisc is full; the rest (surf)
+      uint32_t     reserved;
     };
     // NOTE: categoryFlags is deliberately absent -- it is the one per-instance
     // input, and mixing it in here is what forced the whole gather to run per
@@ -7268,6 +7431,12 @@ namespace dxvk {
                          // existing surf/tail skip rates measurably.
                          | ((static_cast<uint32_t>(drawCall.cameraType) & 0xFu) << 27);
 
+    // The texture scroll speed needs no word of its own: it is a constant of the
+    // render material (materialHash) gated by texgenMode and a category flag.
+    kd.dissolveAndMisc   = (static_cast<uint32_t>(alphaBlendDissolve) & 0xFFu)
+                         | (alphaState.additiveBlend                    ? 1u << 8 : 0u)
+                         | (drawCall.isRaytracedRenderTargetScreenSpace ? 1u << 9 : 0u);
+
     return XXH3_64bits(&kd, sizeof(kd));
   }
 
@@ -7363,7 +7532,23 @@ namespace dxvk {
   InstanceManager::DrawScopedState InstanceManager::computeDrawScopedState(
       const BlasEntry& blas, const DrawCallState& drawCall, const MaterialData& materialData) const {
     DrawScopedState state;
-    state.alphaState = calculateAlphaState(drawCall, materialData);
+    if (RtxOptions::enableAlphaBlendDissolve()) {
+      state.alphaBlendDissolve = calculateAlphaBlendDissolve(drawCall, drawCall.isEye(), materialData);
+    }
+    state.alphaState = calculateAlphaState(drawCall, materialData, state.alphaBlendDissolve);
+    {
+      Vector2 textureScale(1.f);
+      Vector2 textureOffset(0.f);
+      float textureRotation = 0.f;
+
+      // Animated water and camera-space-normal texgen use only the captured mapping.
+      if (drawCall.getTransformData().texgenMode != TexGenMode::ViewNormals &&
+          !drawCall.testCategoryFlags(InstanceCategories::AnimatedWater)) {
+        materialData.getTextureTransformData(state.textureScrollSpeed, textureScale, textureOffset, textureRotation);
+      }
+      state.textureTransform = composeTextureTransform(drawCall.getTransformData().textureTransform,
+                                                       textureScale, textureOffset, textureRotation);
+    }
     // NV-DXVK [perf] 2026-08-07: resolved HERE rather than in every placement's
     // processInstanceBuffers. Safe because blas.modifiedGeometryData is written
     // only by SceneManager::processDrawCallState, which completes every write
@@ -7377,7 +7562,7 @@ namespace dxvk {
     // there is nothing for a key to authorise and no reason to build one.
     state.keyEligible = !drawCall.isEye();
     state.stateKey = state.keyEligible
-      ? computeDrawStateKey(drawCall, materialData, state.alphaState,
+      ? computeDrawStateKey(drawCall, materialData, state.alphaState, state.alphaBlendDissolve,
                             vsDebugIdIsConsumed(), m_pResourceCache->getBindingEpoch())
       : kEmptyHash;
 
@@ -7790,13 +7975,14 @@ namespace dxvk {
     // Shared by record-directed and fallback class migration. Both must retain
     // the previous bake and unlink the old spatial entry before changing BLAS.
     const auto migrateInstance = [&](RtInstance* instance, BlasEntry& from) {
+      const Rc<PooledBlas>& fromBlas = from.getLastDynamicBlas();
       if (RtxOptions::firstBakeHold()
           && blas.modifiedGeometryData.pendingSrcBake
-          && from.dynamicBlas.ptr() != nullptr
-          && from.dynamicBlas->accelerationStructureReference != 0) {
+          && fromBlas.ptr() != nullptr
+          && fromBlas->accelerationStructureReference != 0) {
         if (instance->m_prevBlasKeepAlive.ptr() == nullptr
             || !from.modifiedGeometryData.pendingSrcBake) {
-          instance->m_prevBlasKeepAlive = from.dynamicBlas;
+          instance->m_prevBlasKeepAlive = fromBlas;
         }
       } else {
         instance->m_prevBlasKeepAlive = nullptr;
@@ -9116,6 +9302,11 @@ namespace dxvk {
     b.texcoordBufferIndex = blas.modifiedGeometryData.texcoordBufferIndex;
     b.texcoordOffset = blas.modifiedGeometryData.texcoordBuffer.offsetFromSlice();
     b.texcoordStride = blas.modifiedGeometryData.texcoordBuffer.stride();
+    b.texcoordBoundsBufferIndex = blas.modifiedGeometryData.texcoordBoundsBufferIndex;
+    b.texcoordBoundsOffset = blas.modifiedGeometryData.texcoordBoundsBuffer.offsetFromSlice();
+    b.texcoordBoundsStride = blas.modifiedGeometryData.texcoordBoundsBuffer.stride();
+    b.particlePickingBufferIndex = static_cast<uint16_t>(blas.modifiedGeometryData.particlePickingBufferIndex);
+    b.particlePickingPrimitivesPerParticle = blas.modifiedGeometryData.particlePickingPrimitivesPerParticle;
     b.indexBufferIndex = blas.modifiedGeometryData.indexBufferIndex;
     b.indexStride = blas.modifiedGeometryData.indexBuffer.stride();
     // NV-DXVK: derive texcoordEncoding from the BUFFER's actual vertex
@@ -9188,6 +9379,11 @@ namespace dxvk {
     currentInstance.surface.texcoordOffset = binding.texcoordOffset;
     currentInstance.surface.texcoordStride = binding.texcoordStride;
     currentInstance.surface.texcoordEncoding = binding.texcoordEncoding;
+    currentInstance.surface.texcoordBoundsBufferIndex = binding.texcoordBoundsBufferIndex;
+    currentInstance.surface.texcoordBoundsOffset = binding.texcoordBoundsOffset;
+    currentInstance.surface.texcoordBoundsStride = binding.texcoordBoundsStride;
+    currentInstance.surface.particlePickingBufferIndex = binding.particlePickingBufferIndex;
+    currentInstance.surface.particlePickingPrimitivesPerParticle = binding.particlePickingPrimitivesPerParticle;
     currentInstance.surface.indexBufferIndex = binding.indexBufferIndex;
     currentInstance.surface.indexStride = binding.indexStride;
     currentInstance.surface.hasLightmap = binding.hasLightmap;
@@ -10207,7 +10403,7 @@ namespace dxvk {
             // vkInstance transform / normal matrix / mirror parity all retain.
             currentInstance.surface.prevObjectToWorld = currentInstance.surface.objectToWorld;
             currentInstance.surface.isStatic = true;   // !(xfChg || prevPos), both provably false
-            currentInstance.surface.textureTransform = drawCall.getTransformData().textureTransform;
+            currentInstance.surface.textureTransform = drawState.textureTransform;
             currentInstance.surface.isClipPlaneEnabled = drawCall.getTransformData().enableClipPlane;
             currentInstance.surface.clipPlane = drawCall.getTransformData().clipPlane;
             currentInstance.m_billboardCount = 0;
@@ -10426,29 +10622,23 @@ namespace dxvk {
         }
         currentInstance.surface.isAnimatedWater = currentInstance.testCategoryFlags(InstanceCategories::AnimatedWater);
         currentInstance.surface.isSkyCamera = currentInstance.testCategoryFlags(InstanceCategories::IgnoreAntiCulling);
+        currentInstance.surface.isSludge = currentInstance.testCategoryFlags(InstanceCategories::Sludge);
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());
         currentInstance.surface.isTextureFactorBlend = drawCall.getMaterialData().isTextureFactorBlend;
         currentInstance.surface.isVertexColorBakedLighting = drawCall.getMaterialData().isVertexColorBakedLighting;
+        currentInstance.surface.isRaytracedRenderTargetScreenSpace = drawCall.isRaytracedRenderTargetScreenSpace;
         currentInstance.surface.isMotionBlurMaskOut = currentInstance.testCategoryFlags(InstanceCategories::IgnoreMotionBlur);
 
         // Note: Skip the spritesheet adjustment logic in the surface interaction when using Ray Portal materials as this logic
         // is done later in the Surface Material Interaction (and doing it in both places will just double up the animation).
         currentInstance.surface.skipSurfaceInteractionSpritesheetAdjustment = (currentInstance.m_materialType == MaterialDataType::RayPortal);
+        currentInstance.surface.alphaBlendDissolve = drawState.alphaBlendDissolve;
 
         currentInstance.surface.blendModeState = drawCall.getMaterialData().blendMode;
 
-        if (drawCall.isEye()) {
-          // assume that the texture transform has eye parameters encoded
-          const Matrix4& texTransform = drawCall.getTransformData().textureTransform;
-          RtEyeParams eyeParams{};
-          eyeParams.eyeballOrigin = Vector3{ texTransform.data[0].w, texTransform.data[1].w, texTransform.data[2].w };
-          eyeParams.eyeRightU = Vector3{ texTransform.data[0].x, texTransform.data[1].x, texTransform.data[2].x };
-          eyeParams.eyeUpV = Vector3{ texTransform.data[0].y, texTransform.data[1].y, texTransform.data[2].y };
-          currentInstance.surface.eyeParams = eyeParams;
-        }
-
         materialData.getSpriteSheetData(currentInstance.surface.spriteSheetRows, currentInstance.surface.spriteSheetCols, currentInstance.surface.spriteSheetFPS);
-        currentInstance.m_isAnimated = currentInstance.surface.spriteSheetFPS != 0;
+        currentInstance.surface.textureScrollSpeed = drawState.textureScrollSpeed;
+        currentInstance.m_isAnimated = currentInstance.surface.spriteSheetFPS != 0 || currentInstance.surface.textureScrollSpeed != Vector2(0.f);
         // NV-DXVK [VsColor]: stamp the per-pixel vertex-shader identity. Taken
         // from the DRAW (not the linked BlasEntry): when several draws share a
         // BlasEntry the blas reports only whichever VS created it, which is the
@@ -10696,6 +10886,51 @@ namespace dxvk {
           assert(0);
           break;
         }
+      }
+
+      if (drawCall.isEye()) {
+        // Re-derived on every draw call this frame, since the game recomputes this data per eye pose.
+        //
+        // texTransform is the D3D9 texture-stage transform matrix, repurposed by the game as a vessel
+        // to smuggle out eye data unrelated to any real texture transform (see DrawCallState::isEye()
+        // for how this gets detected). Laid out row-major (texTransform.data[row], row 0-3; each row's
+        // .x/.y/.z/.w are its 4 columns), the rows/columns mean:
+        //  - data[0..2].x: eyeRightU, a world-space "right" basis direction for the eye's flat UV
+        //    projection (see eye.slangh). Unnormalized; magnitude is inversely related to iris size.
+        //  - data[0..2].y: eyeUpV, the corresponding "up" basis direction.
+        //  - data[0..2].z: always (0, 0, 1) - fixed padding with no eye data, never used.
+        //  - data[0..2].w: the game's own eye-origin field, expressed in this instance's local/bone
+        //    space rather than world space.
+        //  - data[3] (the whole last row): (u0, v0, 0, 1), the plane-equation constants pinning down
+        //    where the eye center (UV 0.5, 0.5) lies along eyeRightU/eyeUpV: dot(origin, eyeRightU) =
+        //    0.5 - u0, dot(origin, eyeUpV) = 0.5 - v0. This determines the eye center's position within
+        //    the eyeRightU/eyeUpV plane, but not along their shared normal (eyeAxis below); eyeCalcNormalFrame
+        //    (eye.slangh) only needs the former.
+        const Matrix4& texTransform = drawCall.getTransformData().textureTransform;
+
+        const Vector3 eyeRightU = Vector3{ texTransform.data[0].x, texTransform.data[1].x, texTransform.data[2].x };
+        const Vector3 eyeUpV = Vector3{ texTransform.data[0].y, texTransform.data[1].y, texTransform.data[2].y };
+        const Vector3 eyeAxis = cross(eyeRightU, eyeUpV);
+
+        // Guard against a degenerate (zero or parallel) basis, which would otherwise divide by zero below.
+        constexpr float kMinEyeBasisAreaSqr = 1e-8f;
+        if (lengthSqr(eyeAxis) > kMinEyeBasisAreaSqr) {
+          const Vector3 eyeAxisNormalized = eyeAxis / length(eyeAxis);
+
+          // Third component (eyeballOrigin's depth along eyeAxis) is arbitrary; see the layout comment above.
+          const Vector3 planeConstants = Vector3{ 0.5f - texTransform.data[3].x, 0.5f - texTransform.data[3].y, 0.0f };
+          const Matrix3 basis(eyeRightU, eyeUpV, eyeAxisNormalized);
+
+          RtEyeParams eyeParams{};
+          eyeParams.eyeballOrigin = transpose(inverse(basis)) * planeConstants;
+          eyeParams.eyeRightU = eyeRightU;
+          eyeParams.eyeUpV = eyeUpV;
+          currentInstance.surface.eyeParams = eyeParams;
+        } else {
+          currentInstance.surface.eyeParams.reset();
+        }
+      } else {
+        currentInstance.surface.eyeParams.reset();
       }
 
       // NV-DXVK [Perf.UpdInst]: end of `surf`. NOTE THE SCOPE -- unlike marks 0
@@ -10977,7 +11212,12 @@ namespace dxvk {
           }
         }
 
-        currentInstance.surface.textureTransform = drawCall.getTransformData().textureTransform;
+        // A static part moved by a bone turns its normals as skinning would (see DrawCallTransforms::normalObjectToWorld)
+        if (drawCall.getTransformData().normalObjectToWorld) {
+          currentInstance.surface.normalObjectToWorld = *drawCall.getTransformData().normalObjectToWorld;
+        }
+
+        currentInstance.surface.textureTransform = drawState.textureTransform;
         // NV-DXVK: log ONE entry per (hash-of-matrix, vsHash) combo so we see
         // every distinct transform any draw uses, paired with the VS hash so
         // we can correlate to wall draws. Key: we want to know the scale on
@@ -11118,7 +11358,12 @@ namespace dxvk {
     } else if (currentInstance.isOpaque() && !currentInstance.surface.alphaState.isFullyOpaque && currentInstance.surface.alphaState.isBlendingDisabled) {
       // Alpha-tested geometry goes to the primary TLAS as non-opaque geometry with potential duplicate hits.
       nonOpaqueReason = kAlphaTested;
-      currentInstance.m_geometryFlags = 0;
+      // A surface cut only by dissolve keeps the flags of its opaque state, so that a fade does not give its BLAS mixed flags
+      // and does not blow up the merged BLAS. Its instance flags still send every hit to the dissolve
+      // (see determineInstanceFlags), and it binds no opacity micromap.
+      const bool cutOnlyByDissolve = currentInstance.surface.alphaBlendDissolve != AlphaBlendDissolve::None &&
+                                     currentInstance.surface.alphaState.alphaTestType == AlphaTestType::kAlways;
+      currentInstance.m_geometryFlags = cutOnlyByDissolve ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
     } else if (currentInstance.isOpaque() && !currentInstance.surface.alphaState.isFullyOpaque) {
       // Alpha-blended geometry goes to the primary TLAS as non-opaque geometry with no duplicate hits.
       nonOpaqueReason = kAlphaBlended;
@@ -11920,6 +12165,7 @@ namespace dxvk {
     viewModelInstance->setFrameLastUpdated(frameId);
     viewModelInstance->m_vkInstance.mask = OBJECT_MASK_VIEWMODEL;
     viewModelInstance->setCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL, true);
+    viewModelInstance->surface.isViewModel = true;
 
     // NV-DXVK [zig-zag ROOT FIX]: for the TF2 engine-hook viewmodel the per-draw
     // o2w (reference.getTransform()) was sampled from the camera-manager Main on
@@ -11959,16 +12205,6 @@ namespace dxvk {
       const auto corrected = perspectiveCorrection * refXform;
       const auto prevCorrected = prevPerspectiveCorrection * refPrevXform;
 
-      auto isOrdinary = [](const Matrix4d& m) {
-        auto isCloseTo = [](auto a, auto b) {
-          return std::abs(a - b) < 0.001;
-        };
-        return isCloseTo(m[0][3], 0.0)
-          && isCloseTo(m[1][3], 0.0)
-          && isCloseTo(m[2][3], 0.0)
-          && isCloseTo(m[3][3], 1.0);
-      };
-
       // If matrices are not convoluted, don't modify the vertex data: just set the transforms directly
       // [zig-zag FIX] GROUND TRUTH ([ZigNDC]): v0 IS the gun's world position
       // (v0-camMain=(0,0,-60)); mainW2V*v0 gives view-space pos with constant Y
@@ -11977,11 +12213,40 @@ namespace dxvk {
       // world (instance transform is effectively ignored — proven: applying it
       // throws v0 14000u away yet the gun renders glued). So the fix must modify
       // v0, and we FORCE the geometry path to do so for the engine-hook viewmodel.
-      if (isOrdinary(corrected) && isOrdinary(prevCorrected) && !RtxOptions::useEngineHookMainCamera()) {
+      if (isOrdinaryTransform(corrected) && isOrdinaryTransform(prevCorrected) && !RtxOptions::useEngineHookMainCamera()) {
         viewModelInstance->teleport(corrected, prevCorrected);
         zigBranch = 0;
+
+        // The correction C turns the normals of the reference by C^-T. The reference's own normal matrix is kept,
+        // as it is not always the inverse transpose of its transform (see DrawCallTransforms::normalObjectToWorld).
+        const Matrix3 eyeBasisCorrection = transpose(m_worldToViewModel);
+        viewModelInstance->surface.normalObjectToWorld = eyeBasisCorrection * reference.surface.normalObjectToWorld;
+
+        if (auto& eyeParams = viewModelInstance->surface.eyeParams) {
+          // Eye UVs are world-space plane projections, so move their origin with the geometry
+          // and transform U/V by the inverse transpose, without normalizing away iris scale.
+          const Vector4d eyeOrigin(Vector3d(eyeParams->eyeballOrigin), 1.0);
+          eyeParams->eyeballOrigin = Vector3((perspectiveCorrection * eyeOrigin).xyz());
+          eyeParams->eyeRightU = eyeBasisCorrection * eyeParams->eyeRightU;
+          eyeParams->eyeUpV = eyeBasisCorrection * eyeParams->eyeUpV;
+          eyeParams->eyeViewModelMode = 1;
+          if (!m_hasViewModelEyeCorrection) {
+            m_eyeShadingToWorld[0] = Matrix3(perspectiveCorrection);
+            m_eyeWorldToShading[0] = transpose(eyeBasisCorrection);
+            m_hasViewModelEyeCorrection = true;
+          }
+        }
       } else {
         ONCE(Logger::info("[RTX-Compatibility-Info] Unexpected values in the perspective-corrected transform of a view model. Fallback to geometry modification"));
+
+        // The geometry carries the correction, so the instance follows the reference's own transforms.
+        // NV-DXVK: refXform, not reference.getTransform(): on the engine-hook path the reference's
+        // matrix lags a frame (see [zig-zag ROOT FIX] above), and its normal matrix lags with it.
+        viewModelInstance->teleport(refXform, refPrevXform);
+        if (!RtxOptions::useEngineHookMainCamera()) {
+          viewModelInstance->surface.normalObjectToWorld = reference.surface.normalObjectToWorld;
+        }
+
         // Only need to run this on BVH op (maybe this could be moved to geometry processing?)
         if (viewModelInstance->getBlas()->frameLastUpdated == frameId) {
           Matrix4d instancePositionTransform;
@@ -12129,6 +12394,10 @@ namespace dxvk {
                                                  const CameraManager& cameraManager,
                                                  const RayPortalManager& rayPortalManager) {
     ScopedGpuProfileZone(ctx, "ViewModel");
+    m_hasViewModelEyeCorrection = false;
+    m_viewModelDistanceScale = 1.0f;
+    m_viewModelToWorld = Matrix3();
+    m_worldToViewModel = Matrix3();
 
     auto cleanupAllPersistentViewModelInstances = [this]() {
       for (auto& [ref, inst] : m_persistentViewModelInstances) {
@@ -12353,6 +12622,22 @@ namespace dxvk {
           " vmProjXY=(", viewModelProjectionMatrix[0][0], ",", viewModelProjectionMatrix[1][1], ")",
           " mP2V_XY=(", mP2V[0][0], ",", mP2V[1][1], ")",
           " pcT=(", perspectiveCorrection[3][0], ",", perspectiveCorrection[3][1], ",", perspectiveCorrection[3][2], ")"));
+      }
+    }
+
+    // NV-DXVK: the engine-hook view model is moved onto the Main camera by a rigid matrix in
+    // createViewModelInstance, not by perspectiveCorrection, so its lighting frame is the identity.
+    if (RtxOptions::ViewModel::perspectiveCorrection() && !RtxOptions::useEngineHookMainCamera()) {
+      // The correction scales view-model geometry by the view-model scale and the FOV ratio, which can differ per axis.
+      // The cube root of its determinant is the mean linear scale.
+      const double correctionDeterminant = determinant(perspectiveCorrection);
+      m_viewModelDistanceScale = static_cast<float>(std::cbrt(std::abs(correctionDeterminant)));
+
+      // View-model surfaces are lit as the view-model camera sees them, see ViewModelArgs.
+      // A projective or singular correction has no linear inverse, so the frame then stays the identity.
+      if (isOrdinaryTransform(perspectiveCorrection) && std::isfinite(correctionDeterminant) && correctionDeterminant != 0.0) {
+        m_viewModelToWorld = Matrix3(perspectiveCorrection);
+        m_worldToViewModel = inverse(m_viewModelToWorld);
       }
     }
 
@@ -12821,6 +13106,12 @@ namespace dxvk {
     
     const uint32_t frameId = m_device->getCurrentFrameId();
 
+    if (m_hasViewModelEyeCorrection) {
+      const Matrix3 portalRotation(closestPortalInfo.portalToOpposingPortalDirection);
+      m_eyeShadingToWorld[1] = portalRotation * m_eyeShadingToWorld[0];
+      m_eyeWorldToShading[1] = m_eyeWorldToShading[0] * transpose(portalRotation);
+    }
+
     // Create or update virtual instances for view model instances that are close to portals
     std::unordered_set<RtInstance*> activeVirtualViewModelReferences;
     for (RtInstance* referenceInstance : viewModelReferenceInstances) {
@@ -12852,6 +13143,9 @@ namespace dxvk {
       // Update virtual instance transforms given the reference and the portal transform
       {
         virtualInstance->teleportWithHistory(closestPortalInfo.portalToOpposingPortalDirection);
+        if (virtualInstance->surface.eyeParams && virtualInstance->surface.eyeParams->eyeViewModelMode != 0) {
+          virtualInstance->surface.eyeParams->eyeViewModelMode = 2;
+        }
       }
     }
 
@@ -12939,7 +13233,11 @@ namespace dxvk {
     if (!bufferData.indexData || !bufferData.positionData || !bufferData.texcoordData)
       return;
 
-    const bool hasNonIdentityTextureTransform = instance.surface.textureTransform != Matrix4();
+    // The texcoords leave out the scroll offset, so that the opacity micromap hash stays stable
+    // the same way it does for spritesheet animation. The offset is only added to the shaded UVs.
+    const Matrix4& textureTransform = instance.surface.textureTransform;
+    const bool hasNonIdentityTextureTransform = textureTransform != Matrix4();
+    const Vector2 textureScrollOffset = instance.surface.getTextureScrollOffset(GlobalTime::get().absoluteTimeUs());
     bool bSuccess = true;
     bool areAllBillboardsValidIntersectionCandidates = true;
     uint32_t billboardCount = 0;
@@ -12980,8 +13278,9 @@ namespace dxvk {
 
         texcoords[idx] = bufferData.getTexCoord(currentIndex);
 
-        if (hasNonIdentityTextureTransform)
-          texcoords[idx] = (instance.surface.textureTransform * Vector4(texcoords[idx].x, texcoords[idx].y, 0.f, 1.f)).xy();
+        if (hasNonIdentityTextureTransform) {
+          texcoords[idx] = transformTexcoord(textureTransform, texcoords[idx]);
+        }
 
         if (bufferData.vertexColorData)
           vertexOpacities8bit[idx] = bufferData.getVertexColor(indices[idx]) >> 24;
@@ -13029,7 +13328,7 @@ namespace dxvk {
 
       const Vector2 xVectorUV { texcoords[2] - texcoords[1] };
       const Vector2 yVectorUV { texcoords[1] - texcoords[0] };
-      const Vector2 centerUV { (texcoords[2] + texcoords[0]) * 0.5f };
+      const Vector2 centerUV { (texcoords[2] + texcoords[0]) * 0.5f + textureScrollOffset };
 
       // Fill in data for the quad's last/4th vertex
       texcoords[3] = bufferData.getTexCoord(indices[5]);
@@ -13097,6 +13396,9 @@ namespace dxvk {
     if (!bufferData.indexData || !bufferData.positionData || !bufferData.texcoordData)
       return;
 
+    const Matrix4 textureTransform = instance.surface.getTextureTransform(GlobalTime::get().absoluteTimeUs());
+    const bool hasNonIdentityTextureTransform = textureTransform != Matrix4();
+
     // Extract the beams from the triangle strip.
     // Start by loading the first 2 indices.
     uint16_t indices[4];
@@ -13125,6 +13427,9 @@ namespace dxvk {
       for (int i = 0; i < 4; ++i) {
         positions[i] = bufferData.getPosition(indices[i]);
         texcoords[i] = bufferData.getTexCoord(indices[i]);
+        if (hasNonIdentityTextureTransform) {
+          texcoords[i] = transformTexcoord(textureTransform, texcoords[i]);
+        }
       }
 
       // Load one vertex color - assuming that the entire beam uses the same color
@@ -13166,7 +13471,7 @@ namespace dxvk {
 
       // If there are enough vertices left in the strip to fit one more beam, after the separator pair,
       // skip the separator and load the first two indices of the next beam.
-      if (index <= geometryData.indexCount - 8) {
+      if (geometryData.indexCount - static_cast<uint32_t>(index) >= 8) {
         index += 4;
         indices[0] = bufferData.getIndex(index);
         indices[1] = bufferData.getIndex(index + 1);

@@ -27,6 +27,8 @@
 #include "rtx/pass/nrd_args.h"
 #include "../../util/util_string.h"
 #include "../../util/util_global_time.h"
+#include "../../util/util_aftermath.h"
+#include "../../util/log/metrics.h"
 #include <Shlwapi.h>
 #include <filesystem>
 
@@ -199,8 +201,8 @@ namespace dxvk {
         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
-    const uint16_t width = static_cast<uint16_t>(rtOutput.m_compositeOutputExtent.width);
-    const uint16_t height = static_cast<uint16_t>(rtOutput.m_compositeOutputExtent.height);
+    const uint16_t width = static_cast<uint16_t>(rtOutput.m_downscaled.compositeOutputExtent.width);
+    const uint16_t height = static_cast<uint16_t>(rtOutput.m_downscaled.compositeOutputExtent.height);
 
     bool bCreateDenoiser = m_denoiser != m_settings.m_denoiserDesc.denoiser ||
       m_settings.m_commonSettings.resourceSize[0] != width ||
@@ -256,7 +258,7 @@ namespace dxvk {
     }
 
     if (m_settings.m_commonSettings.enableValidation && !m_validationTex.isValid()) {
-      m_validationTex = Resources::createImageResource(ctx, "nrd validation texture", rtOutput.m_compositeOutputExtent, VK_FORMAT_R32G32B32A32_SFLOAT);
+      m_validationTex = Resources::createImageResource(ctx, "nrd validation texture", rtOutput.m_downscaled.compositeOutputExtent, VK_FORMAT_R32G32B32A32_SFLOAT);
     }
   }
 
@@ -626,6 +628,8 @@ namespace dxvk {
     VkShaderModule shaderModule = VK_NULL_HANDLE;
     VK_THROW_IF_FAILED(m_vkd->vkCreateShaderModule(m_vkd->device(), &shaderInfo, nullptr, &shaderModule));
 
+    registerAftermathShader(shaderInfo.pCode, shaderInfo.codeSize, str::format("NRD ", nrdPipelineDesc.shaderFileName));
+
     VkPipelineShaderStageCreateInfo stageInfo;
     stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stageInfo.pNext = nullptr;
@@ -645,12 +649,25 @@ namespace dxvk {
     pipeInfo.basePipelineIndex = -1;
 
     VkPipeline result = VK_NULL_HANDLE;
-    const VkResult status = m_vkd->vkCreateComputePipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &result);
+    VkResult status;
+    {
+      Metrics::ShaderCompileScope compileScope(nrdPipelineDesc.shaderFileName);
+      status = m_vkd->vkCreateComputePipelines(m_vkd->device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &result);
+    }
 
     m_vkd->vkDestroyShaderModule(m_vkd->device(), shaderModule, nullptr);
 
     if (status != VK_SUCCESS) {
       throw DxvkError("Dxvk: Failed to create meta clear compute pipeline");
+    }
+
+    // Name the pipeline so GPU captures show it by name. Debug names are only available when VK_EXT_debug_utils is enabled.
+    if (m_vkd->vkSetDebugUtilsObjectNameEXT) {
+      VkDebugUtilsObjectNameInfoEXT nameInfo = { VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT };
+      nameInfo.objectType = VK_OBJECT_TYPE_PIPELINE;
+      nameInfo.objectHandle = (uint64_t) result;
+      nameInfo.pObjectName = nrdPipelineDesc.shaderFileName;
+      m_vkd->vkSetDebugUtilsObjectNameEXT(m_vkd->device(), &nameInfo);
     }
 
     return result;
@@ -932,8 +949,8 @@ namespace dxvk {
     {
       const auto& camera = sceneManager.getCamera();
 
-      const uint16_t width = static_cast<uint16_t>(rtOutput.m_compositeOutputExtent.width);
-      const uint16_t height = static_cast<uint16_t>(rtOutput.m_compositeOutputExtent.height);
+      const uint16_t width = static_cast<uint16_t>(rtOutput.m_downscaled.compositeOutputExtent.width);
+      const uint16_t height = static_cast<uint16_t>(rtOutput.m_downscaled.compositeOutputExtent.height);
 
       m_settings.m_commonSettings.resourceSizePrev[0] = width;
       m_settings.m_commonSettings.resourceSizePrev[1] = height;
@@ -945,14 +962,25 @@ namespace dxvk {
       m_settings.m_commonSettings.rectSize[1] = height;
 
       // Note: Convert camera matrices to Matrix4 for the sake of NRD (only accepts float matrices).
-      const Matrix4 viewMatrix = camera.getWorldToView();
-      const Matrix4 prevViewMatrix = camera.getPreviousWorldToView();
+      // The view matrices are relative to this frame's camera position, with the camera's displacement carried by the
+      // previous one. NRD takes its camera delta from the two, and absolute fp32 matrices round it to the float spacing
+      // at the camera's distance from the world origin.
+      const Vector3d previousPositionDelta = camera.getPreviousPositionDelta();
+      const Matrix4 viewMatrix = camera.getTranslatedWorldToView();
+      const Matrix4 prevViewMatrix = camera.getPreviousTranslatedWorldToView() * Matrix4d { -previousPositionDelta };
       const Matrix4 viewToProjectionMatrix = camera.getViewToProjection();
       const Matrix4 prevViewToProjectionMatrix = camera.getPreviousViewToProjection();
 
-      // Check whether camera has changed
+      // Check whether camera has changed. The view matrices carry no position, and the camera's delta only covers the
+      // frame before this one. Another instance may have rendered the frames in between, so a skipped frame counts as a change.
+      const uint32_t frameId = device()->getCurrentFrameId();
+      const bool skippedFrames = frameId - m_lastCameraFrameId > 1;
+      m_lastCameraFrameId = frameId;
+
       if (m_settings.m_denoiserDesc.denoiser == nrd::Denoiser::REFERENCE &&
           (memcmp(commonSettings.worldToViewMatrix, viewMatrix.data, sizeof(Matrix4)) != 0 ||
+           skippedFrames ||
+           previousPositionDelta != Vector3d { 0.0 } ||
            memcmp(commonSettings.viewToClipMatrix, viewToProjectionMatrix.data, sizeof(Matrix4)) != 0)) {
         m_settings.m_resetHistory = true;
       }
@@ -1103,6 +1131,12 @@ namespace dxvk {
   }
 
   void NRDContext::release() {
+    // The pipelines are destroyed directly rather than through DXVK's lifetime tracking,
+    // so submitted work that uses them must finish first.
+    if (!m_computePipelines.empty()) {
+      device()->waitForIdle();
+    }
+
     destroyResources();
     destroyPipelines();
     m_cbData = nullptr;

@@ -91,10 +91,25 @@ struct GeometryFlags
   }
 
   // Primary hit belongs to the game's 3D skybox (Surface::isSkyCamera)
+  // All 16 bits are taken, so this uses the object mask's view-model bit, which is always clear on a surface
+  // that is not a view model. Set it after isViewModel and objectMask.
   property bool isSkyCamera
   {
-    get { return (_encodedFlags & GEOMETRY_FLAGS_SKY_CAMERA) != 0; }
-    set { _encodedFlags = (_encodedFlags & ~GEOMETRY_FLAGS_SKY_CAMERA) | (newValue ? GEOMETRY_FLAGS_SKY_CAMERA : 0); }
+    get { return GEOMETRY_FLAGS_IS_SKY_CAMERA(_encodedFlags); }
+    set
+    {
+      if (!isViewModel)
+      {
+        _encodedFlags = (_encodedFlags & ~GEOMETRY_FLAGS_SKY_CAMERA) | (newValue ? GEOMETRY_FLAGS_SKY_CAMERA : 0);
+      }
+    }
+  }
+
+  // The primary pass already gathered first-hit decals before sampling PSR.
+  property bool firstHitDecalsResolved
+  {
+    get { return (_encodedFlags & (1 << 10)) != 0; }
+    set { _encodedFlags = (_encodedFlags & ~(1 << 10)) | (newValue ? (1 << 10) : 0); }
   }
 
 #if OBJECT_MASK_ALL_DYNAMIC_NUMBER_OF_ACTIVE_BITS > (16 - 12)
@@ -104,7 +119,8 @@ struct GeometryFlags
   {
     get
     {
-      uint dynamicObjectMaskBits = (_encodedFlags >> 11) & ((1 << OBJECT_MASK_ALL_DYNAMIC_NUMBER_OF_ACTIVE_BITS) - 1);
+      const uint flagsWithoutSky = isSkyCamera ? _encodedFlags & ~GEOMETRY_FLAGS_SKY_CAMERA : _encodedFlags;
+      uint dynamicObjectMaskBits = (flagsWithoutSky >> 11) & ((1 << OBJECT_MASK_ALL_DYNAMIC_NUMBER_OF_ACTIVE_BITS) - 1);
       return uint8_t(dynamicObjectMaskBits << OBJECT_MASK_ALL_DYNAMIC_FIRST_ACTIVE_BIT_OFFSET);
     }
     set
@@ -112,6 +128,13 @@ struct GeometryFlags
       uint dynamicObjectMaskBits = (newValue & OBJECT_MASK_ALL_DYNAMIC) >> OBJECT_MASK_ALL_DYNAMIC_FIRST_ACTIVE_BIT_OFFSET;
       _encodedFlags = (_encodedFlags & ~(((1 << OBJECT_MASK_ALL_DYNAMIC_NUMBER_OF_ACTIVE_BITS) - 1) << 11)) | (dynamicObjectMaskBits << 11);
     }
+  }
+
+  // The primary hit lies under a water mesh but above the simulated water surface (water silhouettes, resolve.slangh).
+  property bool dryUnderWater
+  {
+    get { return (_encodedFlags & (1 << 15)) != 0; }
+    set { _encodedFlags = (_encodedFlags & ~(1 << 15)) | (newValue ? (1 << 15) : 0); }
   }
 
   // True if any PSR (reflection or transmission) was performed for this pixel.

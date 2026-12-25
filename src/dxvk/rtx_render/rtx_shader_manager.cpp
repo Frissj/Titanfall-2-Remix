@@ -82,7 +82,13 @@ namespace dxvk {
 #ifdef REMIX_SHADER_LIVE_EDIT
     m_recompileShadersOnLaunch{ RtxOptions::Shader::recompileOnLaunch() },
 #endif
-    m_device{ nullptr } { }
+    m_device{ nullptr } {
+#if defined(RTX_USE_PACKAGED_SHADERS)
+    if (!m_shaderPackage.init()) {
+      Logger::err("Fatal: shader package initialization failed.");
+    }
+#endif
+  }
 
   ShaderManager::~ShaderManager() {
 #ifdef REMIX_SHADER_LIVE_EDIT
@@ -93,6 +99,18 @@ namespace dxvk {
     if (getShaderReloadPhase() == ShaderReloadPhase::SPIRVRecompilation) {
       terminateSpirVRecompilation();
     }
+#endif
+  }
+
+  SpirvCodeBuffer ShaderManager::getSpirvCode(const char* name, size_t codeSize, const uint32_t* staticCode) {
+#if !defined(RTX_USE_PACKAGED_SHADERS)
+    return SpirvCodeBuffer(uint32_t(codeSize / sizeof(uint32_t)), staticCode);
+#else
+    if (staticCode != nullptr) {
+      return SpirvCodeBuffer(uint32_t(codeSize / sizeof(uint32_t)), staticCode);
+    }
+
+    return m_shaderPackage.getSpirvCode(name);
 #endif
   }
 
@@ -107,6 +125,28 @@ namespace dxvk {
     delete s_instance;
     s_instance = nullptr;
   }
+
+#ifdef REMIX_SHADER_DEBUG_INFO_PATH
+  void ShaderManager::loadDebugSpirv(ShaderInfo& info) {
+    const auto filePath = std::filesystem::path{ WIDEN_MACRO_LITERAL(REMIX_SHADER_DEBUG_INFO_PATH) } / (std::string{ info.m_name } + ".spv");
+    const auto spirvPath = filePath.u8string();
+
+    std::ifstream file(filePath, std::ios::binary);
+
+    if (!file) {
+      Logger::warn(str::format("No debug info SPIR-V found, using the embedded shader: \"", spirvPath, "\""));
+      return;
+    }
+
+    SpirvCodeBuffer code(file);
+
+    if (code.size()) {
+      info.m_staticCode = code;
+    } else {
+      Logger::warn(str::format("Shader file was empty: \"", spirvPath, "\""));
+    }
+  }
+#endif
 
 #ifdef REMIX_SHADER_LIVE_EDIT
   // The reload whose shaders are compiling in the background. Not a member, so that no layout changes.
@@ -674,7 +714,7 @@ namespace dxvk {
       }
     }
 
-    info.m_shader.emplace_back(createShader(info));
+    info.m_shader.emplace_back(findOrRegisterShader(createShader(info), info));
 
     // A reload still in preparation holds this shader with its old inputs.
     auto& ready = pendingReload().shaders;
@@ -702,6 +742,7 @@ namespace dxvk {
     std::string waitingForPatch;
     std::vector<std::pair<Rc<DxvkShader>, Rc<DxvkShader>>> replaced;   // old, new
 
+    // Other threads look up and add shaders during the reload.
     std::lock_guard<dxvk::mutex> shaderMapLock(m_shaderMapLock);
 
     for (auto& [name, info] : m_shaderMap) {
@@ -735,7 +776,7 @@ namespace dxvk {
             waitingForPatch += str::format(" ", info.m_name);
           } else if (!isCodeUnchanged) {
             info.m_staticCode = code; // Update the code
-            pendingReload().shaders.emplace_back(name, createShader(info));   // compute: starts its background compile
+            pendingReload().shaders.emplace_back(name, findOrRegisterShader(createShader(info), info));   // compute: starts its background compile
             replaced.emplace_back(info.m_shader.back(), pendingReload().shaders.back().second);
 
             ++numShadersSwapped;

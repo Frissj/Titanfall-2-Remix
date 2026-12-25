@@ -39,11 +39,12 @@
 //!> axis features debug GBUFFER_FEATURE_DEBUG_VIEW=1 GBUFFER_FEATURE_OBJECT_PICKING=1
 //!> axis pass -
 //!> axis pass psr GBUFFER_PSR
-//!> axis nrc -
-//!> axis nrc nrc ENABLE_NRC=1
+//!> axis radiance_cache -
+//!> axis radiance_cache nrc ENABLE_NRC=1
+//!> axis radiance_cache sharc SHARC_UPDATE=1
 //!> axis wboit -
 //!> axis wboit wboit UNORDERED_RESOLVE_WBOIT
-//!> order features pass nrc wboit
+//!> order features pass radiance_cache wboit
 //!end-variants
 
 // Note: Opacity lighting approximation used in the GBuffer pass due to it being most visually
@@ -52,6 +53,7 @@
 // Note: Use thin film in the GBuffer pass for its usage in PSR on mirrorlike surfaces.
 #define OPAQUE_MATERIAL_USE_THIN_FILM 1
 #define OPAQUE_MATERIAL_USE_POM 1
+#define WATER_SIM_SAMPLE 1
 
 #ifdef GBUFFER_PSR
 // Note: This is done in primary rays only currently so that attenuation from volumetrics can be factored in
@@ -80,7 +82,7 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID)
   }
 
 #ifdef GBUFFER_PSR
-  geometryPSRResolverPass(dispatchThreadId);
+  geometryPSRResolverPasses(dispatchThreadId);
 #else
   geometryResolver(dispatchThreadId);
 #endif

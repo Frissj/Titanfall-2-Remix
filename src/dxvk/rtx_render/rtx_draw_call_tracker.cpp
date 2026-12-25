@@ -21,11 +21,17 @@
 */
 #include "rtx_draw_call_tracker.h"
 #include "rtx_options.h"
+#include "rtx_asset_replacer.h"
+#include "rtx_instance_manager.h"
 #include "rtx_ray_portal_manager.h"
 #include "rtx_intersection_test.h"
+#include "rtx_geometry_initializer.h"
 #include "dxvk_device.h"
 #include "../util/util_struct_hash.h"
+#include "../util/log/log.h"
+#include "../util/util_string.h"
 
+#include <algorithm>
 
 namespace dxvk {
 
@@ -86,12 +92,13 @@ namespace dxvk {
       XXH64_hash_t matHash;
       XXH64_hash_t boneHash;
       XXH64_hash_t overrideMaterialHash;
+      XXH64_hash_t cameraDescriptorHash;
+      uintptr_t cameraResource;
       Matrix4 xform;
       Matrix4 textureTransform;
-      uint32_t cameraType;
       uint32_t categories;
-      uint32_t texgenMode;
-      uint32_t _pad0;
+      // Packed: cameraType (bits 0-7), texgenMode (bits 8-15), isUsingRaytracedRenderTarget (bit 16).
+      uint32_t miscFlags;
     };
 
     // {} value-initializes the entire object.
@@ -99,27 +106,34 @@ namespace dxvk {
 
     data.geoHash = drawCallState.getGeometryData().getHashForRule(rules::FullGeometryHash);
     data.matHash = drawCallState.getMaterialData().getHash();
+    data.cameraDescriptorHash = drawCallState.raytracedRenderTargetDescriptorHash;
+    data.cameraResource = reinterpret_cast<uintptr_t>(drawCallState.raytracedRenderTargetImage.ptr());
     data.overrideMaterialHash = overrideMaterialData != nullptr
         ? overrideMaterialData->getHash()
         : kEmptyHash;
     data.xform = drawCallState.getTransformData().objectToWorld;
     data.categories = drawCallState.getCategoryFlags().raw();
     data.boneHash = drawCallState.getSkinningState().boneHash;
-    data.cameraType = static_cast<uint32_t>(drawCallState.cameraType);
     data.textureTransform = drawCallState.getTransformData().textureTransform;
-    data.texgenMode = static_cast<uint32_t>(drawCallState.getTransformData().texgenMode);
+
+    // Note: these could be packed tighter, if we have more small values that need to be included.
+    static_assert(CameraType::Count <= (1u << 8), "CameraType no longer fits in the 8 bits allocated to it in IdentityHashData::miscFlags");
+    static_assert(static_cast<uint32_t>(TexGenMode::Count) <= (1u << 8), "TexGenMode no longer fits in the 8 bits allocated to it in IdentityHashData::miscFlags");
+    data.miscFlags = static_cast<uint32_t>(drawCallState.cameraType)
+        | (static_cast<uint32_t>(drawCallState.getTransformData().texgenMode) << 8)
+        | (drawCallState.isUsingRaytracedRenderTarget ? (1u << 16) : 0u);
 
     return hashStructByMemory<IdentityHashData,
         &IdentityHashData::geoHash,
         &IdentityHashData::matHash,
         &IdentityHashData::boneHash,
         &IdentityHashData::overrideMaterialHash,
+        &IdentityHashData::cameraDescriptorHash,
+        &IdentityHashData::cameraResource,
         &IdentityHashData::xform,
         &IdentityHashData::textureTransform,
-        &IdentityHashData::cameraType,
         &IdentityHashData::categories,
-        &IdentityHashData::texgenMode,
-        &IdentityHashData::_pad0>(data);
+        &IdentityHashData::miscFlags>(data);
   }
 
   void DrawCallTracker::eraseFromSpatialMap(
@@ -144,7 +158,15 @@ namespace dxvk {
     match->identityHash = key.identityHash;
     match->vertexPositionHash = key.vertexPositionHash;
     match->materialHash = key.materialHash;
+    match->originalMeshHash = key.originalMeshHash;
+    match->prevCentroid = match->centroid;
     match->centroid = key.worldPos;
+    match->pose = key.pose.value_or(ReplacementInstance::Pose { key.worldPos });
+
+    // Gather moved instances for history repair using spatial hash and source vertex buffer as keys
+    if (match->prevCentroid != match->centroid) {
+      m_movedInstanceClusters[match->spatialMapHash][key.sourceVertexBufferAddress].push_back(match);
+    }
 
     if (moveInAssetMap) {
       match->spatialCacheTransformHash = moveInAssetMap->move(
@@ -165,6 +187,45 @@ namespace dxvk {
         continue;
       }
       ++i;
+    }
+  }
+
+  void DrawCallTracker::updateInstanceClusterCount(XXH64_hash_t spatialMapHash,
+                                                   const void* sourceVertexBufferAddress,
+                                                   bool isInstanceRemoved) {
+    const XXH64_hash_t bucketKey = computeInstanceClusterBucketKey(spatialMapHash, sourceVertexBufferAddress);
+
+    auto clusterStatsIter = m_instanceClusterBucketStats.find(bucketKey);
+    if (clusterStatsIter == m_instanceClusterBucketStats.end()) {
+      // A removal from a bucket that is not yet tracked is a no-op -- the bucket is already empty.
+      if (isInstanceRemoved) {
+        return;
+      }
+      clusterStatsIter = m_instanceClusterBucketStats.emplace(bucketKey, InstanceClusterBucketStats {}).first;
+    }
+
+    InstanceClusterBucketStats& stats = clusterStatsIter->second;
+
+    // This is the first update for this bucket in the current frame, so reset the current-frame counters.
+    const uint32_t currentFrameId = m_device->getCurrentFrameId();
+    if (stats.frameLastUpdated != currentFrameId) {
+      stats.previousCount = stats.currentCount;
+      stats.currentCount = 0;
+      stats.instanceDeleteCount = 0;
+      stats.instanceDestroyedCurrentFrame = false;
+      stats.frameLastUpdated = currentFrameId;
+    }
+
+    if (!isInstanceRemoved) {
+      ++stats.currentCount;
+      return;
+    }
+
+    stats.instanceDestroyedCurrentFrame = true;
+    ++stats.instanceDeleteCount;
+    // Drop the entry conservatively to prevent map from growing too large.
+    if (std::max(stats.previousCount, stats.currentCount) <= stats.instanceDeleteCount) {
+      m_instanceClusterBucketStats.erase(clusterStatsIter);
     }
   }
 
@@ -191,6 +252,9 @@ namespace dxvk {
       ReplacementInstance* match = exactMatchIter->second;
       if (match->frameLastSeen != currentFrameId) {
         match->dirtyFlags.clr(ReplacementInstance::kLookupDriftMask);
+        match->prevCentroid = match->centroid;
+        updateInstanceClusterCount(key.spatialMapHash, key.sourceVertexBufferAddress,
+                                   false);
       }
       return match;
     }
@@ -199,19 +263,39 @@ namespace dxvk {
     const float uniqueObjectDistanceSqr = RtxOptions::getUniqueObjectDistanceSqr();
     const float spatialMapCellSize = RtxOptions::uniqueObjectDistance() * 2.f;
 
+    // With a pose, the bones can carry the world placement: the pose centre must be within the tracking distance too
     auto l2Filter = [&](const ReplacementInstance* candidate) {
       return candidate->frameLastSeen != currentFrameId &&
-             candidate->materialHash == key.materialHash;
+             candidate->materialHash == key.materialHash &&
+             candidate->sourceVertexBufferAddress == key.sourceVertexBufferAddress &&
+             (!key.pose || lengthSqr(candidate->pose.center - key.pose->center) <= uniqueObjectDistanceSqr);
     };
+
+    // With a pose, of the instances that match equally well, the one with the nearest pose wins
+    std::function<std::pair<float, float>(const ReplacementInstance*)> poseRank;
+    if (key.pose) {
+      poseRank = [&](const ReplacementInstance* candidate) {
+        return candidate->pose.rank(*key.pose);
+      };
+    }
 
     auto spatialMapIter = m_assetSpatialMaps.find(key.spatialMapHash);
     if (spatialMapIter != m_assetSpatialMaps.end()) {
       // Try exact transform + vertex position hash match first
       ReplacementInstance* exactTransformMatch = nullptr;
+      std::pair<float, float> exactTransformPoseRank { FLT_MAX, FLT_MAX };
       spatialMapIter->second.forEachAtTransform(key.worldPos, key.transform, [&](const ReplacementInstance* candidate) {
-        if (candidate->vertexPositionHash == key.vertexPositionHash && l2Filter(candidate)) {
+        if (candidate->vertexPositionHash != key.vertexPositionHash || !l2Filter(candidate)) {
+          return false;
+        }
+        if (!poseRank) {
           exactTransformMatch = const_cast<ReplacementInstance*>(candidate);
           return true;
+        }
+        const std::pair<float, float> candidatePoseRank = poseRank(candidate);
+        if (candidatePoseRank < exactTransformPoseRank) {
+          exactTransformMatch = const_cast<ReplacementInstance*>(candidate);
+          exactTransformPoseRank = candidatePoseRank;
         }
         return false;
       });
@@ -222,14 +306,19 @@ namespace dxvk {
         computeDirtyFlags(exactTransformMatch, key);
         m_identityHashMap.erase(exactTransformMatch->identityHash);
         exactTransformMatch->identityHash = key.identityHash;
+        exactTransformMatch->originalMeshHash = key.originalMeshHash;
         m_identityHashMap[key.identityHash] = exactTransformMatch;
+        exactTransformMatch->prevCentroid = exactTransformMatch->centroid;
+        exactTransformMatch->pose = key.pose.value_or(ReplacementInstance::Pose { key.worldPos });
+        updateInstanceClusterCount(key.spatialMapHash, key.sourceVertexBufferAddress,
+                                   false);
         return exactTransformMatch;
       }
 
       // Spatial nearest-neighbor search
       float nearestDistSqr = FLT_MAX;
       const ReplacementInstance* nearestMatch = spatialMapIter->second.getNearestData(
-        key.worldPos, uniqueObjectDistanceSqr, nearestDistSqr, l2Filter);
+        key.worldPos, uniqueObjectDistanceSqr, nearestDistSqr, l2Filter, poseRank);
 
       if (nearestMatch != nullptr) {
         // Compute diff before reassociation overwrites the cached fields. The
@@ -237,6 +326,8 @@ namespace dxvk {
         // branch above); other fields may also have changed.
         ReplacementInstance* match = const_cast<ReplacementInstance*>(nearestMatch);
         computeDirtyFlags(match, key);
+        updateInstanceClusterCount(key.spatialMapHash, key.sourceVertexBufferAddress,
+                                   false);
         return reassociateMatch(match, key, &spatialMapIter->second);
       }
     }
@@ -254,13 +345,23 @@ namespace dxvk {
 
     m_replacementInstances.push_back(std::move(newReplacementInstance));
 
+    // A new RI is created when L1/L2 finds no continuation -- but a draw reorder can also make an
+    // older instance miss and look new. Add it to the moved cluster so the end-of-frame repair can
+    // recover its previous-frame state if one exists.
+    m_movedInstanceClusters[replacementInstance->spatialMapHash][key.sourceVertexBufferAddress]
+        .push_back(replacementInstance);
+
+    updateInstanceClusterCount(key.spatialMapHash, key.sourceVertexBufferAddress,
+                               false);
+
     return replacementInstance;
   }
 
   ReplacementInstance* DrawCallTracker::findOrCreateReplacementInstance(
       const DrawCallState& drawCallState,
       const RayPortalManager& rayPortalManager,
-      const MaterialData* overrideMaterialData) {
+      const MaterialData* overrideMaterialData,
+      const std::vector<uint32_t>* pRigidBones) {
     // Tracking hash uses topology only (indices + geometry descriptor), matching how the
     // baseline grouped instances by BlasEntry (topological hash). The material hash is used
     // as a filter in the spatial search, not as part of the key — this allows matching
@@ -268,15 +369,57 @@ namespace dxvk {
     const auto& hashes = drawCallState.getGeometryData().hashes;
     const Matrix4& objectToWorld = drawCallState.getTransformData().objectToWorld;
 
+    // Instances of a skinned mesh can share one objectToWorld and differ only in their bones.
+    // With pRigidBones, the bounding box moved by the average of the draw's bone matrices tells them apart.
+    // It lies near the posed geometry, and the bones' axes keep the pose's rotation and scale.
+    std::optional<ReplacementInstance::Pose> pose;
+    const SkinningData& skinning = drawCallState.getSkinningState();
+    const uint32_t boneEnd = std::min(skinning.numBones, uint32_t(skinning.pBoneMatrices.size()));
+    if (pRigidBones != nullptr && skinning.minBoneIndex < boneEnd) {
+      Matrix4 boneSum(0.f);
+      for (uint32_t i = skinning.minBoneIndex; i < boneEnd; ++i) {
+        boneSum += skinning.pBoneMatrices[i];
+      }
+      // Skinning writes only xyz of the transformed position, so the average is affine as well.
+      Matrix4 averageBone = boneSum / float(boneEnd - skinning.minBoneIndex);
+      averageBone[0].w = averageBone[1].w = averageBone[2].w = 0.f;
+      averageBone[3].w = 1.f;
+      const Matrix4 poseToWorld = objectToWorld * averageBone;
+      const AxisAlignedBoundingBox& box = drawCallState.getGeometryData().boundingBox;
+      const Matrix3 poseToWorld3(poseToWorld);
+      pose = ReplacementInstance::Pose {
+        box.getTransformedCentroid(poseToWorld),
+        { poseToWorld3[0], poseToWorld3[1], poseToWorld3[2] }
+      };
+    }
+
+    // The bone hash of the draw covers the bones from the lowest one its own vertices use, without their slots.
+    // A rigid part follows one slot, which can also lie below that bone.
+    // An unchanged identity skips the replacement's rebuild, so the matrix in each slot that a rigid part follows is part of it.
+    // Other bones below the lowest one are not, so that a change to an unused bone does not split two passes of one draw into two instances.
+    XXH64_hash_t identityHash = computeIdentityHash(drawCallState, overrideMaterialData);
+    if (pRigidBones != nullptr) {
+      for (const uint32_t rigidBone : *pRigidBones) {
+        if (rigidBone >= boneEnd) {
+          break;
+        }
+        identityHash = XXH3_64bits_withSeed(&skinning.pBoneMatrices[rigidBone], sizeof(Matrix4), identityHash);
+      }
+    }
+
     const ReplacementInstance::LookupKey key {
-      computeIdentityHash(drawCallState, overrideMaterialData),
+      identityHash,
       hashes.getHashForRule<rules::TopologicalHash>(),
       drawCallState.getMaterialData().getHash(),
       hashes[HashComponents::VertexPosition],
       drawCallState.getGeometryData().boundingBox.getTransformedCentroid(objectToWorld),
       objectToWorld,
       drawCallState.getTransformData().textureTransform,
-      drawCallState.getTransformData().texgenMode
+      drawCallState.getTransformData().texgenMode,
+      drawCallState.getGeometryData().sourceVertexBufferAddress,
+      // This is the original combined asset hash, which replacement lookups and mesh_<HASH> prims key on.
+      drawCallState.getHash(RtxOptions::geometryAssetHashRule()),
+      pose
     };
 
     ReplacementInstance* result = findOrCreateReplacementInstance(key);
@@ -312,10 +455,13 @@ namespace dxvk {
       return nullptr;
     }
 
+    // With a pose, the bones can carry the world placement: the posed centre must match through the portal too
+    Vector3 virtualPoseCenter(0.f);
     auto portalFilter = [&](const ReplacementInstance* candidate) {
       return candidate != newInstance &&
              candidate->frameLastSeen != currentFrameId &&
-             candidate->materialHash == key.materialHash;
+             candidate->materialHash == key.materialHash &&
+             (!key.pose || lengthSqr(candidate->pose.center - virtualPoseCenter) <= uniqueObjectDistanceSqr);
     };
 
     for (auto& rayPortalPair : rayPortalManager.getRayPortalPairInfos()) {
@@ -326,6 +472,10 @@ namespace dxvk {
         const auto& rayPortal = rayPortalPair->pairInfos[portalIdx];
         const Vector3 virtualPos = rayPortalManager.getVirtualPosition(
             key.worldPos, rayPortal.portalToOpposingPortalDirection);
+        if (key.pose) {
+          virtualPoseCenter = rayPortalManager.getVirtualPosition(
+              key.pose->center, rayPortal.portalToOpposingPortalDirection);
+        }
 
         float nearestDistSqr = FLT_MAX;
         const ReplacementInstance* portalMatch = spatialMapIter->second.getNearestData(
@@ -357,9 +507,31 @@ namespace dxvk {
     }
 
     m_identityHashMap.erase(replacementInstance->identityHash);
-
+    updateInstanceClusterCount(replacementInstance->spatialMapHash,
+                               replacementInstance->sourceVertexBufferAddress,
+                               true);
     eraseFromSpatialMap(m_assetSpatialMaps, replacementInstance->spatialMapHash,
         replacementInstance->spatialCacheTransformHash, replacementInstance);
+
+    auto movedClusterIter = m_movedInstanceClusters.find(replacementInstance->spatialMapHash);
+    if (movedClusterIter != m_movedInstanceClusters.end()) {
+      auto& bufferBuckets = movedClusterIter->second;
+      // The instance may live under any source-buffer bucket so we remove it from each.
+      for (auto bucketIter = bufferBuckets.begin(); bucketIter != bufferBuckets.end();) {
+        auto& movedCluster = bucketIter->second;
+        movedCluster.erase(
+            std::remove(movedCluster.begin(), movedCluster.end(), replacementInstance),
+            movedCluster.end());
+        if (movedCluster.empty()) {
+          bucketIter = bufferBuckets.erase(bucketIter);
+        } else {
+          ++bucketIter;
+        }
+      }
+      if (bufferBuckets.empty()) {
+        m_movedInstanceClusters.erase(movedClusterIter);
+      }
+    }
 
     replacementInstance->clear();
   }
@@ -450,6 +622,14 @@ namespace dxvk {
           continue;
         }
       }
+
+      // Mark the survived instance replacement geometries to keep AssetReplacements::garbageCollect from releasing them.
+      if (replacementInstance->activeReplacements != nullptr) {
+        for (const auto& replacement : replacementInstance->activeReplacements->replacements) {
+          GeometryInitializer::setLastUsedFrame(replacement.geometry, currentFrame);
+        }
+      }
+
       ++i;
     }
   }
@@ -457,6 +637,8 @@ namespace dxvk {
   void DrawCallTracker::clear() {
     m_identityHashMap.clear();
     m_assetSpatialMaps.clear();
+    m_movedInstanceClusters.clear();
+    m_instanceClusterBucketStats.clear();
     m_replacementInstances.clear();
   }
 
@@ -464,6 +646,219 @@ namespace dxvk {
     for (auto& [hash, spatialMap] : m_assetSpatialMaps) {
       spatialMap.rebuild(cellSize);
     }
+  }
+
+  void DrawCallTracker::repairCluster(std::vector<ReplacementInstance*>& cluster,
+      uint32_t currentFrameId) {
+    const uint32_t n = static_cast<uint32_t>(cluster.size());
+
+    // Sort by stable RI id so the assignment depends only on positions, not submission order.
+    std::sort(cluster.begin(), cluster.end(),
+        [](const ReplacementInstance* a, const ReplacementInstance* b) { return a->id < b->id; });
+
+    // Pair each current position (centroid) with the previous position (prevCentroid) it continues
+    // from. reEvaluatedIndexArray[i] == i means "new". Only instances that existed last frame are
+    // valid previous slots.
+    struct Candidate {
+      float distSqr;
+      uint32_t previousIdx;
+    };
+
+    // Step 1: rank valid previous slots per current instance by distance.
+    std::vector<std::vector<Candidate>> candidates(n);
+    for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+      std::vector<Candidate>& currentCandidates = candidates[currentIdx];
+      currentCandidates.reserve(n);
+      for (uint32_t previousIdx = 0; previousIdx < n; ++previousIdx) {
+        // Skip slots created this frame (no previous-frame history).
+        if (cluster[previousIdx]->frameCreated == currentFrameId) {
+          continue;
+        }
+        currentCandidates.push_back(
+            { lengthSqr(cluster[currentIdx]->centroid - cluster[previousIdx]->prevCentroid), previousIdx });
+      }
+      std::sort(currentCandidates.begin(), currentCandidates.end(),
+          [](const Candidate& a, const Candidate& b) {
+            if (a.distSqr != b.distSqr) {
+              return a.distSqr < b.distSqr;
+            }
+            return a.previousIdx < b.previousIdx;   // deterministic tie-break
+          });
+    }
+
+    // Step 2: greedily assign the globally closest current<->previous pair, remove the consumed
+    // previous from remaining lists, and repeat. Currents with an empty list stay new.
+    std::vector<uint32_t> reEvaluatedIndexArray(n);
+    for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+      reEvaluatedIndexArray[currentIdx] = currentIdx;   // default: new (self-mapping)
+    }
+    std::vector<bool> currentAssigned(n, false);
+    for (uint32_t round = 0; round < n; ++round) {
+      // Pick the unassigned current whose closest available previous is globally smallest.
+      uint32_t bestCurrentIdx = UINT32_MAX;
+      float bestDistSqr = FLT_MAX;
+      for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+        if (currentAssigned[currentIdx] || candidates[currentIdx].empty()) {
+          continue;
+        }
+        const float frontDistSqr = candidates[currentIdx][0].distSqr;
+        if (bestCurrentIdx == UINT32_MAX || frontDistSqr < bestDistSqr) {
+          bestDistSqr = frontDistSqr;
+          bestCurrentIdx = currentIdx;
+        }
+      }
+
+      // No more assignable currents -- the rest stay new.
+      if (bestCurrentIdx == UINT32_MAX) {
+        break;
+      }
+
+      const uint32_t chosenPreviousIdx = candidates[bestCurrentIdx][0].previousIdx;
+      reEvaluatedIndexArray[bestCurrentIdx] = chosenPreviousIdx;
+      currentAssigned[bestCurrentIdx] = true;
+
+      // Remove the consumed previous from every still-unassigned current's list.
+      for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+        if (currentAssigned[currentIdx]) {
+          continue;
+        }
+        std::vector<Candidate>& currentCandidates = candidates[currentIdx];
+        for (size_t pos = 0; pos < currentCandidates.size(); ++pos) {
+          if (currentCandidates[pos].previousIdx == chosenPreviousIdx) {
+            currentCandidates.erase(currentCandidates.begin() + pos);
+            break;
+          }
+        }
+      }
+    }
+
+    // Work is needed if any pairing changed or any instance was left new (it may hold stale previous
+    // state to reset below).
+    bool needsWork = false;
+    for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+      if (reEvaluatedIndexArray[currentIdx] != currentIdx || !currentAssigned[currentIdx]) {
+        needsWork = true;
+        break;
+      }
+    }
+    if (!needsWork) {
+      return;
+    }
+
+    // Snapshot per-prim previous-frame state before mutating, since the permutation reads values
+    // other iterations overwrite.
+    struct PrevPrimState {
+      bool isInstance = false;
+      Matrix4 prevObjectToWorld;
+      uint32_t prevSurfaceIndex = 0;
+    };
+    std::vector<std::vector<PrevPrimState>> snapshot(n);
+    for (uint32_t instanceIdx = 0; instanceIdx < n; ++instanceIdx) {
+      const std::vector<PrimInstance>& prims = cluster[instanceIdx]->prims;
+      snapshot[instanceIdx].resize(prims.size());
+      for (size_t primIdx = 0; primIdx < prims.size(); ++primIdx) {
+        RtInstance* inst = prims[primIdx].getInstance();
+        if (inst != nullptr) {
+          snapshot[instanceIdx][primIdx] = { true, inst->surface.prevObjectToWorld, inst->getPreviousSurfaceIndex() };
+        }
+      }
+    }
+
+    for (uint32_t currentIdx = 0; currentIdx < n; ++currentIdx) {
+      const uint32_t reEvaluatedIdx = reEvaluatedIndexArray[currentIdx];
+
+      // Leftover-new instance: reset previous-frame state to current (zero motion) so it is new.
+      if (!currentAssigned[currentIdx]) {
+        ReplacementInstance* ri = cluster[currentIdx];
+        ri->prevCentroid = ri->centroid;
+        for (PrimInstance& prim : ri->prims) {
+          RtInstance* inst = prim.getInstance();
+          if (inst != nullptr) {
+            // prevObjectToWorld = current => zero motion; prev surface = current surface.
+            inst->reassignPreviousFrameState(inst->surface.objectToWorld, inst->getSurfaceIndex());
+          }
+        }
+        continue;
+      }
+
+      if (reEvaluatedIdx == currentIdx) {
+        continue;
+      }
+
+      // Same spatialMapHash => same prim layout, so prim i maps to prim i. Guard against structural
+      // mismatch.
+      std::vector<PrimInstance>& prims = cluster[currentIdx]->prims;
+      const std::vector<PrevPrimState>& reEvaluatedPrims = snapshot[reEvaluatedIdx];
+      const size_t primCount = std::min(prims.size(), reEvaluatedPrims.size());
+      for (size_t primIdx = 0; primIdx < primCount; ++primIdx) {
+        RtInstance* inst = prims[primIdx].getInstance();
+        const PrevPrimState& primState = reEvaluatedPrims[primIdx];
+        if (inst != nullptr && primState.isInstance) {
+          inst->reassignPreviousFrameState(primState.prevObjectToWorld, primState.prevSurfaceIndex);
+        }
+      }
+    }
+  }
+
+  void DrawCallTracker::repairClusteredInstanceHistory(uint32_t currentFrameId) {
+    ScopedCpuProfileZone();
+
+    // repairCluster scales cubically with cluster size, so skip clusters larger than this to
+    // bound the per-frame cost. A cap below 2 disables the repair pass entirely.
+    const uint32_t maxClusterSize = RtxOptions::maxInstanceHistoryRepairClusterSize();
+    if (maxClusterSize < 2) {
+      m_movedInstanceClusters.clear();
+      return;
+    }
+
+    const bool requireClusterChange = RtxOptions::repairInstanceMatchOnlyWhenClusterChanges();
+
+    for (auto& [spatialMapHash, bufferBuckets] : m_movedInstanceClusters) {
+      // Each source-buffer bucket is repaired independently -- instances only continue from a
+      // previous sharing the same mesh and source vertex buffer.
+      for (auto& [srcVtxBuffer, movedCluster] : bufferBuckets) {
+        // Need at least 2 instances for a mix-up to be possible.
+        if (movedCluster.size() < 2) {
+          continue;
+        }
+
+        // Optionally restrict repair to clusters that have been altered since last frame. A cluster is considered altered if
+        // either the instance count differs from last frame, or the count matches but an instance
+        // was destroyed this frame (a destroy masked by an add).
+        if (requireClusterChange) {
+          auto clusterStatsIter =
+              m_instanceClusterBucketStats.find(computeInstanceClusterBucketKey(spatialMapHash, srcVtxBuffer));
+          if (clusterStatsIter != m_instanceClusterBucketStats.end()) {
+            const InstanceClusterBucketStats& stats = clusterStatsIter->second;
+            const bool clusterAltered = stats.currentCount != stats.previousCount ||
+              stats.instanceDestroyedCurrentFrame;
+            if (!clusterAltered) {
+              continue;
+            }
+          } 
+        }
+
+        std::vector<ReplacementInstance*> cluster;
+        cluster.reserve(movedCluster.size());
+        for (ReplacementInstance* ri : movedCluster) {
+          // Skip prim-less instances.
+          if (ri->prims.empty()) {
+            continue;
+          }
+          if (std::find(cluster.begin(), cluster.end(), ri) == cluster.end()) {
+            cluster.push_back(ri);
+            if (cluster.size() > maxClusterSize)
+              break;
+          }
+        }
+
+        // Repair clusters of 2+ instances, up to the configured size cap.
+        if (cluster.size() >= 2 && cluster.size() <= maxClusterSize) {
+          repairCluster(cluster, currentFrameId);
+        }
+      }
+    }
+    m_movedInstanceClusters.clear();
   }
 
 }  // namespace dxvk

@@ -3,7 +3,7 @@
 # that are not managed by the version control system (external/)
 # and third-party submodules (submodules/).
 #
-# NOTE: NVAPI, Reflex, Aftermath, DLSS, DLFG, NRD, NRC and XeSS are configured
+# NOTE: NVAPI, Reflex, DLSS, DLFG, NRD, NRC and XeSS are configured
 # directly in the root meson.build, as they carry Windows-on-Arm (dxvk_is_woa)
 # specific handling that selects between x64 and arm64 binaries.
 
@@ -120,9 +120,15 @@ usd_include_paths = [nv_usd_include_path]
 # ============================================================================
 # RTX IO
 # ============================================================================
-# rtxio_bin_path / rtxio_lib / rtxio_include_path are configured in the root meson.build
-# (they carry Windows-on-Arm specific handling); we only expose the dependency object here.
 if enable_rtxio == true
+  rtxio_platform = dxvk_is_woa ? 'arm64' : 'x64'
+  rtxio_bin_path = join_paths(global_src_root_norm, 'external/rtxio/bin/' + rtxio_platform)
+  rtxio_lib = dxvk_compiler.find_library('rtxio', dirs : join_paths(global_src_root_norm, 'external/rtxio/lib/' + rtxio_platform))
+  rtxio_include_path = include_directories('../external/rtxio/include')
+
+  external_dll_paths += rtxio_bin_path
+  dxvk_extradep += rtxio_lib
+
   rtxio_dep = declare_dependency(
     dependencies : [ rtxio_lib ],
     include_directories : rtxio_include_path
@@ -133,3 +139,94 @@ endif
 # Materials and Shaders
 # ============================================================================
 mdl_include_dir = include_directories('../external/omni_core_materials')
+
+# ============================================================================
+# Aftermath
+# ============================================================================
+aftermath_platform = dxvk_is_woa ? 'arm64' : 'x64'
+aftermath_lib_path = join_paths(global_src_root_norm, 'external/aftermath/lib/' + aftermath_platform)
+external_dll_paths += aftermath_lib_path
+aftermath_lib = dxvk_compiler.find_library('GFSDK_Aftermath_Lib.' + aftermath_platform, dirs : aftermath_lib_path)
+aftermath_include_path = include_directories('../external/aftermath/include')
+aftermath_binary = join_paths(aftermath_lib_path, 'GFSDK_Aftermath_Lib.' + aftermath_platform + '.dll')
+
+aftermath_dep = declare_dependency(
+  dependencies : [ aftermath_lib ],
+  include_directories : aftermath_include_path
+)
+
+# ============================================================================
+# DLSS SDK
+# ============================================================================
+dlss_root_path = 'submodules/dlss'
+if dxvk_is_woa
+  dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_aarch64/')
+  dlss_bin_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_aarch64/rel/')
+else
+  dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_x86_64/x64/')
+  dlss_bin_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_x86_64/rel/')
+endif
+
+external_dll_paths += dlss_lib_path
+
+dlss_include_dir = include_directories(join_paths('..', dlss_root_path, 'include'))
+dlss_include_dirs = [ dlss_include_dir ]
+
+dlfg_root_path = 'external/ngx_sdk_dlfg'
+dlfg_bin_path = join_paths(global_src_root_norm, dlfg_root_path, 'lib', dxvk_is_woa ? 'Windows_aarch64' : 'Windows_x86_64', 'rel')
+external_dll_paths += dlfg_bin_path
+
+dlnr_root_path = 'external/ngx_sdk_dlnr'
+dlnr_bin_path = join_paths(global_src_root_norm, dlnr_root_path, 'lib', dxvk_is_woa ? 'Windows_aarch64' : 'Windows_x86_64', 'rel')
+external_dll_paths += dlnr_bin_path
+dlnr_include_dir = include_directories(join_paths('..', dlnr_root_path, 'include'))
+dlss_include_dirs += dlnr_include_dir
+
+cc = meson.get_compiler('c')
+dlss_lib_name = 'nvsdk_ngx_d'
+if get_option('buildtype') == 'debug'
+  dlss_lib_name = 'nvsdk_ngx_d_dbg'
+endif
+dlss_lib = cc.find_library(dlss_lib_name, dirs : dlss_lib_path)
+dlss_dep = declare_dependency(
+  dependencies : [ dlss_lib ],
+  include_directories : dlss_include_dirs
+)
+
+# ============================================================================
+# NVAPI
+# ============================================================================
+nvapi_include_paths = include_directories('../submodules/nvapi')
+
+if dxvk_is_woa
+  nvapi_lib_path = join_paths(global_src_root_norm, 'submodules/nvapi/aarch64')
+  nvapi_lib = dxvk_compiler.find_library('nvapia64', dirs : nvapi_lib_path)
+else
+  nvapi_lib_path = join_paths(global_src_root_norm, 'submodules/nvapi/amd64')
+  nvapi_lib = dxvk_compiler.find_library('nvapi64', dirs : nvapi_lib_path)
+endif
+
+nvapi_dep = declare_dependency(
+  dependencies : [ nvapi_lib ],
+  include_directories : nvapi_include_paths
+)
+
+# ============================================================================
+# xz-utils (liblzma)
+# ============================================================================
+# Prebuilt static liblzma is located in external/xz-utils/ (downloaded via packman).
+
+if dxvk_is_woa_ec
+  lzma_platform = 'arm64ec'
+elif dxvk_is_woa
+  lzma_platform = 'arm64'
+else
+  lzma_platform = 'x64'
+endif
+
+lzma_lib = dxvk_compiler.find_library('lzma', dirs : join_paths(global_src_root_norm, 'external/xz-utils/lib/' + lzma_platform), static : true)
+
+lzma_dep = declare_dependency(
+  dependencies : [ lzma_lib ],
+  include_directories : include_directories('../external/xz-utils/include')
+)

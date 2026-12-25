@@ -1,3 +1,24 @@
+/*
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
 #pragma once
 
 #include <cstdint>
@@ -61,7 +82,7 @@ namespace dxvk {
     }
     
     // note: always submits to present queue
-    void submit();
+    VkResult submit();
 
     template<DxvkAccess Access>
     void trackResource(Rc<DxvkResource> rc) {
@@ -216,7 +237,12 @@ namespace dxvk {
                        presentMetering);
     void runPresentThread();
     void runPacerThread();
-    void createBackbuffers();
+    VkResult createBackbuffers();
+    // Returns false when the submission fails. See handleQueueFailure() for what a failure does.
+    bool submitCommandList(DxvkDLFGCommandList* commandList);
+    // Disables DLFG and stores the error as the present status, so frames are dropped and the CS thread
+    // is not handed semaphores that a failed submission never signals.
+    void handleQueueFailure(VkResult result);
     
     Rc<RtxSemaphore> m_dlfgPacerSemaphore = nullptr;
     uint64_t m_dlfgPacerSemaphoreValue = 0;
@@ -248,12 +274,16 @@ namespace dxvk {
     explicit DxvkDLFG(DxvkDevice* device);
     virtual void onDestroy();
 
+    static void onPresetChanged(DxvkDevice* device);
+    static const char* getPresetName();
+    static void requestPreset(bool useLite);
+
     bool supportsDLFG();
     const std::string& getDLFGNotSupportedReason();
     
     void setDisplaySize(uint2 displaySize);
 
-    void dispatch(Rc<DxvkContext> ctx,
+    bool dispatch(Rc<DxvkContext> ctx,
                   DxvkDLFGCommandList* commandList,
                   const RtCamera& camera,
                   Rc<DxvkImageView> outputImage,                       // VK_IMAGE_LAYOUT_GENERAL
@@ -276,11 +306,18 @@ namespace dxvk {
       return m_queryPoolDLFG;
     }
 
-    bool hasDLFGFailed() const {
-      return m_hasDLFGFailed;
-    }
+    bool hasDLFGFailed() const;
+    // The swapchain replaces the DLFG presenter on its next present.
+    // Tells the user the first time, and again only after a preset change has retried frame generation.
+    void markDLFGFailed();
 
     bool supportsPresentMetering() const;
+
+    RTX_OPTION("rtx.dlfg", bool, useFirstHitMotionAndDepth, false,
+               "Gives frame generation the motion vector and depth of the first hit for pixels resolved by primary surface replacement (PSR).\n"
+               "Frame generation takes one vector and depth per pixel, and the PSR resolve leaves those of the last hit it reaches. For glass that is what is seen through the glass, or its reflection.\n"
+               "With this option the pixel keeps the motion and depth of the glass instead. The denoiser, ray reconstruction and the other passes keep the PSR values.\n"
+               "Content that moves on its own behind glass or in a reflection is then not interpolated with its own motion.");
 
     // returns the maximum number of interpolated frames we can generate on the current system
     uint32_t getMaxSupportedInterpolatedFrameCount();
@@ -293,6 +330,10 @@ namespace dxvk {
     RTX_OPTION_ARGS("rtx.dlfg", uint32_t, maxInterpolatedFrames, 2, "For DLSS 4.5 frame generation, controls the number of interpolated frames for each rendered frame. Ignored for DLSS 3.0.",
                     args.minValue = 1, args.maxValue = 6,
                     args.flags = RtxOptionFlags::UserSetting);
+    RTX_OPTION_ARGS("rtx.dlfg", bool, litePreset, false, "Selects the DLSS Frame Generation preset. True: Preset C (lightweight model). False: Preset A (standard model). Switching recreates Frame Generation without restarting.",
+                    args.environment = "RTX_DLFG_LITE_PRESET",
+                    args.flags = RtxOptionFlags::UserSetting,
+                    args.onChangeCallback = &onPresetChanged);
     RTX_OPTION("rtx.dlfg", bool, enablePresentMetering, true, "Use hardware present metering for DLSS 4.0 frame generation instead of CPU pacing.");
 
   private:

@@ -60,6 +60,10 @@ struct InterleaveGeometryArgs {
   uint32_t color0Stride;
   uint32_t color0Format;
 
+  // Packed like texcoord1 above for the same push-constant budget.
+  uint32_t texcoordBoundsOffset;
+  uint32_t texcoordBoundsStrideFormat; // (format << 16) | stride; 0 = absent
+
   uint32_t minVertexIndex;
   uint32_t outputStride;
   uint32_t vertexCount;
@@ -100,8 +104,8 @@ struct InterleaveGeometryArgs {
   // hasBoneWeights packed into `flags` bit 6.
   uint32_t boneWeightOffset;   // in uint32s
   uint32_t boneWeightStride;   // in uint32s (vertex stride / 4)
-  uint32_t boneIndexComponentCount; // 4 for RGBA8_UINT, else 1
-  uint32_t boneIndexOffsetUints;    // byte offset of BLENDINDICES within vertex, in uint32s
+  // Note: RasterGeometry::boneIndexComponentCount is not passed on, as the shader never read it.
+  uint32_t boneIndexOffsetUints;   // byte offset of BLENDINDICES within vertex, in uint32s
 
   // NV-DXVK: TF2 worldspace VGUI vertex stream — TEXCOORD3 (semantic name
   // per D3D11 input layout, an int4). Carries packed glyph/style/image
@@ -129,6 +133,10 @@ struct InterleaveGeometryArgs {
   // otherwise the base is cb.boneIndexBase (the legacy CPU/FirstElem path).
   uint32_t boneBaseByteOffset;
 };
+
+#ifdef __cplusplus
+static_assert(sizeof(InterleaveGeometryArgs) <= 128, "InterleaveGeometryArgs must fit in MaxPushConstantSize.");
+#endif
 
 // NV-DXVK: bit positions for InterleaveGeometryArgs::flags. Defined as
 // macros so both slang and C++ pick them up identically. See the field's
@@ -179,3 +187,4 @@ struct InterleaveGeometryArgs {
 // NV-DXVK: per-instance bone-base buffer (the COLOR1/I R16G16B16A16_UINT stream).
 // Bound only when the draw has a per-instance COLOR1 base; placeholder otherwise.
 #define INTERLEAVE_GEOMETRY_BINDING_BONE_BASE        1181
+#define INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT 1182

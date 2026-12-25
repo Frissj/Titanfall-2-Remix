@@ -23,6 +23,10 @@
 #include "dxvk_queue.h"
 #include "dxvk_scoped_annotation.h"
 
+// NV-DXVK start: Nsight Graphics capture
+#include "rtx_render/rtx_nsight_capture.h"
+// NV-DXVK end
+
 #include "NvLowLatencyVk.h"
 #include "GFSDK_Aftermath_GpuCrashDump.h"
 
@@ -30,6 +34,7 @@
 // NV-DXVK start: Shared crash-report exit code / dialog helpers
 #include "../util/util_crash_report.h"
 #include "rtx_render/rtx_bridge_message_channel.h"
+#include "dxvk_memory_diagnostics.h"
 // NV-DXVK end
 #include "../util/util_sentry.h"
 
@@ -137,6 +142,10 @@ namespace dxvk {
 
   // NV-DXVK start: GPU crash diagnostics
   void DxvkSubmissionQueue::onGpuCrash(const char* reason) {
+    // Classify memory pressure as of detection, before the diagnostics and Aftermath wait below.
+    // Every thread captures before it can return, so a second thread cannot reach handleDeviceLost() before the result exists.
+    m_gpuCrashMemorySnapshot.capture(DxvkMemoryDiagnostics::nowMs());
+
     if (m_gpuCrashHandled.exchange(true)) {
       return;
     }
@@ -277,6 +286,13 @@ namespace dxvk {
 
             Sleep(presentThrottleDelay);
           }
+
+          // NV-DXVK start: Nsight Graphics capture
+          if (status == VK_SUCCESS) {
+            NsightGraphicsCapture::signalFrameBoundary(m_device->queues().graphics.queueHandle);
+            NsightGraphicsCapture::processPendingCaptureRequest();
+          }
+          // NV-DXVK end
         }
       } else {
         // Don't submit anything after device loss
@@ -302,16 +318,10 @@ namespace dxvk {
         Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
         m_lastError = status;
 
-        // NV-DXVK start: GPU crash diagnostics and handling on device loss
-        // Aftermath only produces a GPU crash dump for device loss. Other
-        // submission failures retain their existing handling without a stall.
-        if (status == VK_ERROR_DEVICE_LOST) {
-          onGpuCrash("queue submission");
-          handleDeviceLost();
-        } else {
-          waitForAftermathDump();
-          m_device->waitForIdle();
-        }
+        // NV-DXVK start: GPU crash diagnostics and handling on any submission failure
+        // A dropped command list never signals its fence or semaphores, so later waits on them would hang.
+        onGpuCrash("queue submission");
+        handleDeviceLost();
         // NV-DXVK end
       }
 
@@ -403,13 +413,10 @@ namespace dxvk {
         Logger::err(str::format("DxvkSubmissionQueue: Failed to sync fence: ", status));
         m_lastError = status;
 
-        // NV-DXVK start: GPU crash diagnostics and handling on device loss
-        if (status == VK_ERROR_DEVICE_LOST) {
-          onGpuCrash("fence synchronization");
-          handleDeviceLost();
-        } else {
-          m_device->waitForIdle();
-        }
+        // NV-DXVK start: GPU crash diagnostics and handling on any fence wait failure
+        // The command list's completion is unknown, so its resources cannot be released safely.
+        onGpuCrash("fence synchronization");
+        handleDeviceLost();
         // NV-DXVK end
       }
 
@@ -423,16 +430,18 @@ namespace dxvk {
       // order to reduce delays as much as possible.
       entry.submit.cmdList->notifyObjects();
 
+      // NV-DXVK start: Recycle the command list before waking finish waiters
+      // A zero pending count promises that command-list references have been released.
+      entry.submit.cmdList->reset();
+      m_device->recycleCommandList(entry.submit.cmdList);
+
       lock.lock();
       m_pending -= 1;
 
       m_finishQueue.pop();
       m_finishCond.notify_all();
       lock.unlock();
-
-      // Free the command list and associated objects now
-      entry.submit.cmdList->reset();
-      m_device->recycleCommandList(entry.submit.cmdList);
+      // NV-DXVK end
 
       m_gpuReap += std::chrono::duration_cast<std::chrono::microseconds>(
         dxvk::high_resolution_clock::now() - tReap0).count();
@@ -466,7 +475,7 @@ namespace dxvk {
   }
 
   void DxvkSubmissionQueue::handleDeviceLost() {
-    // Both the submit and finish threads can observe device loss; ensure only the first one performs
+    // Both the submit and finish threads can observe a fatal queue error. Only the first one performs
     // crash handling. Any other thread blocks here until the process is terminated below.
     static std::atomic<bool> s_handlingDeviceLoss(false);
     if (s_handlingDeviceLoss.exchange(true)) {
@@ -479,16 +488,30 @@ namespace dxvk {
     // prepare the crash dialog window before the slow Sentry capture/upload below.
     BridgeMessageChannel::get().send(kGpuCrashNotifyMsgName, 0, 0);
 
+    // onGpuCrash() has already captured the snapshot on every path, so this capture only covers a path that skips it.
+    // The one result drives the log, the Sentry tag, the dialog and the exit code.
+    m_gpuCrashMemorySnapshot.capture(DxvkMemoryDiagnostics::nowMs());
+    const bool memoryExhausted = m_gpuCrashMemorySnapshot.videoMemoryExhausted();
+
+    // Record the memory state in the log and in the crash report.
+    const std::string memoryReport = m_device->getCommon()->memoryManager().formatMemoryReport();
+    Logger::err(str::format("Memory state at the GPU crash", memoryExhausted ? ", shortly after video memory ran out" : "", ":\n", memoryReport));
+    DxvkMemoryDiagnostics::get().publishToCrashReporting(memoryReport);
+    sentry::setTag("memory_vram_exhausted_recent", memoryExhausted ? "true" : "false");
+
     waitForAftermathDump();
     // Capture/upload the GPU crash (no-op if Sentry is inactive) before tearing down.
-    sentry::processPendingGpuCrashReports();
-    Logger::err("DxvkSubmissionQueue: Exiting after GPU device loss");
+    sentry::processPendingGpuCrashReports(memoryExhausted);
+    Logger::err(m_lastError == VK_ERROR_DEVICE_LOST
+      ? "DxvkSubmissionQueue: Exiting after GPU device loss"
+      : "DxvkSubmissionQueue: Exiting after a fatal GPU queue error");
     // Signal the GPU-crash exit code so the bridge can distinguish this from a CPU crash.
+    // A second GPU-crash exit code tells the bridge that video memory ran out shortly before the crash.
     // sentry::shutdown() is intentionally omitted here: sentry_close() blocks for several seconds
     // waiting for a network flush, but at this point crash data is already captured and cached
     // locally — the bridge client will trigger upload after the user grants consent. The
     // out-of-process crashpad_handler.exe handles any remaining cleanup independently.
-    env::killProcess(kRemixGpuCrashExitCode);
+    env::killProcess(memoryExhausted ? kRemixGpuCrashAfterMemoryExhaustedExitCode : kRemixGpuCrashExitCode);
   }
   // NV-DXVK end
 }

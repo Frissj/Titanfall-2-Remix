@@ -83,9 +83,16 @@ initialiazation, resource registration (meshes, materials, lights), and submitti
     That way, the target app is compatible only with specific versions of Remix Renderer binaries (`d3d9.dll`). 
     
     * The Renderer binaries loosely follows the [Semantic Versioning](https://semver.org/), with the main difference on the development `0.y.z` versions:
-    `0.a.b` and `0.c.d` are not compatible if `a != c`.
+    an app built against `0.a.b` is compatible only with `0.a.d` binaries, whatever the patch versions.
+    A binary older than the app writes only the functions it knows and ignores the newer struct fields.
+    So that the newer functions stay null, zero-initialize `remixapi_Interface` before calling `remixapi_InitializeLibrary`, and check them for null before calling them.
+    `remixapi_lib_loadRemixDllAndInitialize` already zero-initializes it.
 
     * If a target app is not compatible with a given Remix Renderer binaries, initialization will return `REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION` error code.
+
+    * Initialization writes only the part of `remixapi_Interface` that the target app's version knows.
+
+    * The version in `remixapi_InitializeLibraryInfo` is process-global, so the most recent initialization wins.
 
     </details>
 
@@ -98,14 +105,34 @@ initialiazation, resource registration (meshes, materials, lights), and submitti
 
 ### Resources
 
-The main resource types in the Remix API are: mesh, material, light.
+The main resource types in the Remix API are: texture, mesh, material, light.
 Each needs to be registered to be used in the rendering of a frame.
 
+Texture:
+* To register, call `remixapi_Interface::CreateTextureFromFile` with the path of an image file. It returns a `remixapi_TextureHandle`.
+* Material texture fields and `remixapi_LightInfoDomeEXT::colorTexture` take these handles, so create a texture before the material or light that uses it
+* The handle is the file's asset hash, so every call with the same path string returns the same handle. A path spelled differently, such as `.\tile.dds` instead of `tile.dds`, can return a different handle.
+* `remixapi_Interface::CreateTextureFromFile` fails if the file is missing or the GPU cannot sample its format
+* Calling it again after the file changed on disk reloads the texture under the same handle. Materials and lights look up the handle when they are created or updated.
+* `remixapi_Interface::CreateTextureFromMemory` creates a texture from pixels in memory, and returns `remixapi_TextureFromMemoryInfo::hash` as its handle. `rowPitch` is the number of bytes from the start of one row of `pixelData` to the start of the next. Zero means rows without padding. Remix copies the pixels before the call returns. Each `remixapi_ImageFormat` value equals the matching `VkFormat` value.
+* By default, Remix generates all mip levels. Set `REMIXAPI_TEXTURE_FROM_MEMORY_BIT_NO_MIPMAPS` in `remixapi_TextureFromMemoryInfo::flags` to create only the base level. Normal map conversion still applies.
+* `remixapi_TextureFromMemoryInfo::purpose` sets how the texture is processed. The mips of a `REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP` texture keep the highest value of each 2x2 block. `NORMAL_DX` and `NORMAL_OGL` normal maps are converted to the octahedral encoding, and must be `RGBA8_UNORM` or `RGBA8_SRGB`. A `NORMAL_OTH` normal map needs a format with red and green channels, so `R8_UNORM` and `R32_SFLOAT` are rejected.
+* `remixapi_Interface::CreateTextureFromMemory` fails for a zero hash, width or height, an undefined or unknown format, an unknown purpose, a nonzero `rowPitch` smaller than a row of pixels, and a size or mip count that the GPU does not support for the texture's format and usage. The format must support linear filtering. Mip generation also requires rendering to the format. For `HEIGHTMAP` mips, the GPU must support `samplerFilterMinmax` and max reduction for the format. Converted normal maps are checked as `R8G8_UNORM`.
+* Both create functions return handles from one value space. A call with a hash that is already a handle, such as the asset hash of a loaded file, replaces the texture under that handle.
+* Through the 32-bit Remix Bridge, every texture creation call with valid arguments returns success and its own handle, because the bridge does not wait for the runtime's result. Its other create calls work the same way. The bridge checks the arguments of `CreateTextureFromMemory` like the runtime does, except for the GPU's size limit and format support. Only the bridge server's log reports those failures.
+* To animate part of an atlas in place, call `remixapi_Interface::UpdateTextureFromMemory` with a `remixapi_TexturePatchInfo` whose `sType` is `REMIXAPI_STRUCT_TYPE_TEXTURE_PATCH_INFO`. Each `remixapi_TextureBatchEntry` names a memory texture and an array of `remixapi_TexturePatch` rectangles. Specify `dstX`, `dstY`, `width` and `height` in texels of mip level zero. Use the texture's original format. The same row pitch and pixel lifetime rules apply as for creation.
+* Entries and patches run in order, so later patches win where they overlap. After each entry, Remix regenerates mips over the bounding rectangle of the applied patches using the original reduction mode, including MAX for heightmaps. Single-level textures stay single-level. An update changes the image that existing materials and lights use and adds no reference to the handle.
+* An empty batch or entry, missing handle or data, zero extent, invalid format, short pitch, overflowing byte range or destination outside signed 32-bit coordinates rejects the whole call with `REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS`. The 32-bit bridge checks the batch before sending any parts.
+* If the native API cannot allocate a copy of the batch, it returns `REMIXAPI_ERROR_CODE_GENERAL_FAILURE` without queuing any updates. The 32-bit bridge does not wait for the server's result. If the server runs out of memory while assembling or copying a batch, it logs the failure and discards that batch.
+* Success means the batch was queued. Remix checks the current image on the render thread. It logs and skips entries for missing handles, streamed file textures and converted `NORMAL_DX` or `NORMAL_OGL` maps. Use `NORMAL_OTH` for normals already in octahedral encoding. A patch outside the image or with a mismatched format is skipped individually.
+* Each successful `remixapi_Interface::CreateTextureFromFile` or `remixapi_Interface::CreateTextureFromMemory` call needs one `remixapi_Interface::DestroyTexture` call. The texture is removed with the last one. Materials and lights that were created before keep their texture.
+
 Mesh:
-* To register, call `remixapi_Interface::CreateMesh`
+* To register, call `remixapi_Interface::CreateMesh`. It returns a handle that Remix generates, and ignores `remixapi_MeshInfo::hash`.
 * A mesh (`remixapi_MeshInfo`) consists of a set of surfaces (`remixapi_MeshInfoSurfaceTriangles`)
     * Each surface is a set of triangles, defined by vertex/index buffer
 * Each surface can reference a material (i.e. a mesh can consist of different materials)
+* A mesh needs at least one surface
 * *Note: at the time of writing, the structure of a Remix API vertex (`remixapi_HardcodedVertex`) is defined statically, without an option to define the element offsets and types (position, normal, etc). A subject to change.*
 
 Material:
@@ -123,6 +150,10 @@ Light:
     * `remixapi_LightInfoCylinderEXT` -- cylinder
     * `remixapi_LightInfoDistantEXT` -- distant (sun)
     * `remixapi_LightInfoDomeEXT` - dome (sky)
+* Each frame, the dome lights passed to `DrawLightInstance` and the instances with the `Sky` category are drawn into the sky as layers. A dome's `opacity` and `blendType` set how it is drawn over the layers behind it.
+  In a frame with any of them, they replace the sky that a Direct3D 9 game draws.
+    * Without `rtx.gpuResidentScene`, the layers are drawn in the order they were submitted.
+    * With `rtx.gpuResidentScene`, dome lights are drawn in the order they were submitted, and all `Sky` instances are drawn together right after the first dome. To cover the `Sky` instances with a dome, for example with clouds, submit that dome after the base dome.
 * `.hash` should be a unique ID, it is used to identify the light source between the current and previous frame for a more stable denoising / light sampling
 * Since lights are usually changing a lot (they move, their intensity varies, etc), to update a light with the new parameters, recreate it by calling `remixapi_Interface::DestroyLight` + `remixapi_Interface::CreateLight` but with the same `.hash` value as the old one
 
@@ -142,7 +173,9 @@ Push a camera, mesh instances and lights to define a scene for the *current* fra
 
 * Call `remixapi_Interface::Present` to render a frame and present to the window
 
-*Note: to set `rtx.conf` options at runtime, use `remixapi_Interface::SetConfigVariable`*
+Use `SetConfigVariable` to write an option and `GetConfigVariableResolved` (0.7.4) to read the value after layer blending. Check the getter pointer when loading an older runtime. The C++ getter returns `remix::Result<std::string>`. A write takes effect at the next option update, so an immediate read can still return the old value. The 32-bit bridge waits for reads and sends writes one way. See [Writing Option Values](RemixConfig.md#writing-option-values) and [Reading Option Values](RemixConfig.md#reading-option-values).
+
+*Note: to load a conf file as an option layer and blend it in at runtime, see [Runtime Control Through the Remix API](RemixConfig.md#runtime-control-through-the-remix-api).*
 
 *Note: [remixapi_example_c.c](/tests/rtx/apps/RemixAPI_C/remixapi_example_c.c) contains all the steps listed above, and should draw a triangle.*
 
@@ -176,9 +209,15 @@ to turn on/off the fallback light programmatically.
 
 Remix API is designed to be extensible and backward compatible.
 
-To add new struct types, add a type and corresponding entry to `remixapi_StructType` enum. Then follow the instructions in `src/dxvk/rtx_render/rtx_remix_specialization.inl`. Add handling code to the `src/dxvk/rtx_render/rtx_remix_api.cpp` to tie the API with an internal implementation. If a change is not compatible with previous versions, increase `REMIXAPI_VERSION_MAJOR`; or other macros, according to versioning.
+To add new struct types, add a type and corresponding entry to `remixapi_StructType` enum. Then follow the instructions in `src/dxvk/rtx_render/rtx_remix_specialization.inl`. Add handling code to the `src/dxvk/rtx_render/rtx_remix_api.cpp` to tie the API with an internal implementation.
 
-If adding a function, append the entry to `remixapi_Interface`, but specififcally at the end of that struct, to preserve the compatibility with previous versions.
+Every change to `public/include/remix/remix_c.h` follows these rules:
+* Every change to an interface pointer, struct field, sType, enum value or flag bit bumps `REMIXAPI_VERSION_PATCH`.
+* Interface pointers and struct fields are only appended, at the end of `remixapi_Interface` or of their struct. A zero-initialized new field must leave behavior unchanged.
+* An appended interface pointer also adds a branch to `remixapi_version::clientInterfaceSize` in `src/util/util_remix_api_version.h`.
+* The change gets an entry in [RemixApiChangelog.md](RemixApiChangelog.md).
+
+A change that cannot follow these rules is not compatible with previous versions. It increases `REMIXAPI_VERSION_MAJOR`, or `REMIXAPI_VERSION_MINOR` while the major version is 0.
 
 
 

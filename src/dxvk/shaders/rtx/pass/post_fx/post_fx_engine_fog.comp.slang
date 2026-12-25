@@ -43,7 +43,7 @@ void main(uint2 pixelPos : SV_DispatchThreadID)
 
   // What the 3D skybox's camera drew, and nothing at all, has that camera's fog, in a
   // dispatch of its own (rayDown.w = 1).
-  const bool sky = viewZ >= cb.rayRight.w || (SharedFlags.Load(int3(gbufferPos, 0)) & GEOMETRY_FLAGS_SKY_CAMERA) != 0;
+  const bool sky = viewZ >= cb.rayRight.w || GEOMETRY_FLAGS_IS_SKY_CAMERA(SharedFlags.Load(int3(gbufferPos, 0)));
   if (sky != (cb.rayDown.w > 0.0f))
   {
     return;

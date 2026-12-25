@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -24,6 +24,7 @@
 #include "rtx/utility/build_switches.h"
 #include "opaque_surface_material_blending.slangh"
 #include "rtx/concept/vgui/vgui_evaluator.slangh"
+#include "rtx/external/simplex_noise.slangh"
 
 // Opaque Surface Material Interaction Constants
 
@@ -59,23 +60,24 @@ float2 pomGetBoxSize(uint level, uint2 fullBoxSize)
   return 1.f / levelSize;
 }
 
-float pomGetBoxHeight(Texture2D texture, SamplerState sampler, float2 boxCenter, uint level) 
+float pomGetBoxHeight(Texture2D texture, SamplerState sampler, float2 boxCenter, uint level, float4 texcoordBounds)
 {
-  return texture.SampleLevel(sampler, boxCenter, level - cb.totalMipBias).r;
+  const float2 sampleCoord = wrapTextureCoordinateIfBounded(boxCenter, texcoordBounds);
+  return texture.SampleLevel(sampler, sampleCoord, level - cb.totalMipBias).r;
 }
 
-float4 pomGetPatchCorners(Texture2D texture, SamplerState sampler, float2 boxCenter, float2 boxStep, float height, uint level)
+float4 pomGetPatchCorners(Texture2D texture, SamplerState sampler, float2 boxCenter, float2 boxStep, float height, uint level, float4 texcoordBounds)
 {
   // Read the 3x3 patch around the current box
-  const float box00 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f, -1.f), level);
-  const float box01 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  0.f), level);
-  const float box02 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  1.f), level);
-  const float box10 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f, -1.f), level);
+  const float box00 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f, -1.f), level, texcoordBounds);
+  const float box01 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  0.f), level, texcoordBounds);
+  const float box02 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  1.f), level, texcoordBounds);
+  const float box10 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f, -1.f), level, texcoordBounds);
   // const float box11 = height;
-  const float box12 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f,  1.f), level);
-  const float box20 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f, -1.f), level);
-  const float box21 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  0.f), level);
-  const float box22 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  1.f), level);
+  const float box12 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f,  1.f), level, texcoordBounds);
+  const float box20 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f, -1.f), level, texcoordBounds);
+  const float box21 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  0.f), level, texcoordBounds);
+  const float box22 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  1.f), level, texcoordBounds);
 
   // Set each corner of the box to the min of the surrounding boxes.  This is needed because the mip values are maximum heights,
   // and we want each box to share corners.
@@ -97,7 +99,8 @@ float3 pomTraceRay(
   float2 textureGradientX,
   float2 textureGradientY,
   inout uint iterations,
-  float neutralHeight)
+  float neutralHeight,
+  float4 texcoordBounds)
 {
   // Potential future improvements for outwards rays:
   // 1) calculate starting height the same way the box intersection code does instead of just sampling at a pixel.
@@ -109,7 +112,7 @@ float3 pomTraceRay(
   const float2 ddx_tex = textureGradientX * fullBoxSize;
   const float2 ddy_tex = textureGradientY * fullBoxSize;
   const float dd_max_sq = max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex));
-  uint minMipLevel = max(0, min(numMipLevels, log2(sqrt(dd_max_sq)) + cb.totalMipBias));
+  uint minMipLevel = max(0, min(numMipLevels, 0.5f * log2(dd_max_sq) + cb.totalMipBias));
 
   origin.xy = origin.xy + (direction.xy * (1.f - neutralHeight)) / direction.z;
 
@@ -128,7 +131,7 @@ float3 pomTraceRay(
     iterations++;
     const float2 boxSize = pomGetBoxSize(level, fullBoxSize);
     const float2 boxCenter = pomGetBoxCorner(curPos.xy, boxSize) + 0.5f * boxSize;
-    const float height = pomGetBoxHeight(texture, sampler, boxCenter, level);
+    const float height = pomGetBoxHeight(texture, sampler, boxCenter, level, texcoordBounds);
     if (level != minMipLevel && curPos.z <=  height) {
       // For mip levels above the minimum, if the curPos is below the max height of the box, just descend a level.
       level = level - 1;
@@ -171,7 +174,7 @@ float3 pomTraceRay(
         const float3 boxEntrance = origin + max(0.0f, max(boxEntranceDist.x, boxEntranceDist.y)) * direction;
 
         const float2 forwardBoxStep = boxSize * forwardStep;
-        const float4 corners = pomGetPatchCorners(texture, sampler, boxCenter, forwardBoxStep, height, minMipLevel);
+        const float4 corners = pomGetPatchCorners(texture, sampler, boxCenter, forwardBoxStep, height, minMipLevel, texcoordBounds);
         iterations += 8; // 8 texture lookups for the patch corners, count it as 8 iterations.
 
         // Normalize the entrance and exit coords to a 0-1 space for lerping.
@@ -185,13 +188,14 @@ float3 pomTraceRay(
 
         // intersect the ray against that line segment. (2d line intersection works here)
         const float frac = (boxEntrance.z - entranceHeight) / ((exitHeight - entranceHeight) - (boxExit.z - boxEntrance.z));
-        const float3 interceptPos = boxEntrance + (boxExit - boxEntrance) * frac;
+        float3 interceptPos = boxEntrance + (boxExit - boxEntrance) * frac;
         
         if (entranceHeight > boxEntrance.z || (frac <= 1 && interceptPos.z <= height && frac >= 0)) {
           // `entranceHeight > boxEntrance.z` return if ray is already under the surface at the near side of the box.
           // `frac <= 1` reject all intersections past the far side of the box.
           // `interceptPos.z <= maxGeoHeight` reject intersections that happen above the highest point of the surface in the box.
           // `frac > 0` reject intersections that happened before the near side of the box.
+          interceptPos.xy = wrapTextureCoordinateIfBounded(interceptPos.xy, texcoordBounds);
           return interceptPos;
         }
         // didn't hit the virtual surface, move to next box
@@ -201,7 +205,9 @@ float3 pomTraceRay(
         // Hit the top of the box at the min mip level, but far enough away that the min mip level is > 0.
         // Use a very simple linear interpolation between prev cell height at entrance, and current cell height at exit to get a collision.
         const float frac = (curPos.z - prevHeight) / ((height - prevHeight) - (boxExit.z - curPos.z));
-        return curPos + (boxExit - curPos) * frac;
+        float3 minMipInterceptPos = curPos + (boxExit - curPos) * frac;
+        minMipInterceptPos.xy = wrapTextureCoordinateIfBounded(minMipInterceptPos.xy, texcoordBounds);
+        return minMipInterceptPos;
       }
       else if (level > minMipLevel)
       {
@@ -230,16 +236,31 @@ float3 pomTraceRay(
   if (curPos.z > 1)
   {
     float distToOne = (1.0f - origin.z) / direction.z;
-    return origin + distToOne * direction;
+    float3 exitPos = origin + distToOne * direction;
+    exitPos.xy = wrapTextureCoordinateIfBounded(exitPos.xy, texcoordBounds);
+    return exitPos;
   }
 
+  curPos.xy = wrapTextureCoordinateIfBounded(curPos.xy, texcoordBounds);
   return curPos;
 }
 
 
-float pomSampleHeight(uint16_t idx, uint16_t samplerIndex, float2 texcoord)
+float pomSampleHeight(uint16_t idx, uint16_t samplerIndex, float2 texcoord, float4 texcoordBounds)
 {
-  return 1.0f - textures[nonuniformEXT(uint(idx))].SampleLevel(samplers[nonuniformEXT(uint(samplerIndex))], texcoord, 0).r;
+  const float2 sampleCoord = wrapTextureCoordinateIfBounded(texcoord, texcoordBounds);
+  return 1.0f - textures[nonuniformEXT(uint(idx))].SampleLevel(samplers[nonuniformEXT(uint(samplerIndex))], sampleCoord, 0).r;
+}
+
+float pomGetTextureCoordinateDepthScale(float4 texcoordBounds)
+{
+  if (!textureCoordinateBoundsDefined(texcoordBounds))
+  {
+    return 1.0f;
+  }
+
+  const float2 boundsSize = abs(texcoordBounds.zw - texcoordBounds.xy);
+  return max(min(boundsSize.x, boundsSize.y), 1e-6f);
 }
 
 float2 pomGetStep(float3 direction, float layerSize, float totalHeight)
@@ -263,8 +284,9 @@ float3 pomCalculateTexcoord(
   float3 viewDir,
   inout uint iterations)
 {
-  float totalHeight = opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut;
-  float neutralHeight = opaqueSurfaceMaterial.displaceIn / totalHeight;
+  const float materialHeight = opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut;
+  const float totalHeight = materialHeight * pomGetTextureCoordinateDepthScale(surfaceInteraction.textureCoordinateBounds);
+  const float neutralHeight = opaqueSurfaceMaterial.displaceIn / materialHeight;
   // TODO if the ray origin is below the displaceOut height, bad results happen.
   // need to account for that case.
   float3 direction = -float3(viewDir.xy, viewDir.z / totalHeight);
@@ -276,7 +298,7 @@ float3 pomCalculateTexcoord(
     float2 currTexcoord = surfaceInteraction.textureCoordinates;
 
     currTexcoord = currTexcoord + (step * numLayers * (1.f - neutralHeight));
-    float currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord);
+    float currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord, surfaceInteraction.textureCoordinateBounds);
 
     // raymarch to find intersection
     float currDepth = 0.0f, prevHeight = 0.0f;
@@ -286,7 +308,7 @@ float3 pomCalculateTexcoord(
       iterations++;
       currTexcoord -= step;
       prevHeight = currHeight;
-      currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord);
+      currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord, surfaceInteraction.textureCoordinateBounds);
       currDepth += layerSize;
     }
 
@@ -294,7 +316,9 @@ float3 pomCalculateTexcoord(
     float depthNminus1 = prevHeight - currDepth + layerSize;
     float depthN  = currHeight - currDepth;
     float weight = saturate(depthN / (depthN - depthNminus1));
-    return float3(currTexcoord + lerp(0..xx, step, weight), currHeight);
+    const float2 pomTexcoord = currTexcoord + lerp(0..xx, step, weight);
+    const float2 wrappedPomTexcoord = wrapTextureCoordinateIfBounded(pomTexcoord, surfaceInteraction.textureCoordinateBounds);
+    return float3(wrappedPomTexcoord, currDepth - weight * layerSize);
   } else if (cb.pomMode == DisplacementMode::QuadtreePOM) {
 
     return pomTraceRay(
@@ -304,7 +328,8 @@ float3 pomCalculateTexcoord(
         direction,
         surfaceInteraction.textureGradientX,
         surfaceInteraction.textureGradientY,
-        iterations, neutralHeight);
+        iterations, neutralHeight,
+        surfaceInteraction.textureCoordinateBounds);
   }
   return float3(surfaceInteraction.textureCoordinates, 1.f);
 }
@@ -312,15 +337,16 @@ float3 pomCalculateTexcoord(
 float pomSampleVisibility(
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
   float2 texcoord,
-  float3 rayDirection)
+  float3 rayDirection,
+  float4 texcoordBounds = 0..xxxx)
 {
   // Don't actually care about neutral height here - this function just checks if a ray from a texcoord successfully exits
   // the geometry described by the heightmap.  Doesn't (currently) matter how high that geometry is relative to the original surface.
-  float totalHeight = opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut;
+  const float totalHeight = (opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut) * pomGetTextureCoordinateDepthScale(texcoordBounds);
   // NOTE: pomTraceRay could be used here, but testing found it was more expensive and had worse artifacts when
   // doing visibility testing.
   float2 currTexcoord = texcoord;
-  float currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord);
+  float currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord, texcoordBounds);
   float currDepth = currHeight;
   float numLayers = pomGetNumSamples(rayDirection);
   float layerSize = rcp(numLayers);
@@ -330,7 +356,7 @@ float pomSampleVisibility(
   while (currDepth > 0.0f)
   {
     currTexcoord += step;
-    currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord);
+    currHeight = pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex, currTexcoord, texcoordBounds);
     currDepth -= layerSize;
 
     if (currHeight < currDepth)
@@ -346,7 +372,8 @@ float opaqueSurfaceMaterialInteractionCalcHeightThroughput(
   MinimalSurfaceInteraction minimalSurfaceInteraction,
   vec3 rayDirection,
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
-  float2 texcoord)
+  float2 texcoord,
+  float4 texcoordBounds = 0..xxxx)
 {
   // rebuild tangent space
   const f16mat3 worldToTangent = f16mat3(
@@ -354,7 +381,7 @@ float opaqueSurfaceMaterialInteractionCalcHeightThroughput(
     minimalSurfaceInteraction.geometryBitangent,
     minimalSurfaceInteraction.geometryNormal);
   const vec3 lightDirTangentSpace = normalize(mul(worldToTangent, rayDirection));
-  return pomSampleVisibility(opaqueSurfaceMaterial, texcoord, lightDirTangentSpace);
+  return pomSampleVisibility(opaqueSurfaceMaterial, texcoord, lightDirTangentSpace, texcoordBounds);
 }
 #endif
 
@@ -444,8 +471,8 @@ void storeColorOverlayedWithTextureResolutionCheckersInDebugView(vec3 colorValue
 
 uint8_t calcMipLevelAccessedForSamplerFeedback(SurfaceInteraction surfaceInteraction)
 {
-  // assume fixed 4k size to report stable accessed mip for differently sized textures
-  const uint2 fullBoxSize = uint2(4096, 4096);
+  // assume a fixed reference size to report stable accessed mip for differently sized textures
+  const uint2 fullBoxSize = uint2(1u << SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2);
 
   vec2 ddx_tex = surfaceInteraction.textureGradientX * cb.upscaleFactor;
   vec2 ddy_tex = surfaceInteraction.textureGradientY * cb.upscaleFactor;
@@ -453,17 +480,19 @@ uint8_t calcMipLevelAccessedForSamplerFeedback(SurfaceInteraction surfaceInterac
   ddy_tex *= fullBoxSize;
   const float ddSq = max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex));
 
-  return uint8_t(clamp(log2(sqrt(ddSq)), 0, 255));
+  return uint8_t(clamp(0.5f * log2(ddSq), 0, 255));
 }
 
 void storeSamplerFeedback(uint32_t samplerFeedbackStamp, SurfaceInteraction surfaceInteraction)
 {
   if (samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID)
   {
-    uint32_t oldvalue;
-    InterlockedMin(
-      SamplerFeedbackBuffer[samplerFeedbackStamp],
-      uint32_t(calcMipLevelAccessedForSamplerFeedback(surfaceInteraction)),
+    // Counts the sample at its level. Levels past the last need only the smallest mip, so they count there.
+    uint32_t level = min(uint32_t(calcMipLevelAccessedForSamplerFeedback(surfaceInteraction)), uint32_t(SAMPLER_FEEDBACK_LEVEL_COUNT - 1));
+    uint32_t oldvalue = 0;
+    InterlockedAdd(
+      SamplerFeedbackBuffer[samplerFeedbackStamp * uint32_t(SAMPLER_FEEDBACK_LEVEL_COUNT) + level],
+      1u,
       oldvalue);
   }
 }
@@ -578,22 +607,13 @@ void overrideMaterialInteractionForEye(
   inout OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
   const OpaqueSurfaceMaterial            opaqueSurfaceMaterial,
   inout SurfaceInteraction               surfaceInteraction,
-  const Surface                          surface,
-  const vec3                          whitesAlbedo,
-  const f16mat3                          worldToTangent,
-  const MinimalRayInteraction            minimalRayInteraction,
+  const vec2                            irisParallaxOffset,
+  const bool                            irisVisible,
+  const float                           viewCosine,
+  const vec3                          whitesAlbedo
 )
 {
-  float2 uvIris = eyeCalcIrisUvParallaxed(
-    surfaceInteraction.textureCoordinates,
-    surface.eyeBasisU,
-    surface.eyeBasisV,
-    surfaceInteraction.geometryNormal,
-    worldToTangent,
-    minimalRayInteraction.viewDirection,
-    cb.eyeArgs.irisRadius,
-    cb.eyeArgs.irisDepth
-  );
+  float2 uvIris = eyeCalcIrisUvParallaxed(surfaceInteraction.textureCoordinates, irisParallaxOffset);
 
   bool    irisLoaded;
   vec4 irisSample;
@@ -621,6 +641,9 @@ void overrideMaterialInteractionForEye(
   // automatically do this conversion.
   // Todo: Disable this for when a sRGB texture is the source of the albedo.
   irisSample.rgb = gammaToLinear(irisSample.rgb);
+  // Where the view ray does not reach the iris through the cornea, the whites show.
+  irisSample.a = irisVisible ? irisSample.a : 0.f;
+  irisSample.rgb *= eyeCalcLimbalRing(uvIris, viewCosine);
 
   // blend between whites and iris
   vec3 eyeAlbedo = mix(
@@ -630,7 +653,7 @@ void overrideMaterialInteractionForEye(
   );
   // NOTE: eye redness can be added here, if a game can provide such data
 
-  const float eyeRoughness  = 0.f;
+  const float eyeRoughness  = cb.eyeArgs.roughness;
   const float eyeMetallic   = 0.f;
   const float eyeOpacity    = 1.f;
   const float eyeAnisotropy = 0.f;
@@ -641,7 +664,7 @@ void overrideMaterialInteractionForEye(
     opaqueSurfaceMaterialInteraction.anisotropicRoughness
   );
   opaqueSurfaceMaterialInteraction.albedo           = albedoToAdjustedAlbedo(eyeAlbedo, eyeMetallic, eyeOpacity);
-  opaqueSurfaceMaterialInteraction.baseReflectivity = calcBaseReflectivity(eyeAlbedo, eyeMetallic, eyeOpacity);
+  opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(cb.eyeArgs.baseReflectivity) * eyeOpacity;
   opaqueSurfaceMaterialInteraction.opacity          = eyeOpacity;
 
   opaqueSurfaceMaterialInteraction.emissiveRadiance =
@@ -727,8 +750,46 @@ void writeSceneDumpEntry(
 #endif
 }
 
+// rtx.enableAlphaBlendDissolve Helper Functions
+
+// Creates the random number generator of rtx.enableAlphaBlendDissolve. One blue-noise value per pixel and frame is shared by
+// every layer and pass at this dispatch index, so a surface, and every part of a replacement, fades as a whole.
+RNG createAlphaBlendDissolveRNG()
+{
+  return createRNGAnywhere(cb.frameIdx, 1033);
+}
+
+// Returns the noise that AlphaBlendDissolvePattern::SpatialNoise compares against the game's fade at a world space position.
+float calcAlphaBlendDissolveSpatialRampAlpha(vec3 position, inout RNG rng)
+{
+  // The noise is evaluated at the surface's world position, which every draw of a model shares. Object space does not: a
+  // skinned draw with a single bone has that bone folded into its instance transform while its other draws are skinned into
+  // world space, and a replacement has its own asset space. A model that moves in the world moves through the pattern.
+  const float spatialNoise = simplexNoise3D(position * cb.alphaBlendDissolvePatternSpatialScale) * float(0.5f) + float(0.5f);
+
+  // rtx.alphaBlendDissolvePatternNoiseScale adds scaled blue noise to the spatial noise, so a pixel is cut stochastically over a band
+  // of the noise instead of exactly at the fade. Renormalizing keeps the jittered noise in [0, 1], so the fade still sweeps all of it.
+  const float noiseScale = cb.alphaBlendDissolvePatternNoiseScale;
+  return (spatialNoise + noiseScale * getNextSampleBlueNoise(rng)) / (float(1.0f) + noiseScale);
+}
+
+// Returns whether rtx.alphaBlendDissolvePattern cuts a pixel whose coverage is the game's fade alone, as for
+// AlphaBlendDissolve::BlendedFade and AlphaBlendDissolve::TranslucentFade.
+bool isAlphaBlendDissolveFadeCut(float fade, vec3 position, inout RNG rng)
+{
+  if (cb.alphaBlendDissolvePattern == AlphaBlendDissolvePattern::SpatialNoise)
+  {
+    return !alphaTestPasses(uint(AlphaTestType::kLessOrEqual), calcAlphaBlendDissolveSpatialRampAlpha(position, rng), fade);
+  }
+
+  return !(fade > getNextSampleBlueNoise(rng));
+}
+
 // Opaque Surface Material Interaction Functions
 
+// Note: enablePom can be false for callers that do not need the parallax-displaced texture coordinates, such as visibility rays.
+// A constant false removes the POM code once the shader is optimized.
+//
 // NV-DXVK [Perf.Inline]: do not inline this into the resolve paths.
 //
 // This function is ~1600 lines and it is called from BOTH resolveVertex (the
@@ -791,11 +852,14 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // attribute "out-of-range" hits to the call site producing them — that
   // identifies the path bypassing the mapping (or proves it's the mapping
   // itself returning bad values). Site IDs documented at each caller.
-  uint inCovCallSiteId)
+  uint inCovCallSiteId,
+  bool enablePom = true)
 {
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction;
   // Note: need initialize the flags explicitely to get rid of garbage data.
   opaqueSurfaceMaterialInteraction.flags = 0;
+  // Set here because the additive, unlit sheet and VGUI surfaces below return early.
+  opaqueSurfaceMaterialInteraction.dlssControlMask = opaqueSurfaceMaterial.dlssControlMask;
 
   // NV-DXVK [Perf.MatLadder]: the rungs below return a partially-built
   // interaction. Zero the fields the callers read unconditionally so an early
@@ -852,7 +916,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     (cb.perfSkipThinFilm == 0) &&
 #endif
     ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_USE_THIN_FILM_LAYER) != 0);
-  const bool isHairCardMaterial = opaqueSurfaceMaterial.isHairCard != 0;
+  const bool isHairCardMaterial = (opaqueSurfaceMaterial.flags2 & OPAQUE_SURFACE_MATERIAL_FLAG2_IS_HAIR_CARD) != 0;
   const float materialLodBias = isHairCardMaterial ? cb.hairCardMipBias : 0.0f;
 
   opaqueSurfaceMaterialInteraction.flags |= thinFilmEnabled ? OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_USE_THIN_FILM_LAYER : 0;
@@ -866,21 +930,44 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 #if REMIX_ENABLE_PERF_LADDERS
       cb.perfSkipPom == 0 &&
 #endif
-      cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
+      enablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
   {
-    const mat3 worldToTexture = inverse(transpose(mat3(surfaceInteraction.rawTangent, surfaceInteraction.rawBitangent, surfaceInteraction.geometryNormal)));
+    // Note: The rows of the inverse of the matrix with columns T, B and N are these cross products divided by its determinant.
+    // The division is needed because normalize does not remove the sign of a negative determinant.
+    const vec3 bitangentCrossNormal = cross(surfaceInteraction.rawBitangent, surfaceInteraction.geometryNormal);
+    const vec3 normalCrossTangent = cross(surfaceInteraction.geometryNormal, surfaceInteraction.rawTangent);
+    const vec3 tangentCrossBitangent = cross(surfaceInteraction.rawTangent, surfaceInteraction.rawBitangent);
+    const float basisDeterminant = dot(surfaceInteraction.rawTangent, bitangentCrossNormal);
     // TextureGradient x might be along the same direction as the view ray?  make a debug view that shows the dot product between textureGradient.x and viewDirTangentSpace?
 
-    vec3 viewDirTextureSpace = normalize(mul(worldToTexture, minimalRayInteraction.viewDirection));
+    const vec3 viewDirection = minimalRayInteraction.viewDirection;
+    vec3 viewDirTextureSpace = normalize(
+      vec3(dot(bitangentCrossNormal, viewDirection), dot(normalCrossTangent, viewDirection), dot(tangentCrossBitangent, viewDirection)) /
+      basisDeterminant);
     // Note: -1.f * TextureGradientX has the same x,y direction as viewDirTextureSpace, but calculating the correct z value is non-obvious.
-    // Could potentially remove the need for the worldToTexture transform if a faster way to calculate that z value is found.
+    // Could potentially remove the need for the world to texture space transform if a faster way to calculate that z value is found.
     
     uint iterations = 0; // unused
-    const vec2 pomTextureCoordinates = pomCalculateTexcoord(
+    const float3 pomHit = pomCalculateTexcoord(
         opaqueSurfaceMaterial,
         surfaceInteraction,
         viewDirTextureSpace,
-        iterations).xy;
+        iterations);
+    const vec2 pomTextureCoordinates = pomHit.xy;
+
+    // Distance along the view ray from the low poly hit to the POM hit, for POM silhouettes behind translucency.
+    // The march passes the low poly hit at the height displaceIn / (displaceIn + displaceOut), in rawTangentScale world units.
+    // The quadtree returns the ray's height at its hit, the raymarch the depth below the top.
+    const float pomTotalHeight = opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut;
+    const float pomRayHeight = cb.pomMode == DisplacementMode::RaymarchPOM ? 1.0f - pomHit.z : pomHit.z;
+    // The height of the march changes at the inverse of the basis z rate and that differs from the cosine of geometryNormal when that normal is interpolated
+    const float pomHeightRate = dot(tangentCrossBitangent, viewDirection) / basisDeterminant;
+    // Texture coordinate bounds scale the height of the march, see pomCalculateTexcoord.
+    const float pomHeightScale =
+      surfaceInteraction.rawTangentScale * pomGetTextureCoordinateDepthScale(surfaceInteraction.textureCoordinateBounds);
+    surfaceInteraction.pomRayDistance = pomHeightRate > 0.01f ?
+      sanitize((opaqueSurfaceMaterial.displaceIn - pomRayHeight * pomTotalHeight) * pomHeightScale / pomHeightRate, 0.0f) :
+      0.0f;
 
     // WAR for REMIX-3709 - POM sometimes produces NaNs.
     surfaceInteraction.textureCoordinates = sanitize(pomTextureCoordinates, surfaceInteraction.textureCoordinates);
@@ -907,11 +994,18 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   vec4 metallicSample;
   vec4 emissiveColorSample;
 
+  // NV-DXVK start: Trace the camera image while preserving the raster fallback and authored masks.
+  const bool isRaytracedRenderTarget = cb.enableRaytracedRenderTarget &&
+    (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET);
+  const bool useCameraTexture = isRaytracedRenderTarget &&
+    (opaqueSurfaceMaterial.flags2 & OPAQUE_SURFACE_MATERIAL_FLAG2_ALBEDO_IS_RENDER_TARGET);
+  // NV-DXVK end
+
   // NV-DXVK [Perf.SubLadder]: drivesControlFlow=true. The opacity in this sample
   // decides continueResolving, so rtx.perfSkipMaterialTextures must NOT suppress
   // it - otherwise the probe changes how many resolve iterations run and stops
   // measuring texture cost. Every other read below is suppressible.
-  const bool albedoOpacityLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, albedoOpacitySample, materialLodBias, true);
+  const bool albedoOpacityLoaded = !useCameraTexture && surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, albedoOpacitySample, materialLodBias, true);
 
   if (isLayerBlend)
   {
@@ -947,6 +1041,10 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
     vec2 savedCoordinates = surfaceInteraction.textureCoordinates;
     surfaceInteraction.textureCoordinates = mul(xform, float4(surfaceInteraction.textureCoordinates, 0.f, 1.f)).xy;
+    if (textureCoordinateBoundsDefined(surfaceInteraction.textureCoordinateBounds))
+    {
+      surfaceInteraction.textureCoordinates = wrapTextureCoordinateToBounds(surfaceInteraction.textureCoordinates, surfaceInteraction.textureCoordinateBounds);
+    }
     secondNormalLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.normalTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, secondNormalSample, lodBias);
     surfaceInteraction.textureCoordinates = savedCoordinates;
   }
@@ -1074,7 +1172,9 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   }
   else
   {
-    emissiveColorLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.emissiveColorTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, emissiveColorSample, materialLodBias);
+    // Note: Surfaces without an emissive intensity do not read their emissive texture.
+    emissiveColorLoaded = opaqueSurfaceMaterial.emissiveIntensity != 0.0f
+      && surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.emissiveColorTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, emissiveColorSample, materialLodBias);
   }
   
   // NV-DXVK: TF2 aux textures.
@@ -1180,6 +1280,14 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   vec3 albedo = opaqueSurfaceMaterial.albedoOpacityConstant.rgb;
   float opacity = opaqueSurfaceMaterial.albedoOpacityConstant.a;
+  // NV-DXVK start: Raytraced camera material opacity.
+  float cameraOpacityMask = 1.0f;
+  if (isRaytracedRenderTarget)
+  {
+    // Authored coverage multiplies the game's animated fade after texture operations.
+    opacity = 1.0f;
+  }
+  // NV-DXVK end
   float emissiveBlendOverrideInfluence = float(1.0f);
   float thinFilmThickness = float(0.0f);
 
@@ -1280,6 +1388,13 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     {
       opacity = albedoOpacitySample.a;
       thinFilmThickness = float(0.0f);
+      // NV-DXVK start: Camera masks apply even when legacy blending is disabled.
+      if (isRaytracedRenderTarget)
+      {
+        cameraOpacityMask = opacity;
+        opacity = 1.0f;
+      }
+      // NV-DXVK end
     }
 
     // [CloudPremultProbe] Diagnostic - frame-aggregate, NO mouse aiming.
@@ -1731,6 +1846,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 #endif
 
   vec4 tFactor = unorm4x8ToFloat4x32(surface.tFactor).bgra;
+  bool isAlphaBlendDissolveCut = false;
+  // The material's own alpha, before texture stage operations, is the coverage that AlphaBlendDissolve::Fade and
+  // AlphaBlendDissolvePattern::SpatialNoise alpha test, and the alpha that AlphaBlendDissolve::BlendedFade blends by,
+  // unless the material ignores it.
+  const float alphaBlendDissolveMaterialAlpha = opacity;
 
   // WAR for REMIX-1573: texture ops for opacity should happen during baking and be skipped here for baked terrain,
   // but right now the opacity is not 1 in the baked texture where it is expected to be and thus texture ops
@@ -1760,14 +1880,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       albedo *= tFactor.rgb;
     }
 
-    // Fixed function texture stage setting (emissive)
-    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
-    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
-    chooseTextureOperationColor(emissiveColor, surface.textureColorOperation, textureArg1, textureArg2);
-    if (surface.isTextureFactorBlend) {
-      emissiveColor *= tFactor.rgb;
-    }
-    
     // Adjust opacity via texture operations.
     // Fixed function texture stage state for alpha channel
 
@@ -1776,15 +1888,119 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     chooseTextureArgument(textureAlphaArg2, surface.textureAlphaArg2Source, opacity, surfaceInteraction.vertexColor.a, tFactor.a, float(1.0f));
     chooseTextureOperationAlpha(opacity, surface.textureAlphaOperation, textureAlphaArg1, textureAlphaArg2);
     
-    // Ensure we perform these opacity calculations after the texture operations have been applied to abledo and alpha.
-    calcOpaqueSurfaceMaterialOpacity(
-      albedo, opacity, surface, opacity, emissiveBlendOverrideInfluence, cb.wboitEnabled);
+    // A dissolving surface keeps only the pixels that pass its dissolve test, see AlphaBlendDissolve.
+    const uint alphaBlendDissolve = surface.isFullyOpaque ? uint(AlphaBlendDissolve::None) : uint(surface.alphaBlendDissolve);
+    bool isOpacityResolved = false;
+
+    if (alphaBlendDissolve != uint(AlphaBlendDissolve::None))
+    {
+      // A material that ignores its alpha channel (OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL) dissolves by the game's fade alone.
+      const bool isAlphaChannelIgnored = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL) != 0;
+      const float materialAlpha = isAlphaChannelIgnored ? float(1.0f) : alphaBlendDissolveMaterialAlpha;
+      // The game's fade: the texture factor alpha of TextureFactorFade, or the vertex alpha.
+      const float fade = alphaBlendDissolve == uint(AlphaBlendDissolve::VertexAlpha) ? surfaceInteraction.vertexColor.a : tFactor.a;
+      const bool isTextureAlphaFaded = alphaBlendDissolve == uint(AlphaBlendDissolve::TextureAlphaTimesTextureFactor);
+      const bool isFade = alphaBlendDissolve == uint(AlphaBlendDissolve::Fade);
+      const bool isBlendedFade = alphaBlendDissolve == uint(AlphaBlendDissolve::BlendedFade);
+      const bool isSpatialNoise = cb.alphaBlendDissolvePattern == AlphaBlendDissolvePattern::SpatialNoise;
+
+      // Spatial noise keeps a pixel while its noise is at most the fade; blue noise keeps it while its coverage exceeds blue noise.
+      RNG rng = createAlphaBlendDissolveRNG();
+      if (isBlendedFade)
+      {
+          // A replacement that authors its own blending is cut by the game's fade alone. Its own alpha, alpha test and blending
+          // decide the opacity of the pixels it keeps.
+          isAlphaBlendDissolveCut = isAlphaBlendDissolveFadeCut(fade, surfaceInteraction.position, rng);
+      }
+      else if (isSpatialNoise)
+      {
+          const float rampAlpha = calcAlphaBlendDissolveSpatialRampAlpha(surfaceInteraction.position, rng);
+
+          // The surface keeps its coverage without the fade, which the noise already carries: the material's alpha for
+          // TextureAlphaTimesTextureFactor and Fade, and full coverage for TextureFactor and VertexAlpha, whose alpha is the fade alone.
+          // An alpha-tested surface keeps its cutout, and a game draw also cuts zero coverage, as calcOpaqueSurfaceMaterialOpacity does
+          // without blending. A game draw without an alpha test keeps its translucency as blue noise coverage, as the blue noise dissolve
+          // does, rather than turning opaque wherever its alpha is above zero. A replacement keeps only its own test.
+          // Materials that ignore their alpha channel and eyes (VertexAlpha) skip the alpha test, as they do without the spatial noise:
+          // their full coverage would otherwise fail a test such as kLessOrEqual and cut the whole surface regardless of the fade.
+          const float coverage = (isTextureAlphaFaded || isFade) ? materialAlpha : float(1.0f);
+          const bool hasAlphaTest = !isAlphaChannelIgnored && alphaBlendDissolve != uint(AlphaBlendDissolve::VertexAlpha) &&
+            uint(surface.alphaTestType) != uint(AlphaTestType::kAlways);
+          const bool isCoverageCut = hasAlphaTest
+            ? (!alphaTestPasses(uint(surface.alphaTestType), coverage, surface.alphaTestReferenceValue) || (!isFade && coverage <= float(0.0f)))
+            : (!isFade && !(coverage > getNextSampleBlueNoise(rng)));
+          isAlphaBlendDissolveCut = !alphaTestPasses(uint(AlphaTestType::kLessOrEqual), rampAlpha, fade) || isCoverageCut;
+      }
+      else
+      {
+          isAlphaBlendDissolveCut = !((isTextureAlphaFaded ? materialAlpha * fade : fade) > getNextSampleBlueNoise(rng));
+
+          // A replacement dissolved by the game's fade also keeps its own alpha test on its own alpha.
+          bool cutFromAuthoredAlphaTest = isFade && !isAlphaChannelIgnored && !alphaTestPasses(uint(surface.alphaTestType), alphaBlendDissolveMaterialAlpha, surface.alphaTestReferenceValue);
+          isAlphaBlendDissolveCut = isAlphaBlendDissolveCut || cutFromAuthoredAlphaTest;
+      }
+
+      // Spatial noise and fade dissolves decide the whole opacity, so kept pixels are fully opaque. A blue noise dissolve leaves the alpha
+      // test below to the game's coverage without its fade, which the noise already carries: the material's alpha for
+      // TextureAlphaTimesTextureFactor, and full coverage for TextureFactor, whose alpha is the fade alone. Testing the faded alpha
+      // would cut an alpha-tested surface whole as soon as the fade passes the test's reference.
+      // A fade blended dissolve decides only its cut pixels, which also lose their emissive blend. Its kept pixels blend below by the
+      // replacement's own alpha in place of the texture stage alpha, which carries the game's fade.
+      if (isBlendedFade)
+      {
+        isOpacityResolved = isAlphaBlendDissolveCut;
+        opacity = isAlphaBlendDissolveCut ? float(0.0f) : materialAlpha;
+        emissiveBlendOverrideInfluence = isAlphaBlendDissolveCut ? float(0.0f) : emissiveBlendOverrideInfluence;
+      }
+      else
+      {
+        isOpacityResolved = isSpatialNoise || isFade;
+        opacity = isOpacityResolved ? (isAlphaBlendDissolveCut ? float(0.0f) : float(1.0f))
+                                    : (alphaBlendDissolve == uint(AlphaBlendDissolve::TextureFactor) ? float(1.0f) : opacity);
+      }
+    }
+
+    if (!isOpacityResolved)
+    {
+      // Ensure we perform these opacity calculations after the texture operations have been applied to abledo and alpha.
+      // NV-DXVK start: Camera coverage must not use the placeholder texture's emissive approximation.
+      Surface opacitySurface = surface;
+      if (isRaytracedRenderTarget)
+      {
+        switch (uint(surface.blendType))
+        {
+        case uint(BlendType::kAlphaEmissive):
+        case uint(BlendType::kColor):
+        case uint(BlendType::kColorEmissive):
+        case uint(BlendType::kEmissive):
+          opacitySurface.blendType = uint8_t(BlendType::kAlpha);
+          break;
+        case uint(BlendType::kReverseAlphaEmissive):
+        case uint(BlendType::kReverseColor):
+        case uint(BlendType::kReverseColorEmissive):
+          opacitySurface.blendType = uint8_t(BlendType::kReverseAlpha);
+          break;
+        }
+      }
+      calcOpaqueSurfaceMaterialOpacity(
+        albedo, opacity, opacitySurface, opacity, emissiveBlendOverrideInfluence, cb.wboitEnabled);
+      // NV-DXVK end
+    }
   }
 
   if (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL)
   {
     opacity = 1.f;
+    // NV-DXVK start: Preserve the explicit alpha-channel override for camera masks.
+    cameraOpacityMask = 1.0f;
+    // NV-DXVK end
   }
+  // NV-DXVK start: Raytraced camera material opacity.
+  if (isRaytracedRenderTarget)
+  {
+    opacity = saturate(opacity * cameraOpacityMask * float(opaqueSurfaceMaterial.albedoOpacityConstant.a));
+  }
+  // NV-DXVK end
   
   // Gamma correct albedo input (be it from a constant or a texture).
   // NV-DXVK: if the albedo came from an sRGB-format texture the hardware
@@ -1935,7 +2151,25 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       tangentNormal = normalize(vec3(slope * cb.opaqueMaterialArgs.normalIntensity, 1.0f));
     }
     
-    const f16mat3 tangentToWorld = transpose(worldToTangent);
+    f16mat3 tangentToWorld = transpose(worldToTangent);
+
+    // View-model normal maps are applied in the view-model camera's world, where the tangents are not stretched.
+    // The result returns to the main camera's world as a normal does, by the inverse transpose.
+    if (surface.isViewModel)
+    {
+      const mat3 worldToViewModel = cb.viewModelArgs.worldToViewModel;
+      const vec3 viewModelNormal = normalize(mul(vec3(surfaceInteraction.geometryNormal), cb.viewModelArgs.viewModelToWorld));
+
+      // The tangent keeps its direction, and the bitangent is rebuilt perpendicular to it in the view-model camera's world.
+      const vec3 viewModelTangent = normalize(mul(worldToViewModel, vec3(surfaceInteraction.geometryTangent)));
+      const vec3 bitangentDirection = mul(worldToViewModel, vec3(surfaceInteraction.geometryBitangent));
+      const vec3 viewModelBitangent = cross(viewModelNormal, viewModelTangent);
+      const mat3 worldToViewModelTangent = mat3(
+        viewModelTangent,
+        viewModelBitangent * signNotZero(dot(viewModelBitangent, bitangentDirection)),
+        viewModelNormal);
+      tangentToWorld = f16mat3(mul(transpose(worldToViewModel), transpose(worldToViewModelTangent)));
+    }
 
     normal = normalize(mul(tangentToWorld, tangentNormal));
 
@@ -2085,7 +2319,34 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     opaqueSurfaceMaterialInteraction.isotropicRoughness,
     opaqueSurfaceMaterialInteraction.anisotropicRoughness);
 
-  opaqueSurfaceMaterialInteraction.emissiveRadiance = emissiveBlendOverrideInfluence * emissiveColor * opaqueSurfaceMaterial.emissiveIntensity;
+  // Note: Surfaces without an emissive intensity do not apply the texture stage operations of their emissive texture.
+  // NV-DXVK: the emissive colour was loaded near the top of this function and is linear already, see there.
+
+  vec3 emissiveRadiance = vec3(0.0f);
+
+  if (opaqueSurfaceMaterial.emissiveIntensity != 0.0)
+  {
+    // Fixed function texture stage setting (emissive)
+    vec3 textureArg1 = vec3(1.0);
+    vec3 textureArg2 = vec3(1.0);
+    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
+    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
+    chooseTextureOperationColor(emissiveColor, surface.textureColorOperation, textureArg1, textureArg2);
+    if (surface.isTextureFactorBlend) {
+      emissiveColor *= tFactor.rgb;
+    }
+
+    emissiveRadiance = emissiveBlendOverrideInfluence * emissiveColor * opaqueSurfaceMaterial.emissiveIntensity;
+  }
+
+  opaqueSurfaceMaterialInteraction.emissiveRadiance = emissiveRadiance;
+
+  // NV-DXVK start: Camera radiance is evaluated by ray continuation.
+  if (isRaytracedRenderTarget)
+  {
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = vec3(0.0f);
+  }
+  // NV-DXVK end
 
   // NV-DXVK [BakedAlbedoEmissive]: for surfaces whose final colour is
   // already baked into the texture by the original game pixel shader
@@ -2227,15 +2488,34 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // For an eye, load a secondary texture (iris) and blend on top of primary texture (whites)
   if (cb.eyeArgs.enableEyes && surface.isEye)
   {
+    const EyeData eye = eyes[surface.eyeDataIndex];
+    vec2 irisParallaxOffset;
+    const bool irisVisible = eyeCalcParallaxOffset(
+      eye.basisU, eye.basisV, eye.origin, surfaceInteraction.position,
+      minimalRayInteraction.viewDirection, cb.eyeArgs.irisRadius + 0.04, eye.correctionIndex, irisParallaxOffset);
+    float viewCosine = abs(dot(minimalRayInteraction.viewDirection, normalize(cross(eye.basisU, eye.basisV))));
+    if (eye.correctionIndex != 0)
+    {
+      // Without the view model correction, as in eyeCalcParallaxOffset.
+      const float3x3 toShading = cb.eyeArgs.corrections[eye.correctionIndex - 1].worldToShading;
+      viewCosine = abs(dot(normalize(mul(toShading, minimalRayInteraction.viewDirection)),
+        normalize(mul(toShading, cross(eye.basisU, eye.basisV)))));
+    }
     overrideMaterialInteractionForEye(
       opaqueSurfaceMaterialInteraction,
       opaqueSurfaceMaterial,
       surfaceInteraction,
-      surface,
-      albedo,
-      worldToTangent,
-      minimalRayInteraction
+      irisParallaxOffset,
+      irisVisible,
+      viewCosine,
+      albedo
     );
+  }
+
+  // The dissolve cut follows every material override, including eye shading, which makes eyes fully opaque.
+  if (isAlphaBlendDissolveCut)
+  {
+    opaqueSurfaceMaterialInteraction.opacity = float(0.0f);
   }
 
   // NV-DXVK [Coverage]: per-surface diff between the *final encoded albedo*
@@ -2588,6 +2868,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(Polymorp
   opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction.packedTransmittanceColor = polymorphicSurfaceMaterialInteraction.i32data0;
   opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction.packedSingleScatteringAlbedo = polymorphicSurfaceMaterialInteraction.i32data1;
 
+  opaqueSurfaceMaterialInteraction.dlssControlMask = polymorphicSurfaceMaterialInteraction.dlssControlMask;
   opaqueSurfaceMaterialInteraction.flags = polymorphicSurfaceMaterialInteraction.bdata0;
 
   return opaqueSurfaceMaterialInteraction;
@@ -2638,6 +2919,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   // We don't store this in the G-buffer
   opaqueSurfaceMaterialInteraction.normalDetail = float(0.0f);
+  opaqueSurfaceMaterialInteraction.dlssControlMask = float4x32ToUnorm4x8(1.0f.rrrr);
 
   // Note thin opaque properties are stored later into PolymorphicSurfaceMaterialInteraction
 
@@ -2695,37 +2977,57 @@ bool opaqueSurfaceMaterialInteractionCalcLobeProbability(
   // Note: Albedo and Base Reflectivity already have opacity baked into them which is why opacity does not need to be specified
   // in the albedo approximations below.
   const vec3 albedo = opaqueSurfaceMaterialInteraction.albedo;
-  const vec3 fresnel =
-    evalOpaqueSchlickFresnel(opaqueSurfaceMaterialInteraction.baseReflectivity, normalDotOutputDirection);
+  const vec3 specularAlbedo = saturate(evalSpecularSamplingAlbedoGGXSchlick(
+    opaqueSurfaceMaterialInteraction.baseReflectivity,
+    opaqueSurfaceMaterialInteraction.isotropicRoughness,
+    normalDotOutputDirection));
+  // The diffuse factor uses the estimate that reduces the bias at low base reflectivity,
+  // so that a grazing view does not zero the weight of a diffuse lobe that still contributes.
+  const vec3 diffuseAlbedoFactor = vec3(1.0f) - saturate(evalSpecularAlbedoGGXSchlick(
+    opaqueSurfaceMaterialInteraction.baseReflectivity,
+    opaqueSurfaceMaterialInteraction.isotropicRoughness,
+    normalDotOutputDirection));
 
-  // Note: I think these should be using a preintegrated albedo calculation (e.g. the EnvBRDF approximation for specular
-  // albedo), but I am not 100% sure if that is the intended "ideal" quantity to be using for a lobe's weight (when only the outgoing
-  // view direction is known, not the yet to be sampled input direction). For now, just using simplified albedo approximations as these
-  // at least directly cancel with terms in the BRDF which should help reduce variance a little.
+  // Integrated specular albedo captures the roughness-dependent energy split before an input direction is sampled.
   // Note: Perceptual luminance also used to reduce tristimulus color to a single probability value to hopefully look better to
   // the human eye than a simple average. This is done at the very end of calculations so that interactions between colors take
   // effect rather than being reduced to a single value too soon.
-  const float diffuseReflectionAlbedoApprox = calcBt709Luminance((vec3(1.0f) - fresnel) * albedo);
-  const float specularReflectionAlbedoApprox = calcBt709Luminance(fresnel);
+  const float diffuseReflectionAlbedoApprox = calcBt709Luminance(diffuseAlbedoFactor * albedo);
+  const float specularReflectionAlbedoApprox = calcBt709Luminance(specularAlbedo);
   const float opacityTransmissionAlbedoApprox = 1.0f - opaqueSurfaceMaterialInteraction.opacity;
-  const float diffuseTransmissionAlbedoApprox = calcBt709Luminance(vec3(1.0f) - fresnel);
+  float diffuseTransmissionAlbedoApprox = 0.0f;
+  if (isThinOpaqueSubsurface)
+  {
+    const SubsurfaceMaterial subsurfaceMaterial =
+      subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
+    diffuseTransmissionAlbedoApprox =
+      calcBt709Luminance(diffuseAlbedoFactor * subsurfaceMaterial.singleScatteringAlbedo);
+  }
 
   // Calculate lobe probabilities
 
   diffuseReflectionProbability = diffuseReflectionAlbedoApprox;
   specularReflectionProbability = specularReflectionAlbedoApprox;
   opacityTransmissionProbability = opacityTransmissionAlbedoApprox;
-  diffuseTransmissionProbability = isThinOpaqueSubsurface ? diffuseTransmissionAlbedoApprox : 0.0f;
+  diffuseTransmissionProbability = diffuseTransmissionAlbedoApprox;
 
   // Todo: Pass raytraceArgs in in the future if accessing these constants poses a problem later.
   adjustProbabilityValue(
     diffuseReflectionProbability,
     uint16BitsToF32(cb.opaqueDiffuseLobeSamplingProbabilityZeroThreshold),
     uint16BitsToF32(cb.minOpaqueDiffuseLobeSamplingProbability));
+
+  // The specular zero threshold also tests the Fresnel term at the view direction.
+  // The integrated albedo of a rough surface falls below the threshold at grazing angles, where the lobe still reflects.
+  const float specularFresnel = calcBt709Luminance(evalOpaqueSchlickFresnel(
+    opaqueSurfaceMaterialInteraction.baseReflectivity, normalDotOutputDirection));
+
   adjustProbabilityValue(
     specularReflectionProbability,
+    specularFresnel,
     uint16BitsToF32(cb.opaqueSpecularLobeSamplingProbabilityZeroThreshold),
     uint16BitsToF32(cb.minOpaqueSpecularLobeSamplingProbability));
+
   adjustProbabilityValue(
     opacityTransmissionProbability,
     uint16BitsToF32(cb.opaqueOpacityTransmissionLobeSamplingProbabilityZeroThreshold),
@@ -2982,16 +3284,18 @@ SurfaceMaterialInteractionSample opaqueSurfaceMaterialInteractionCalcSpecularRef
 #ifdef OPAQUE_MATERIAL_USE_THIN_FILM
   // Note: Compute an approximate refractive index for the material for the thin film math, currently assuming the opaque material is always
   // surrounded by a vacuum (not true in all cases but good enough for this approximation).
-  const float refractiveIndex = baseReflectivityToIoR(
-    materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
-  const bool useThinFilm = opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0;
-  const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
-  // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
-  const vec3 thinFilmFresnel = evalThinFilmFresnel(
-    materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
-    thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  vec3 finalFresnel = fresnel;
 
-  const vec3 finalFresnel = useThinFilm ? thinFilmFresnel : fresnel;
+  if (opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0)
+  {
+    const float refractiveIndex = baseReflectivityToIoR(
+      materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
+    const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
+    // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
+    finalFresnel = evalThinFilmFresnel(
+      materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
+      thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  }
 #else
   const vec3 finalFresnel = fresnel;
 #endif
@@ -3300,16 +3604,18 @@ SurfaceMaterialInteractionPSRSample opaqueSurfaceMaterialInteractionCalcPSRRefle
 #ifdef OPAQUE_MATERIAL_USE_THIN_FILM
   // Note: Compute an approximate refractive index for the material for the thin film math, currently assuming the opaque material is always
   // surrounded by a vacuum (not true in all cases but good enough for this approximation).
-  const float refractiveIndex = baseReflectivityToIoR(
-    materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
-  const bool useThinFilm = opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0;
-  const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
-  // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
-  const vec3 thinFilmFresnel = evalThinFilmFresnel(
-    materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
-    thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  vec3 finalFresnel = fresnel;
 
-  const vec3 finalFresnel = useThinFilm ? thinFilmFresnel : fresnel;
+  if (opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0)
+  {
+    const float refractiveIndex = baseReflectivityToIoR(
+      materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
+    const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
+    // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
+    finalFresnel = evalThinFilmFresnel(
+      materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
+      thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  }
 #else
   const vec3 finalFresnel = fresnel;
 #endif
@@ -3393,7 +3699,16 @@ float opaqueSurfaceMaterialInteractionCalcDiffuseReflectionSolidAnglePdf(
   return solidAnglePdf;
 }
 
-float opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(
+// The tangent space view and input directions and the microfacet normal of one input direction.
+// Callers that need both the specular PDF and the projected weight of a direction compute it once.
+struct OpaqueTangentFrame
+{
+  vec3 outputDirection;
+  vec3 inputDirection;
+  vec3 microfacetNormal;
+};
+
+OpaqueTangentFrame opaqueSurfaceMaterialInteractionCalcTangentFrame(
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
   MinimalRayInteraction minimalRayInteraction,
   vec3 worldInputDirection)
@@ -3402,14 +3717,31 @@ float opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(
     quaternionCreateOrientation(materialTangentSpaceNormal, opaqueSurfaceMaterialInteraction.shadingNormal);
   const vec4 worldToTangentSpaceQuaternion = quaternionInverse(tangentToWorldSpaceQuaternion);
 
-  // Set up relevant input vectors in tangent space
+  OpaqueTangentFrame tangentFrame;
+  tangentFrame.outputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, minimalRayInteraction.viewDirection);
+  tangentFrame.inputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, worldInputDirection);
+  tangentFrame.microfacetNormal = normalize(tangentFrame.inputDirection + tangentFrame.outputDirection);
 
-  const vec3 outputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, minimalRayInteraction.viewDirection);
-  const vec3 inputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, worldInputDirection);
+  return tangentFrame;
+}
 
-  // Calculate the microfacet normal
+float opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  MinimalRayInteraction minimalRayInteraction,
+  vec3 worldInputDirection)
+{
+  return opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(
+    opaqueSurfaceMaterialInteraction,
+    opaqueSurfaceMaterialInteractionCalcTangentFrame(opaqueSurfaceMaterialInteraction, minimalRayInteraction, worldInputDirection));
+}
 
-  const vec3 microfacetNormal = normalize(inputDirection + outputDirection);
+float opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  OpaqueTangentFrame tangentFrame)
+{
+  const vec3 outputDirection = tangentFrame.outputDirection;
+  const vec3 inputDirection = tangentFrame.inputDirection;
+  const vec3 microfacetNormal = tangentFrame.microfacetNormal;
 
   // Calculate dot products used for evaluation
   // Note: Dot products against tangent space basis vectors are single components of the other vector
@@ -3500,14 +3832,15 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcApprox
   const float /* n.l */ normalDotInputDirection = dot(inputDirection, opaqueSurfaceMaterialInteraction.shadingNormal);
   const float /* n.v */ normalDotOutputDirection = abs(dot(minimalRayInteraction.viewDirection, opaqueSurfaceMaterialInteraction.shadingNormal));
 
-  // Load Subsurface Material
-  const SubsurfaceMaterial subsurfaceMaterial = subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
   const bool isThinOpaqueSubsurface = isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
   const bool isSss = isSubsurfaceDiffusionProfileMaterial(opaqueSurfaceMaterialInteraction);
 
   vec3 diffuseTransmissionWeight = vec3(0.0, 0.0, 0.0);
   if (isThinOpaqueSubsurface || isSss)
   {
+    // Load Subsurface Material
+    const SubsurfaceMaterial subsurfaceMaterial = subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
+
     diffuseTransmissionWeight = subsurfaceMaterial.singleScatteringAlbedo;
   }
 
@@ -3561,19 +3894,18 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjec
   MinimalRayInteraction minimalRayInteraction,
   vec3 inputDirection)
 {
-  const vec4 tangentToWorldSpaceQuaternion =
-    quaternionCreateOrientation(materialTangentSpaceNormal, opaqueSurfaceMaterialInteraction.shadingNormal);
-  const vec4 worldToTangentSpaceQuaternion = quaternionInverse(tangentToWorldSpaceQuaternion);
+  return opaqueSurfaceMaterialInteractionCalcProjectedWeight(
+    opaqueSurfaceMaterialInteraction,
+    opaqueSurfaceMaterialInteractionCalcTangentFrame(opaqueSurfaceMaterialInteraction, minimalRayInteraction, inputDirection));
+}
 
-  // Set up relevant input vectors in tangent space
-
-  const vec3 tangentOutputDirection =
-    quaternionTransformVector(worldToTangentSpaceQuaternion, minimalRayInteraction.viewDirection);
-  const vec3 tangentInputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, inputDirection);
-
-  // Calculate the microfacet normal from the input and output directions
-
-  const vec3 microfacetNormal = normalize(tangentInputDirection + tangentOutputDirection);
+SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjectedWeight(
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  OpaqueTangentFrame tangentFrame)
+{
+  const vec3 tangentOutputDirection = tangentFrame.outputDirection;
+  const vec3 tangentInputDirection = tangentFrame.inputDirection;
+  const vec3 microfacetNormal = tangentFrame.microfacetNormal;
 
   // Calculate dot products used for evaluation
 
@@ -3590,12 +3922,13 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjec
   const float /* n.h */ normalDotMicrofacetNormal = max(microfacetNormal.z, 0.0f);
   const float /*-n.l */ transmissionNormalDotInputDirection = -tangentInputDirection.z;
 
-  // Load Subsurface Material
-  const SubsurfaceMaterial subsurfaceMaterial = subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
   const bool isThinOpaqueSubsurface = isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
 
   vec3 diffuseTransmissionWeight = vec3(0.0f, 0.0f, 0.0f);
   if (isThinOpaqueSubsurface && normalDotOutputDirection > 0.0f) {
+    // Load Subsurface Material
+    const SubsurfaceMaterial subsurfaceMaterial = subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
+
     diffuseTransmissionWeight = evalHanrahanSingleScatteringDiffuseTransmission(
       opaqueSurfaceMaterialInteraction.baseReflectivity,
       subsurfaceMaterial.volumetricAttenuationCoefficient, subsurfaceMaterial.measurementDistance,
@@ -3625,16 +3958,18 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjec
 #ifdef OPAQUE_MATERIAL_USE_THIN_FILM
   // Note: Compute an approximate refractive index for the material for the thin film math, currently assuming the opaque material is always
   // surrounded by a vacuum (not true in all cases but good enough for this approximation).
-  const float refractiveIndex = baseReflectivityToIoR(
-    materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
-  const bool useThinFilm = opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0;
-  const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
-  // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
-  const vec3 thinFilmFresnel = evalThinFilmFresnel(
-    materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
-    thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  vec3 finalFresnel = fresnel;
 
-  const vec3 finalFresnel = useThinFilm ? thinFilmFresnel : fresnel;
+  if (opaqueSurfaceMaterialInteraction.thinFilmThickness > 0.0)
+  {
+    const float refractiveIndex = baseReflectivityToIoR(
+      materialIoRVacuum, calcBt709Luminance(opaqueSurfaceMaterialInteraction.baseReflectivity));
+    const float thinFilmThickness = opaqueSurfaceMaterialInteraction.thinFilmThickness * OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS; // convert [0,1] range to nm
+    // Note: Matching the refractive index calculation, compute the thin film assuming the material is surrounded by a vacuum and with a fixed layer IoR.
+    finalFresnel = evalThinFilmFresnel(
+      materialIoRVacuum, materialIoRThinFilmLayer, refractiveIndex,
+      thinFilmThickness, outputDirectionDotMicrofacetNormal);
+  }
 #else
   const vec3 finalFresnel = fresnel;
 #endif

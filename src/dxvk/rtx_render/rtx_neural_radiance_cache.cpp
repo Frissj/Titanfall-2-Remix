@@ -20,6 +20,8 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
+#include <algorithm>
+
 #include "rtx_neural_radiance_cache.h"
 #include "dxvk_device.h"
 #include "dxvk_objects.h"
@@ -27,6 +29,8 @@
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx_render/rtx_shader_manager.h"
 #include "rtx_render/rtx_sparse_rendering.h"
+#include "rtx_render/rtx_spatially_hashed_radiance_cache.h"
+#include "rtx_render/rtx_ray_reconstruction.h"
 #include "dxvk_scoped_annotation.h"
 #include "rtx_context.h"
 #include "rtx_imgui.h"
@@ -39,6 +43,8 @@
 #include "rtx/pass/gbuffer/gbuffer_binding_indices.h"
 #include "rtx/pass/integrate/integrate_indirect_binding_indices.h"
 #include "rtx/pass/nrc/nrc_resolve_binding_indices.h"
+#include "rtx/pass/nrc/nrc_primary_query_binding_indices.h"
+#include <rtx_shaders/nrc_primary_query.h>
 #include <rtx_shaders/nrc_resolve.h>
 
 namespace dxvk {
@@ -107,25 +113,61 @@ namespace dxvk {
 
   // Defined within an unnamed namespace to ensure unique definition across binary
   namespace {
+    class NrcPrimaryQueryShader : public ManagedShader {
+      SHADER_SOURCE(NrcPrimaryQueryShader, VK_SHADER_STAGE_COMPUTE_BIT, nrc_primary_query)
+
+      BEGIN_PARAMETER()
+        COMMON_RAYTRACING_BINDINGS
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_TILE_ACTIVE_COUNTS_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_SHARED_MATERIAL_DATA0_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_SHARED_SUBSURFACE_DATA_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_SHARED_FLAGS_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_SHARED_INTEGRATION_SURFACE_PDF_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_WORLD_SHADING_NORMAL_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_PERCEPTUAL_ROUGHNESS_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_ALBEDO_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_BASE_REFLECTIVITY_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_WORLD_POSITION_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_VIEW_DIRECTION_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_CONE_RADIUS_INPUT)
+        TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PRIMARY_HIT_DISTANCE_INPUT)
+
+        RW_STRUCTURED_BUFFER(NRC_PRIMARY_QUERY_BINDING_QUERY_PATH_INFO_INPUT_OUTPUT)
+        RW_STRUCTURED_BUFFER(NRC_PRIMARY_QUERY_BINDING_QUERY_RADIANCE_PARAMS_INPUT_OUTPUT)
+        RW_STRUCTURED_BUFFER(NRC_PRIMARY_QUERY_BINDING_COUNTERS_INPUT_OUTPUT)
+        RW_STRUCTURED_BUFFER(NRC_PRIMARY_QUERY_BINDING_TRAINING_PATH_INFO_INPUT_OUTPUT)
+        RW_STRUCTURED_BUFFER(NRC_PRIMARY_QUERY_BINDING_TRAINING_PATH_VERTICES_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PATH_DATA0_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_PRIMARY_QUERY_BINDING_PATH_DATA1_INPUT_OUTPUT)
+      END_PARAMETER()
+    };
+
     class NrcResolveShader : public ManagedShader {
       SHADER_SOURCE(NrcResolveShader, VK_SHADER_STAGE_COMPUTE_BIT, nrc_resolve)
 
       PUSH_CONSTANTS(NrcResolvePushConstants)
 
       BEGIN_PARAMETER()
+        CONSTANT_BUFFER(NRC_RESOLVE_BINDING_RAYTRACE_ARGS_INPUT)
         STRUCTURED_BUFFER(NRC_RESOLVE_BINDING_NRC_QUERY_PATH_INFO_INPUT)
         STRUCTURED_BUFFER(NRC_RESOLVE_BINDING_NRC_QUERY_RADIANCE_INPUT)
         STRUCTURED_BUFFER(NRC_RESOLVE_BINDING_NRC_TRAINING_PATH_INFO_INPUT)
         
         TEXTURE2D(NRC_RESOLVE_BINDING_SHARED_FLAGS_INPUT)
+        TEXTURE2D(NRC_RESOLVE_BINDING_NRC_PATH_DATA1_INPUT)
         TEXTURE2D(NRC_RESOLVE_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT)
-        CONSTANT_BUFFER(NRC_RESOLVE_BINDING_RAYTRACE_ARGS_INPUT)
+        TEXTURE2D(NRC_RESOLVE_BINDING_TILE_ACTIVE_COUNTS_INPUT)
 
         RW_STRUCTURED_BUFFER(NRC_RESOLVE_BINDING_NRC_DEBUG_TRAINING_PATH_INFO_INPUT_OUTPUT)
 
         RW_TEXTURE2D(NRC_RESOLVE_BINDING_PRIMARY_DIFFUSE_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT)
         RW_TEXTURE2D(NRC_RESOLVE_BINDING_PRIMARY_SPECULAR_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT)
         RW_TEXTURE2D(NRC_RESOLVE_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_RESOLVE_BINDING_PRIMARY_DIRECT_DIFFUSE_RADIANCE_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_RESOLVE_BINDING_PRIMARY_DIRECT_SPECULAR_RADIANCE_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_RESOLVE_BINDING_SECONDARY_COMBINED_DIFFUSE_RADIANCE_INPUT_OUTPUT)
+        RW_TEXTURE2D(NRC_RESOLVE_BINDING_SECONDARY_COMBINED_SPECULAR_RADIANCE_INPUT_OUTPUT)
 
         RW_TEXTURE2D(NRC_RESOLVE_BINDING_DEBUG_VIEW_TEXTURE_OUTPUT)
         RW_STRUCTURED_BUFFER(NRC_RESOLVE_BINDING_GPU_PRINT_BUFFER_OUTPUT)
@@ -140,6 +182,46 @@ namespace dxvk {
     }
 
     NrcResolveShader::getShader();
+    NrcPrimaryQueryShader::getShader();
+  }
+
+  void NeuralRadianceCache::dispatchPrimaryQueries(RtxContext& ctx, const Resources::RaytracingOutput& rtOutput) {
+    if (!isActive() ||
+        !NrcOptions::queryForThinOpaquePrimaryView() ||
+        NrcOptions::includeDirectLighting()) {
+      return;
+    }
+
+    ScopedGpuProfileZone(&ctx, "NRC Thin Opaque Primary Queries");
+    ctx.bindCommonRayTracingResources(rtOutput);
+
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT, rtOutput.m_sparseRenderingActiveLocalPixelCoords.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_TILE_ACTIVE_COUNTS_INPUT, rtOutput.m_sparseRenderingTileActiveCounts.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_SHARED_MATERIAL_DATA0_INPUT, rtOutput.m_downscaled.sharedMaterialData0.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_SHARED_SUBSURFACE_DATA_INPUT, rtOutput.m_downscaled.sharedSubsurfaceData.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_SHARED_FLAGS_INPUT, rtOutput.m_downscaled.sharedFlags.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_SHARED_INTEGRATION_SURFACE_PDF_INPUT, rtOutput.m_downscaled.sharedIntegrationSurfacePdf.view(Resources::AccessType::Read), nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_WORLD_SHADING_NORMAL_INPUT, rtOutput.m_downscaled.primaryWorldShadingNormal.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_PERCEPTUAL_ROUGHNESS_INPUT, rtOutput.m_downscaled.primaryPerceptualRoughness.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_ALBEDO_INPUT, rtOutput.m_downscaled.primaryAlbedo.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_BASE_REFLECTIVITY_INPUT, rtOutput.m_downscaled.primaryBaseReflectivity.view(Resources::AccessType::Read), nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_WORLD_POSITION_INPUT, rtOutput.getCompactedPrimaryWorldPositionWorldTriangleNormal().view(Resources::AccessType::Read), nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_VIEW_DIRECTION_INPUT, rtOutput.m_downscaled.primaryViewDirection.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_CONE_RADIUS_INPUT, rtOutput.m_downscaled.primaryConeRadius.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PRIMARY_HIT_DISTANCE_INPUT, rtOutput.m_downscaled.primaryHitDistance.view, nullptr);
+
+    ctx.bindResourceBuffer(NRC_PRIMARY_QUERY_BINDING_QUERY_PATH_INFO_INPUT_OUTPUT, getBufferSlice(ctx, ResourceType::QueryPathInfo));
+    ctx.bindResourceBuffer(NRC_PRIMARY_QUERY_BINDING_QUERY_RADIANCE_PARAMS_INPUT_OUTPUT, getBufferSlice(ctx, ResourceType::QueryRadianceParams));
+    ctx.bindResourceBuffer(NRC_PRIMARY_QUERY_BINDING_COUNTERS_INPUT_OUTPUT, getBufferSlice(ctx, ResourceType::Counters));
+    ctx.bindResourceBuffer(NRC_PRIMARY_QUERY_BINDING_TRAINING_PATH_INFO_INPUT_OUTPUT, getBufferSlice(ctx, ResourceType::TrainingPathInfo));
+    ctx.bindResourceBuffer(NRC_PRIMARY_QUERY_BINDING_TRAINING_PATH_VERTICES_INPUT_OUTPUT, getBufferSlice(ctx, ResourceType::TrainingPathVertices));
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PATH_DATA0_INPUT_OUTPUT, m_queryPathData0.view, nullptr);
+    ctx.bindResourceView(NRC_PRIMARY_QUERY_BINDING_PATH_DATA1_INPUT_OUTPUT, m_queryPathData1.view, nullptr);
+
+    const VkExtent3D workgroups = util::computeBlockCount(rtOutput.m_downscaled.compositeOutputExtent,
+      VkExtent3D { NRC_PRIMARY_QUERY_THREADS_DISPATCH_WIDTH, NRC_PRIMARY_QUERY_THREADS_DISPATCH_HEIGHT, 1 });
+    ctx.bindShader(VK_SHADER_STAGE_COMPUTE_BIT, NrcPrimaryQueryShader::getShader());
+    ctx.dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
   void NeuralRadianceCache::NrcOptions::onMaxNumTrainingIterationsChanged(DxvkDevice* device) {
@@ -296,6 +378,7 @@ namespace dxvk {
 
       RemixGui::Checkbox("Learn Irradiance", &NrcOptions::learnIrradianceObject());
       RemixGui::Checkbox("Include Direct Lighting", &NrcOptions::includeDirectLightingObject());
+      RemixGui::Checkbox("Boost Emissives", &NrcOptions::boostEmissivesObject());
       
       RemixGui::DragInt("Max Number of Training Iterations", &NrcOptions::maxNumTrainingIterationsObject(), 1.f, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
       RemixGui::DragInt("Target Number of Training Iterations", &NrcOptions::targetNumTrainingIterationsObject(), 1.f, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -316,6 +399,10 @@ namespace dxvk {
     if (RemixGui::CollapsingHeader("Scene Bounds", ImGuiTreeNodeFlags_DefaultOpen)) {
       RemixGui::DragFloat("Scene Axis Aligned Bounding Box's Width [m]", &NrcOptions::sceneBoundsWidthMetersObject(), 1.f, 0.f, 100000.f, "%f");
       RemixGui::Checkbox("Reset the scene bounds on a camera cut", &NrcOptions::resetSceneBoundsOnCameraCutObject());
+      RemixGui::DragFloat("Scene Bounds Reset Distance [Half Extents]", &NrcOptions::sceneBoundsResetDistanceThresholdObject(), 0.1f, 0.f, 100.f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+      RemixGui::Checkbox("Wrap Positions Into Scene Bounds (never recenter)", &NrcOptions::wrapPositionsToSceneBoundsObject());
+      const Vector3 scenePivot = (m_sceneBoundsMin + m_sceneBoundsMax) * 0.5f;
+      ImGui::Text("Scene Pivot: (%.3f, %.3f, %.3f)", scenePivot.x, scenePivot.y, scenePivot.z);
       if (ImGui::Button("Reset the scene bounds")) {
         m_initSceneBounds = true;
       }
@@ -346,6 +433,11 @@ namespace dxvk {
     
     RemixGui::Checkbox("Skip Delta Vertices", &NrcOptions::skipDeltaVerticesObject());
 
+    ImGui::BeginDisabled(NrcOptions::includeDirectLighting());
+    RemixGui::Checkbox(
+      "Query NRC for Thin Opaque in Primary View",
+      &NrcOptions::queryForThinOpaquePrimaryViewObject());
+    ImGui::EndDisabled();
     RemixGui::DragFloat("Termination Heuristic Threshold", &NrcOptions::terminationHeuristicThresholdObject(), 0.001f, 0.f, 1.f, "%.3f");
     RemixGui::DragFloat("Training Termination Heuristic Threshold", &NrcOptions::trainingTerminationHeuristicThresholdObject(), 0.001f, 0.f, 1.f, "%.3f");
     RemixGui::DragFloat("Proportion Primary Segments To Train On", &NrcOptions::proportionPrimarySegmentsToTrainOnObject(), 0.001f, 0.f, 1.f, "%.3f");
@@ -366,10 +458,6 @@ namespace dxvk {
 
     ImGui::Text("Training Dimension Width Active (Max): %u (%u)", m_activeTrainingDimensions.x, m_nrcCtxSettings->trainingDimensions.x);
     ImGui::Text("Training Dimension Height Active (Max): %u (%u)", m_activeTrainingDimensions.y, m_nrcCtxSettings->trainingDimensions.y);
-  }
-
-  static bool checkIsSupported(const DxvkDevice* device) {
-    return NrcContext::checkIsSupported(device);
   }
 
   void NeuralRadianceCache::NrcOptions::onQualityPresetChanged(DxvkDevice* device) {
@@ -440,18 +528,15 @@ namespace dxvk {
     // NV-DXVK [NRC.ViewModelBypass]: route view-model rays around the NRC cache
     // (see NrcOptions::traceViewModelDirectly) so the first-person weapon is lit.
     nrcArgs.traceViewModelDirectly = NrcOptions::traceViewModelDirectly() ? 1u : 0u;
-    nrcArgs.pad0 = 0u;
-    nrcArgs.pad1 = 0u;
-    nrcArgs.pad2 = 0u;
 
     const uint numUpdatePixels = m_activeTrainingDimensions.x * m_activeTrainingDimensions.y;
-    nrcArgs.numRowsForUpdate = divCeil(numUpdatePixels, m_nrcCtxSettings->frameDimensions.x);
+    nrcArgs.numRowsForUpdate = divCeil(numUpdatePixels, m_renderDimensions.x);
 
     // Note: last training path may have query space pixel coordinates outside of valid query resolution bounds.
     // Such paths will be skipped.
     m_numQueryPixelsPerTrainingPixel = Vector2 {
-      m_nrcCtxSettings->frameDimensions.x / static_cast<float>(m_activeTrainingDimensions.x),
-      m_nrcCtxSettings->frameDimensions.y / static_cast<float>(m_activeTrainingDimensions.y) };
+      m_renderDimensions.x / static_cast<float>(m_activeTrainingDimensions.x),
+      m_renderDimensions.y / static_cast<float>(m_activeTrainingDimensions.y) };
 
     nrcArgs.activeTrainingDimensions = vec2 {
       static_cast<float>(m_activeTrainingDimensions.x),
@@ -471,13 +556,14 @@ namespace dxvk {
 
     nrcArgs.sceneBoundsMin = m_sceneBoundsMin;
     nrcArgs.sceneBoundsMax = m_sceneBoundsMax;
+    nrcArgs.wrapPositionsToSceneBounds = NrcOptions::wrapPositionsToSceneBounds();
 
     // Calculate half query pixel's offset in update pixel space
     const double epsilon = 0.001;  // A slight bump to bounds to guard more against boundary trailing aliasing
     const double halfPixel = 0.5 + epsilon;
     Vector2Base<double> trainingPixelInnerBounds = Vector2Base<double> {
-      (halfPixel / m_nrcCtxSettings->frameDimensions.x) * m_activeTrainingDimensions.x,
-      (halfPixel / m_nrcCtxSettings->frameDimensions.y) * m_activeTrainingDimensions.y };
+      (halfPixel / m_renderDimensions.x) * m_activeTrainingDimensions.x,
+      (halfPixel / m_renderDimensions.y) * m_activeTrainingDimensions.y };
 
     if (NrcOptions::jitterSequenceLength()) {
       uvec2 numQueryPixelsPerTrainingPixel = uvec2 {
@@ -506,6 +592,11 @@ namespace dxvk {
     }
 
     nrcArgs.trainingLuminanceClamp = NrcOptions::luminanceClampMultiplier() * NrcOptions::maxExpectedAverageRadianceValue();
+
+    nrcArgs.boostEmissives = NrcOptions::boostEmissives();
+    nrcArgs.queryForThinOpaquePrimaryView =
+      NrcOptions::queryForThinOpaquePrimaryView() &&
+      !NrcOptions::includeDirectLighting();
   }
 
   const Vector2& NeuralRadianceCache::getNumQueryPixelsPerTrainingPixel() const {
@@ -561,11 +652,11 @@ namespace dxvk {
     // them not using Russian Roulette. This along with using NRC update/query SER coherence hint makes it faster.
 
     const uint numUpdatePixels = m_activeTrainingDimensions.x * m_activeTrainingDimensions.y;
-    const uint numRowsForUpdate = divCeil(numUpdatePixels, m_nrcCtxSettings->frameDimensions.x);
+    const uint numRowsForUpdate = divCeil(numUpdatePixels, m_renderDimensions.x);
 
     return VkExtent3D {
-      m_nrcCtxSettings->frameDimensions.x,
-      m_nrcCtxSettings->frameDimensions.y + numRowsForUpdate,
+      m_renderDimensions.x,
+      m_renderDimensions.y + numRowsForUpdate,
       1 };
   }
 
@@ -595,9 +686,21 @@ namespace dxvk {
 
     RtxPass::onFrameBegin(ctx, frameBeginCtx);
 
-    if (!isActive()) {
+    // Checks the base state, so a failed context is re-created while the integration mode is still NRC.
+    // Hiding isActive() is a stopgap specific to NRC (see the header).
+    if (!RtxPass::isActive()) {
       return;
     }
+
+    const Resources& resources = ctx->getCommonObjects()->getResources();
+    const nrc_uint2 renderDimensions = nrc_uint2 { frameBeginCtx.downscaledExtent.width, frameBeginCtx.downscaledExtent.height };
+
+    // Query paths are addressed by their compacted slot while sparse rendering runs on compacted storage.
+    // Either signal can lag sparse rendering by a frame. The render dimensions bound both addressings,
+    // so a lag only delays the fit by a frame.
+    const bool queryPathsAreCompacted =
+      ctx->getCommonObjects()->metaSparseRendering().isActive() && resources.getCompactedStorageCapacity() != 0;
+    const nrc_uint2 queryDimensions = calculateQueryDimensions(resources, renderDimensions, queryPathsAreCompacted);
 
     const bool dbgBufDiffers =
       m_nrcCtx->isDebugBufferRequired() != NrcOptions::s_nrcDebugBufferIsRequired;
@@ -606,11 +709,11 @@ namespace dxvk {
     // [REMIX-3810] WAR to fully recreate NRC when resolution changes to avoid occasional corruption
     // when changing resolutions
     const bool widthDiffers =
-      frameBeginCtx.downscaledExtent.width != m_nrcCtxSettings->frameDimensions.x;
+      renderDimensions.x != m_renderDimensions.x || queryDimensions.x != m_nrcCtxSettings->frameDimensions.x;
     const bool heightDiffers =
-      frameBeginCtx.downscaledExtent.height != m_nrcCtxSettings->frameDimensions.y;
+      renderDimensions.y != m_renderDimensions.y || queryDimensions.y != m_nrcCtxSettings->frameDimensions.y;
     const bool reinitializeNrcContext =
-      dbgBufDiffers || customCfgDiffers || widthDiffers || heightDiffers;
+      m_hasContextFailed || dbgBufDiffers || customCfgDiffers || widthDiffers || heightDiffers;
 
     // NV-DXVK: death-loop safety. Repeated NRC re-inits (observed 6+ in 1.5s
      // in TF2) cause NRC EndFrame to return InternalError and the driver to
@@ -622,7 +725,9 @@ namespace dxvk {
     static uint32_t sReinitCount = 0;
     static uint32_t sReinitSuppressWindowEndFrame = 0;
     const uint32_t currentFrameId = ctx->getDevice()->getCurrentFrameId();
-    const bool inSuppressionWindow = currentFrameId < sReinitSuppressWindowEndFrame;
+    // A failed context can't be used at all, so its re-creation is never suppressed. It can't loop either,
+    // since handleContextFailure() switches to another integration mode.
+    const bool inSuppressionWindow = currentFrameId < sReinitSuppressWindowEndFrame && !m_hasContextFailed;
 
     if (reinitializeNrcContext) {
       // NV-DXVK: diagnostic — identify which condition is forcing re-init.
@@ -633,20 +738,19 @@ namespace dxvk {
           "[NRC] reinit-request #", sReinitLog,
           " dbgBuf=", dbgBufDiffers ? 1 : 0,
           " customCfg=", customCfgDiffers ? 1 : 0,
-          " width=", widthDiffers ? 1 : 0, " (", frameBeginCtx.downscaledExtent.width,
-          " vs ", m_nrcCtxSettings->frameDimensions.x, ")",
-          " height=", heightDiffers ? 1 : 0, " (", frameBeginCtx.downscaledExtent.height,
-          " vs ", m_nrcCtxSettings->frameDimensions.y, ")",
+          " width=", widthDiffers ? 1 : 0, " (", renderDimensions.x, "/", queryDimensions.x,
+          " vs ", m_renderDimensions.x, "/", m_nrcCtxSettings->frameDimensions.x, ")",
+          " height=", heightDiffers ? 1 : 0, " (", renderDimensions.y, "/", queryDimensions.y,
+          " vs ", m_renderDimensions.y, "/", m_nrcCtxSettings->frameDimensions.y, ")",
+          " failed=", m_hasContextFailed ? 1 : 0,
           " suppressed=", inSuppressionWindow ? 1 : 0));
       }
 
       if (inSuppressionWindow) {
         // Skip re-init. Sync the recorded frame dimensions to whatever is
         // being requested so we don't re-log every frame for the same delta.
-        m_nrcCtxSettings->frameDimensions = nrc_uint2 {
-          frameBeginCtx.downscaledExtent.width,
-          frameBeginCtx.downscaledExtent.height
-        };
+        m_renderDimensions = renderDimensions;
+        m_nrcCtxSettings->frameDimensions = queryDimensions;
       } else {
         ++sReinitCount;
         // Arm the suppression window once we've re-inited twice recently.
@@ -665,9 +769,12 @@ namespace dxvk {
         m_nrcCtx = new NrcContext(*ctx->getDevice(), nrcContextCfg);
 
         if (m_nrcCtx->initialize() != nrc::Status::OK) {
-          Logger::err(str::format("[RTX Neural Radiance Cache] Failed to initialize NRC context"));
+          Logger::err("[RTX Neural Radiance Cache] Failed to initialize NRC context.");
+          handleContextFailure(ctx->getDevice().ptr());
           return;
         }
+
+        m_hasContextFailed = false;
       }
     }
     // Once the suppression window ends, reset the counter so a later legitimate
@@ -675,8 +782,6 @@ namespace dxvk {
     if (inSuppressionWindow && currentFrameId >= sReinitSuppressWindowEndFrame) {
       sReinitCount = 0;
     }
-
-    const VkExtent3D& downscaledExtent = ctx->getCommonObjects()->getResources().getDownscaleDimensions();
 
     bool hasNrcSetupSucceeded = true;
    
@@ -692,12 +797,7 @@ namespace dxvk {
         "  Max supported resolution: ", NRC_MAX_RAYTRACING_RESOLUTION_X, " x ", NRC_MAX_RAYTRACING_RESOLUTION_Y, "\n"
         "  Requested resolution: ", frameBeginCtx.downscaledExtent.width, " x ", frameBeginCtx.downscaledExtent.height)));
 
-      // Fallback to Basic mode if NRC setup failed.
-      // Note: it would be preferable to fallback to ReSTIRGI, but that would require delaying that change to the beginning of the next frame
-      // to ensure consistent mode state in the frame. That is something to consider in the future. For now this will do for the sake of simpler logic
-      Logger::warn(str::format("[RTX Neural Radiance Cache] Neural Radiance Cache per frame setup failed. Switching to importance sampled indirect illumination mode."));
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
-      
+      handleContextFailure(ctx->getDevice().ptr());
       return;
     }
 
@@ -711,32 +811,30 @@ namespace dxvk {
 
       // Calculate NRC resolution limits
       {
-        m_nrcCtxSettings->frameDimensions = nrc_uint2 {
-          frameBeginCtx.downscaledExtent.width,
-          frameBeginCtx.downscaledExtent.height
-        };
+        m_renderDimensions = renderDimensions;
+        m_nrcCtxSettings->frameDimensions = queryDimensions;
 
         // Calculate an upper bound for training dimensions where we have N path vertices per pixel on average
         const nrc_uint2 prevTrainingDimensions = m_nrcCtxSettings->trainingDimensions;
-        m_nrcCtxSettings->trainingDimensions = nrc::ComputeIdealTrainingDimensions(m_nrcCtxSettings->frameDimensions, NrcOptions::targetNumTrainingIterations(), NrcOptions::averageTrainingBouncesPerPath());
+        m_nrcCtxSettings->trainingDimensions = nrc::ComputeIdealTrainingDimensions(m_renderDimensions, NrcOptions::targetNumTrainingIterations(), NrcOptions::averageTrainingBouncesPerPath());
 
         // Constrain the dimensions to the RT output resolution because training resolution cannot be larger 
         // due to primary rays being aliased for both query and training
-        if (m_nrcCtxSettings->trainingDimensions.x > m_nrcCtxSettings->frameDimensions.x ||
-            m_nrcCtxSettings->trainingDimensions.y > m_nrcCtxSettings->frameDimensions.y) {
+        if (m_nrcCtxSettings->trainingDimensions.x > m_renderDimensions.x ||
+            m_nrcCtxSettings->trainingDimensions.y > m_renderDimensions.y) {
           ONCE(Logger::warn(str::format("[RTX Neural Radiance Cache] Requested NRC training resolution was clamped by active pathtracing resolution. NRC may update slower because of that.\n",
                                         "Requested: (", m_nrcCtxSettings->trainingDimensions.x, ", ", m_nrcCtxSettings->trainingDimensions.y,")\n",
-                                        "Clamped: (", m_nrcCtxSettings->frameDimensions.x, ", ", m_nrcCtxSettings->frameDimensions.y, ")")));
+                                        "Clamped: (", m_renderDimensions.x, ", ", m_renderDimensions.y, ")")));
           m_nrcCtxSettings->trainingDimensions = nrc_uint2 {
-            std::min(m_nrcCtxSettings->trainingDimensions.x, m_nrcCtxSettings->frameDimensions.x),
-            std::min(m_nrcCtxSettings->trainingDimensions.y, m_nrcCtxSettings->frameDimensions.y),
+            std::min(m_nrcCtxSettings->trainingDimensions.x, m_renderDimensions.x),
+            std::min(m_nrcCtxSettings->trainingDimensions.y, m_renderDimensions.y),
           };
         }
 
         // Integrator expects the width of training dimensions not to be larger than that of target resolution. 
         // In practice, this should always be the case unless in case of contrived tiny frame dimensions.
         // Therefore we clamp it to ensure the constraint
-        m_nrcCtxSettings->trainingDimensions.x = std::min(m_nrcCtxSettings->trainingDimensions.x, m_nrcCtxSettings->frameDimensions.x);
+        m_nrcCtxSettings->trainingDimensions.x = std::min(m_nrcCtxSettings->trainingDimensions.x, m_renderDimensions.x);
 
         const bool haveMaxTrainingDimensionsChanged = memcmp(&m_nrcCtxSettings->trainingDimensions, &prevTrainingDimensions, sizeof(prevTrainingDimensions)) != 0;
       
@@ -750,13 +848,29 @@ namespace dxvk {
 
       // Set scene bounds
 
-      if (frameBeginCtx.isCameraCut && NrcOptions::resetSceneBoundsOnCameraCut()) {
+      // Wrapped positions always land inside the box, so the bounds are established once;
+      // a recenter would only reconfigure the cache and throw its contents away.
+      const bool allowSceneBoundsRecenter = !NrcOptions::wrapPositionsToSceneBounds();
+
+      if (allowSceneBoundsRecenter && frameBeginCtx.isCameraCut && NrcOptions::resetSceneBoundsOnCameraCut()) {
         m_initSceneBounds = true;
+      }
+
+      const Vector3 cameraPos = ctx->getCommonObjects()->getSceneManager().getCamera().getPosition();
+      const float sceneBoundsResetDistanceThreshold = NrcOptions::sceneBoundsResetDistanceThreshold();
+      if (allowSceneBoundsRecenter && !m_initSceneBounds && sceneBoundsResetDistanceThreshold > 0.f) {
+        const Vector3 sceneBoundsCenter = (m_sceneBoundsMin + m_sceneBoundsMax) * 0.5f;
+        const float sceneBoundsHalfExtent =
+          NrcOptions::sceneBoundsWidthMeters() * RtxOptions::getMeterToWorldUnitScale();
+        const float resetDistance = sceneBoundsResetDistanceThreshold * sceneBoundsHalfExtent;
+
+        if (length(cameraPos - sceneBoundsCenter) >= resetDistance) {
+          m_initSceneBounds = true;
+        }
       }
 
       // Note: this is set around initial camera for now, REMIX-3186 will generalize this 
       if (m_initSceneBounds) {
-        const Vector3 cameraPos = ctx->getCommonObjects()->getSceneManager().getCamera().getPosition();
         AxisAlignedBoundingBox sceneAabb;
 
         // Note, the maximum span is doubled, i.e. added around the camera 
@@ -816,26 +930,50 @@ namespace dxvk {
       nrcFrameSettings.numTrainingIterations = calculateNumTrainingIterations();
     }
 
+    // Evaluated fresh rather than read off SparseRendering::isActive(), which is latched per frame with no ordering
+    // guarantee against this pass and so could size these an extent too small. This can only over-allocate, which
+    // costs anything only if the pass then fails to activate.
+    const bool sparseRenderingResamplesTrainingPaths = SparseRendering::isEnabledByOptions() &&
+      ctx->getCommonObjects()->metaRayReconstruction().useRayReconstruction();
+
     // Allocate resources dependent on runtime settings
     {
       // Allocate query path data only when include direct lighting option is disabled. 
       // In this case queryPathData resolved in gbuffer is needed in indirect pass (i.e. direct lighting is resolved).
       // Note: this is done here since indirect lighting option can change after createDownscaledResource() was called
-      if (!NrcOptions::includeDirectLighting() && m_queryPathData0.image == nullptr) {
-        m_queryPathData0 = Resources::createImageResource(ctx, "NRC Query Path Data 0", downscaledExtent, VK_FORMAT_R32G32_UINT);
+      // Only query paths use it, so it takes NRC's query dimensions and follows them when they change.
+      const VkExtent3D queryExtent = VkExtent3D { queryDimensions.x, queryDimensions.y, 1 };
+      const bool hasStaleQueryPathData0 = m_queryPathData0.image != nullptr
+        && (m_queryPathData0.image->info().extent.width != queryExtent.width
+            || m_queryPathData0.image->info().extent.height != queryExtent.height);
+
+      if (!NrcOptions::includeDirectLighting() && (m_queryPathData0.image == nullptr || hasStaleQueryPathData0)) {
+        m_queryPathData0 = Resources::createImageResource(ctx, "NRC Query Path Data 0", queryExtent, VK_FORMAT_R32G32_UINT);
       } else if (NrcOptions::includeDirectLighting() && m_queryPathData0.image != nullptr) {
         m_queryPathData0.reset();
       }
 
+      const VkExtent3D trainingExtent = VkExtent3D { m_nrcCtxSettings->trainingDimensions.x, m_nrcCtxSettings->trainingDimensions.y, 1 };
+
       // Allocate resources if they are invalid or have stale dimensions
       if (m_trainingGBufferSurfaceRadianceRG.image == nullptr 
-          || m_trainingGBufferSurfaceRadianceRG.image->info().extent.width != m_nrcCtxSettings->trainingDimensions.x 
-          || m_trainingGBufferSurfaceRadianceRG.image->info().extent.height != m_nrcCtxSettings->trainingDimensions.y) {
+          || m_trainingGBufferSurfaceRadianceRG.image->info().extent.width != trainingExtent.width
+          || m_trainingGBufferSurfaceRadianceRG.image->info().extent.height != trainingExtent.height) {
 
-        VkExtent3D newImageExtent = VkExtent3D { m_nrcCtxSettings->trainingDimensions.x, m_nrcCtxSettings->trainingDimensions.y, 1 };
-        m_trainingGBufferSurfaceRadianceRG = Resources::createImageResource(ctx, "NRC Training shared radiance RG", newImageExtent, VK_FORMAT_R16G16_SFLOAT);
-        m_trainingGBufferSurfaceRadianceB = Resources::createImageResource(ctx, "NRC Training shared radiance B", newImageExtent, VK_FORMAT_R16_SFLOAT);
+        m_trainingGBufferSurfaceRadianceRG = Resources::createImageResource(ctx, "NRC Training shared radiance RG", trainingExtent, VK_FORMAT_R16G16_SFLOAT);
+        m_trainingGBufferSurfaceRadianceB = Resources::createImageResource(ctx, "NRC Training shared radiance B", trainingExtent, VK_FORMAT_R16_SFLOAT);
       }
+
+      // Training query-pixel resampling reservoir: selection key plus the winning pixel's offset in its cell.
+      if (!sparseRenderingResamplesTrainingPaths) {
+        m_trainingQueryReservoir.reset();
+      } else if (m_trainingQueryReservoir.image == nullptr
+          || m_trainingQueryReservoir.image->info().extent.width != trainingExtent.width
+          || m_trainingQueryReservoir.image->info().extent.height != trainingExtent.height) {
+
+        m_trainingQueryReservoir = Resources::createImageResource(ctx, "NRC Training Query Reservoir", trainingExtent, VK_FORMAT_R32_UINT);
+      }
+
     }
     
     // Whether a history reset was already requested by a genuine scene-change cause
@@ -844,8 +982,12 @@ namespace dxvk {
     // since, so its current value IS the upstream cause.
     const bool upstreamReset = m_resetHistory;
 
-    bool hasCacheBeenReset;
-    m_nrcCtx->onFrameBegin(*ctx, *m_nrcCtxSettings, nrcFrameSettings, &hasCacheBeenReset);
+    bool hasCacheBeenReset = false;
+    if (!m_nrcCtx->onFrameBegin(*ctx, *m_nrcCtxSettings, nrcFrameSettings, &hasCacheBeenReset)) {
+      Logger::err("[RTX Neural Radiance Cache] Failed to configure or begin the NRC frame.");
+      handleContextFailure(ctx->getDevice().ptr());
+      return;
+    }
 
     // Propagate the cache reset, since the runtime queries this after the onFrameBegin calls.
     // NV-DXVK: but a SPONTANEOUS SDK reset (hasCacheBeenReset with no upstream cause) means
@@ -903,6 +1045,25 @@ namespace dxvk {
       if (m_nrcCtx->isDebugBufferRequired()) {
         m_nrcCtx->clearBuffer(*ctx, nrc::BufferIdx::DebugTrainingPathInfo, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
       }
+    } else if (ctx->getCommonObjects()->metaSparseRendering().isActive()) {
+      // Cells with no selected query pixel skip their training path, so stale entries must read as empty.
+      m_nrcCtx->clearBuffer(*ctx, nrc::BufferIdx::TrainingPathInfo, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_WRITE_BIT);
+    }
+
+    // Reset the reservoir to empty each frame. This condition mirrors sparseRenderingArgs.resampledNrcTrainingPaths,
+    // which gates every read and write of the reservoir.
+    const bool resamplesTrainingPaths =
+      ctx->getCommonObjects()->metaSparseRendering().resamplesNrcTrainingPaths(isActive());
+
+    if (resamplesTrainingPaths && m_trainingQueryReservoir.image != nullptr) {
+      VkImageSubresourceRange subRange = {};
+      subRange.layerCount = 1;
+      subRange.levelCount = 1;
+      subRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+      VkClearColorValue reservoirClear = {};
+      reservoirClear.uint32[0] = 0u;
+      ctx->clearColorImage(m_trainingQueryReservoir.image, reservoirClear, subRange);
     }
   }
 
@@ -910,19 +1071,16 @@ namespace dxvk {
     m_isActiveForStats.store(false, std::memory_order_relaxed);
     m_numberOfTrainingRecords.store(0, std::memory_order_relaxed);
 
-    // Fallback to Importance Sampled mode if NRC setup failed.
-    // Note: it would be preferable to fallback to ReSTIRGI, but that would require delaying that change to the beginning of the next frame
-    // to ensure consistent mode state in the frame. That is something to consider in the future. For now this will do for sake of simpler logic
-
+    // RtxPass::onFrameBegin deactivates the pass when this fails, so only the mode needs to change.
     if (!checkIsSupported(ctx->getDevice().ptr())) {
-      ONCE(Logger::warn("[RTX Neural Radiance Cache] Neural Radiance Cache is not supported. Switching to importance sampled indirect illumination mode."));
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
+      ONCE(Logger::warn("[RTX Neural Radiance Cache] Neural Radiance Cache is not supported."));
+      selectFallbackMode(ctx->getDevice().ptr());
       return false;
     }
 
     if (!initialize(*ctx->getDevice())) {
-      Logger::err("[RTX Neural Radiance Cache] Neural Radiance Cache failed to get initialized. Switching to importance sampled indirect illumination mode.");
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
+      Logger::err("[RTX Neural Radiance Cache] Neural Radiance Cache failed to get initialized.");
+      selectFallbackMode(ctx->getDevice().ptr());
       return false;
     }
 
@@ -937,6 +1095,20 @@ namespace dxvk {
     m_numberOfTrainingRecords.store(0, std::memory_order_relaxed);
     m_nrcCtx = nullptr;
     m_numberOfTrainingRecordsStaging = nullptr;
+    m_hasContextFailed = false;
+  }
+
+  void NeuralRadianceCache::handleContextFailure(const DxvkDevice* device) {
+    // The failed context is destroyed on deactivation rather than here,
+    // since this frame's unsubmitted command list may still reference it.
+    m_hasContextFailed = true;
+    selectFallbackMode(device);
+  }
+
+  void NeuralRadianceCache::selectFallbackMode(const DxvkDevice* device) {
+    const bool isSharcSupported = SpatiallyHashedRadianceCache::checkIsSupported(device);
+    Logger::warn(str::format("[RTX Neural Radiance Cache] Switching indirect illumination mode to ", isSharcSupported ? "SHaRC." : "ReSTIR GI."));
+    RtxOptions::integrateIndirectMode.setDeferred(isSharcSupported ? IntegrateIndirectMode::SHaRC : IntegrateIndirectMode::ReSTIRGI);
   }
 
   void NeuralRadianceCache::createDownscaledResource(
@@ -945,7 +1117,27 @@ namespace dxvk {
 
     Resources::RaytracingOutput& rtOutput = ctx->getCommonObjects()->getResources().getRaytracingOutput();
 
-    m_queryPathData1 = Resources::AliasedResource(rtOutput.m_compositeOutput, ctx, downscaledExtent, VK_FORMAT_R16G16B16A16_UINT, "NRC Query Path Data 1");
+    // Query path data 1 is addressed by compacted slot and read again by NRC resolve,
+    // which runs after Integrate NEE has overwritten any storage shared with the radiance outputs.
+    // It therefore needs its own storage.
+    m_queryPathData1 = Resources::createImageResource(ctx, "NRC Query Path Data 1", rtOutput.m_downscaled.primaryIndirectSpecularRadiance.imageInfo().extent, VK_FORMAT_R16G16B16A16_UINT);
+  }
+
+  void NeuralRadianceCache::releaseDownscaledResource() {
+    m_trainingGBufferSurfaceRadianceRG.reset();
+    m_trainingGBufferSurfaceRadianceB.reset();
+
+    m_trainingQueryReservoir.reset();
+
+    m_queryPathData0.reset();
+    m_queryPathData1.reset();
+  }
+
+  void NeuralRadianceCache::createTargetResource(
+    Rc<DxvkContext>& ctx,
+    const VkExtent3D& targetExtent) {
+
+    Resources::RaytracingOutput& rtOutput = ctx->getCommonObjects()->getResources().getRaytracingOutput();
 
     // Explicit constant to make it clear where cross format aliasing occurs
     const bool allowCompatibleFormatAliasing = true;
@@ -954,11 +1146,7 @@ namespace dxvk {
     m_trainingPathData1 = Resources::AliasedResource(rtOutput.m_finalOutput, ctx, rtOutput.m_finalOutputExtent, VK_FORMAT_R16G16B16A16_UINT, "NRC Training Path Data 1", allowCompatibleFormatAliasing);
   }
 
-  void NeuralRadianceCache::releaseDownscaledResource() {
-    m_trainingGBufferSurfaceRadianceRG.reset();
-    m_trainingGBufferSurfaceRadianceB.reset();
-
-    m_queryPathData1.reset();
+  void NeuralRadianceCache::releaseTargetResource() {
     m_trainingPathData1.reset();
   }
 
@@ -969,13 +1157,14 @@ namespace dxvk {
     ctx.bindResourceBuffer(GBUFFER_BINDING_NRC_QUERY_RADIANCE_PARAMS_OUTPUT, getBufferSlice(ctx, NeuralRadianceCache::ResourceType::QueryRadianceParams));
     ctx.bindResourceBuffer(GBUFFER_BINDING_NRC_COUNTERS_OUTPUT, getBufferSlice(ctx, NeuralRadianceCache::ResourceType::Counters));
 
-    ctx.bindResourceView(GBUFFER_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_RG_OUTPUT, m_trainingGBufferSurfaceRadianceRG.view, nullptr);
-    ctx.bindResourceView(GBUFFER_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_B_OUTPUT, m_trainingGBufferSurfaceRadianceB.view, nullptr);
+    ctx.bindResourceView(GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_RG_OUTPUT, m_trainingGBufferSurfaceRadianceRG.view, nullptr);
+    ctx.bindResourceView(GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_B_OUTPUT, m_trainingGBufferSurfaceRadianceB.view, nullptr);
+    ctx.bindResourceView(GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_QUERY_RESERVOIR_INPUT, m_trainingQueryReservoir.view, nullptr);
     ctx.bindResourceView(GBUFFER_BINDING_NRC_QUERY_PATH_DATA0_OUTPUT, m_queryPathData0.view, nullptr);
 
     // Aliased resource methods must not be called when the resource is invalid
     if (isActive()) {
-      ctx.bindResourceView(GBUFFER_BINDING_NRC_QUERY_PATH_DATA1_OUTPUT, m_queryPathData1.view(Resources::AccessType::Write), nullptr);
+      ctx.bindResourceView(GBUFFER_BINDING_NRC_QUERY_PATH_DATA1_OUTPUT, m_queryPathData1.view, nullptr);
       ctx.bindResourceView(GBUFFER_BINDING_NRC_TRAINING_PATH_DATA1_OUTPUT, m_trainingPathData1.view(Resources::AccessType::Write), nullptr);
     } else {
       ctx.bindResourceView(GBUFFER_BINDING_NRC_QUERY_PATH_DATA1_OUTPUT, nullptr, nullptr);
@@ -990,13 +1179,14 @@ namespace dxvk {
     ctx.bindResourceBuffer(INTEGRATE_INDIRECT_BINDING_NRC_QUERY_RADIANCE_PARAMS_INPUT_OUTPUT, getBufferSlice(ctx, NeuralRadianceCache::ResourceType::QueryRadianceParams));
     ctx.bindResourceBuffer(INTEGRATE_INDIRECT_BINDING_NRC_COUNTERS_INPUT_OUTPUT, getBufferSlice(ctx, NeuralRadianceCache::ResourceType::Counters));
 
-    ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_RG_INPUT, m_trainingGBufferSurfaceRadianceRG.view, nullptr);
-    ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_B_INPUT, m_trainingGBufferSurfaceRadianceB.view, nullptr);
+    ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_RG_INPUT, m_trainingGBufferSurfaceRadianceRG.view, nullptr);
+    ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_B_INPUT, m_trainingGBufferSurfaceRadianceB.view, nullptr);
+    ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_RADIANCE_CACHE_UPDATE_QUERY_RESERVOIR_INPUT, m_trainingQueryReservoir.view, nullptr);
     ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA0_INPUT, m_queryPathData0.view, nullptr);
 
     // Aliased resource methods must not be called when the resource is invalid
     if (isActive()) {
-      ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA1_INPUT, m_queryPathData1.view(Resources::AccessType::Read), nullptr);
+      ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA1_INPUT, m_queryPathData1.view, nullptr);
       ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_UPDATE_PATH_DATA1_INPUT, m_trainingPathData1.view(Resources::AccessType::Read), nullptr);
     } else {
       ctx.bindResourceView(INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA1_INPUT, nullptr, nullptr);
@@ -1099,6 +1289,10 @@ namespace dxvk {
         static_cast<uint32_t>(m_nrcCtxSettings->trainingDimensions.x),
         static_cast<uint32_t>(m_nrcCtxSettings->trainingDimensions.y) };
 
+      // Note: this is noop but called here to check and print out a warning should the NRC with sparse rendering be asking for 
+      // training resolution larger than supported.
+      clampTrainingDimensionsToReservoirOffsetRange(m_activeTrainingDimensions);
+
       m_smoothingResetFrameIdx = frameIdx;
       m_smoothedNumberOfTrainingRecords = 0;
 
@@ -1141,6 +1335,8 @@ namespace dxvk {
                     m_nrcCtxSettings->trainingDimensions.y),
         };
 
+        clampTrainingDimensionsToReservoirOffsetRange(newActiveTrainingDimensions);
+
         // Active training dimensions changed
         if (0 != memcmp(&newActiveTrainingDimensions, &m_activeTrainingDimensions, sizeof(newActiveTrainingDimensions))) {
           m_activeTrainingDimensions = newActiveTrainingDimensions;
@@ -1153,6 +1349,50 @@ namespace dxvk {
         }
       }
     }
+  }
+
+  void NeuralRadianceCache::clampTrainingDimensionsToReservoirOffsetRange(nrc_uint2& trainingDimensions) const {
+    // The reservoir stores the winning pixel as an offset in its cell, so a cell may not span more query pixels
+    // than that offset addresses. Nothing else reads it, so leave NRC's own sizing alone.
+    if (!SparseRendering::isEnabledByOptions()) {
+      return;
+    }
+
+    const nrc_uint2 minTrainingDimensions = nrc_uint2 {
+      divCeil(m_renderDimensions.x, NRC_MAX_QUERY_PIXELS_PER_TRAINING_PIXEL_PER_AXIS),
+      divCeil(m_renderDimensions.y, NRC_MAX_QUERY_PIXELS_PER_TRAINING_PIXEL_PER_AXIS) };
+
+    const nrc_uint2& maxTrainingDimensions = m_nrcCtxSettings->trainingDimensions;
+
+    if (minTrainingDimensions.x > maxTrainingDimensions.x || minTrainingDimensions.y > maxTrainingDimensions.y) {
+      ONCE(Logger::warn(str::format("[RTX Neural Radiance Cache] NRC cannot train at (", minTrainingDimensions.x,
+                                    ", ", minTrainingDimensions.y, ") for sparse rendering to address a training "
+                                    "cell, so oversized cells lose their training path. Raise "
+                                    "rtx.neuralRadianceCache.targetNumTrainingIterations or lower "
+                                    "averageTrainingBouncesPerPath.")));
+    } else if (trainingDimensions.x < minTrainingDimensions.x || trainingDimensions.y < minTrainingDimensions.y) {
+      ONCE(Logger::warn(str::format("[RTX Neural Radiance Cache] NRC training dimensions raised to (",
+                                    minTrainingDimensions.x, ", ", minTrainingDimensions.y,
+                                    ") so sparse rendering can address a training cell. NRC trains more than its "
+                                    "target as a result. Raise rtx.neuralRadianceCache.targetNumTrainingIterations "
+                                    "or lower averageTrainingBouncesPerPath to avoid it.")));
+    }
+
+    // Never above what the training buffers are sized for. Going over would index out of them, whereas a cell
+    // left too large only loses its training path.
+    trainingDimensions.x = std::min(std::max(trainingDimensions.x, minTrainingDimensions.x), maxTrainingDimensions.x);
+    trainingDimensions.y = std::min(std::max(trainingDimensions.y, minTrainingDimensions.y), maxTrainingDimensions.y);
+  }
+
+  nrc_uint2 NeuralRadianceCache::calculateQueryDimensions(
+    const Resources& resources, const nrc_uint2& renderDimensions, const bool queryPathsAreCompacted) const {
+    if (!queryPathsAreCompacted) {
+      return renderDimensions;
+    }
+
+    // The compacted storage holds every compacted slot, including the scratch square.
+    const VkExtent3D& compactedStorageExtent = resources.getCompactedStorageExtent();
+    return nrc_uint2 { compactedStorageExtent.width, compactedStorageExtent.height };
   }
 
   uint32_t NeuralRadianceCache::calculateNumTrainingIterations() {
@@ -1195,12 +1435,26 @@ namespace dxvk {
 
     DebugView& debugView = ctx.getCommonObjects()->metaDebugView();
 
+    // Under sparse rendering the SDK resolves query paths at their compacted slots, which scrambles the screen-space
+    // debug view. Remix's resolve below covers every mode per pixel then, so the debug view only gets cleared here.
+    const bool queryPathsAreCompacted = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+
     // Run a debug resolve mode when enabled
     if (NrcOptions::enableDebugResolveMode()) {
 
       // Run NRC's resolve
       if (debugView.getDebugOutput() != nullptr) {
-        m_nrcCtx->resolve(ctx, debugView.getDebugOutput());
+        if (queryPathsAreCompacted) {
+          VkImageSubresourceRange subRange = {};
+          subRange.layerCount = 1;
+          subRange.levelCount = 1;
+          subRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+          const VkClearColorValue clearColor = {};
+          ctx.clearColorImage(debugView.getDebugOutput()->image(), clearColor, subRange);
+        } else {
+          m_nrcCtx->resolve(ctx, debugView.getDebugOutput());
+        }
       }
     }
 
@@ -1228,21 +1482,28 @@ namespace dxvk {
     {
       Rc<DxvkBuffer> raytraceArgsBuffer = ctx.getResourceManager().getConstantsBuffer();
 
+      ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_RAYTRACE_ARGS_INPUT, DxvkBufferSlice(raytraceArgsBuffer, 0, raytraceArgsBuffer->info().size));
       ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_NRC_QUERY_PATH_INFO_INPUT, m_nrcCtx->getBufferSlice(ctx, nrc::BufferIdx::QueryPathInfo));
       ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_NRC_QUERY_RADIANCE_INPUT, m_nrcCtx->getBufferSlice(ctx, nrc::BufferIdx::QueryRadiance));
       ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_NRC_TRAINING_PATH_INFO_INPUT, m_nrcCtx->getBufferSlice(ctx, nrc::BufferIdx::TrainingPathInfo));
+
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_SHARED_FLAGS_INPUT, rtOutput.m_downscaled.sharedFlags.view, nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_NRC_PATH_DATA1_INPUT, m_queryPathData1.view, nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT, rtOutput.m_sparseRenderingActiveLocalPixelCoords.view, nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_TILE_ACTIVE_COUNTS_INPUT, rtOutput.m_sparseRenderingTileActiveCounts.view, nullptr);
+
       ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_NRC_DEBUG_TRAINING_PATH_INFO_INPUT_OUTPUT, m_nrcCtx->getBufferSlice(ctx, nrc::BufferIdx::DebugTrainingPathInfo));
 
-      ctx.bindResourceView(NRC_RESOLVE_BINDING_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
-      ctx.bindResourceView(NRC_RESOLVE_BINDING_ACTIVE_LOCAL_PIXEL_COORDS_INPUT, rtOutput.m_sparseRenderingActiveLocalPixelCoords.view, nullptr);
-      ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_RAYTRACE_ARGS_INPUT, DxvkBufferSlice(raytraceArgsBuffer, 0, raytraceArgsBuffer->info().size));
-
-      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_DIFFUSE_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_primaryIndirectDiffuseRadiance.view(Resources::AccessType::ReadWrite), nullptr);
-      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_SPECULAR_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_primaryIndirectSpecularRadiance.view(Resources::AccessType::ReadWrite), nullptr);
-      ctx.bindResourceView(NRC_RESOLVE_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_DIFFUSE_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_SPECULAR_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_downscaled.primaryIndirectSpecularRadiance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_INPUT_OUTPUT, rtOutput.m_downscaled.indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_DIRECT_DIFFUSE_RADIANCE_INPUT_OUTPUT, rtOutput.m_downscaled.primaryDirectDiffuseRadiance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_PRIMARY_DIRECT_SPECULAR_RADIANCE_INPUT_OUTPUT, rtOutput.m_downscaled.primaryDirectSpecularRadiance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_SECONDARY_COMBINED_DIFFUSE_RADIANCE_INPUT_OUTPUT, rtOutput.m_downscaled.secondaryCombinedDiffuseRadiance.view(Resources::AccessType::ReadWrite), nullptr);
+      ctx.bindResourceView(NRC_RESOLVE_BINDING_SECONDARY_COMBINED_SPECULAR_RADIANCE_INPUT_OUTPUT, rtOutput.m_downscaled.secondaryCombinedSpecularRadiance.view(Resources::AccessType::ReadWrite), nullptr);
 
       ctx.bindResourceView(NRC_RESOLVE_BINDING_DEBUG_VIEW_TEXTURE_OUTPUT, debugView.getDebugOutput(), nullptr);
-      ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_GPU_PRINT_BUFFER_OUTPUT, DxvkBufferSlice(rtOutput.m_gpuPrintBuffer, 0, rtOutput.m_gpuPrintBuffer.ptr() ? rtOutput.m_gpuPrintBuffer->info().size : 0));
+      ctx.bindResourceBuffer(NRC_RESOLVE_BINDING_GPU_PRINT_BUFFER_OUTPUT, DxvkBufferSlice(rtOutput.m_downscaled.gpuPrintBuffer, 0, rtOutput.m_downscaled.gpuPrintBuffer.ptr() ? rtOutput.m_downscaled.gpuPrintBuffer->info().size : 0));
     }
 
     const uint32_t kMaxFramesToAccumulate = 300;
@@ -1252,6 +1513,14 @@ namespace dxvk {
     pushArgs.addPathtracedRadiance = NrcOptions::resolveAddPathTracedRadiance();
     pushArgs.addNrcRadiance = NrcOptions::resolveAddNrcQueriedRadiance();
     pushArgs.resolveMode = NrcOptions::enableDebugResolveMode() ? NrcOptions::debugResolveMode() : NrcResolveMode::AddQueryResultToOutput;
+
+    // Remix's resolve leaves the debug view alone in the add mode, which the SDK draws without sparse rendering.
+    // The replace mode shows the same query result.
+    if (queryPathsAreCompacted && NrcOptions::enableDebugResolveMode() &&
+        pushArgs.resolveMode == NrcResolveMode::AddQueryResultToOutput) {
+      pushArgs.resolveMode = NrcResolveMode::ReplaceOutputWithQueryResult;
+    }
+
     pushArgs.samplesPerPixel = m_nrcCtxSettings->samplesPerPixel;
     pushArgs.resolveModeAccumulationWeight = 0.f;
     pushArgs.debugBuffersAreEnabled = NrcOptions::s_nrcDebugBufferIsRequired;
@@ -1280,7 +1549,7 @@ namespace dxvk {
     pushArgs.useNrcResolvedRadianceResult = NrcOptions::enableNrcResolver();
 
     if (pushArgs.useNrcResolvedRadianceResult) {
-      m_nrcCtx->resolve(ctx, rtOutput.m_indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite));
+      m_nrcCtx->resolve(ctx, rtOutput.m_downscaled.indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite));
     }
 
     ctx.setPushConstantBank(DxvkPushConstantBank::RTX);
@@ -1288,13 +1557,17 @@ namespace dxvk {
 
     // Dispatch
     const VkExtent3D& numRaysExtent = VkExtent3D {
-      m_nrcCtxSettings->frameDimensions.x,
-      m_nrcCtxSettings->frameDimensions.y,
+      m_renderDimensions.x,
+      m_renderDimensions.y,
       1 };
     VkExtent3D workgroups = util::computeBlockCount(numRaysExtent, VkExtent3D { NRC_RESOLVE_THREADS_DISPATCH_WIDTH, NRC_RESOLVE_THREADS_DISPATCH_HEIGHT, 1 });
 
 
     ctx.bindShader(VK_SHADER_STAGE_COMPUTE_BIT, NrcResolveShader::getShader());
+
+    // Launched over the screen grid even with sparse rendering on, because the debug resolve modes need every pixel.
+    // A launch over the active-pixel list for the plain resolve measured only about 3 us faster at 4K,
+    // which does not justify a second launch path.
     ctx.dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 

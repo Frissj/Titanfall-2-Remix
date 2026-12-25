@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -21,16 +21,24 @@
 */
 #pragma once
 
-// this gets included from other modules, so use full path to external --- ugly!
-#ifdef _M_X64
-#include "../../../external/ngx_sdk_dldn/include/nvsdk_ngx.h"
-#include "../../../external/ngx_sdk_dldn/include/nvsdk_ngx_defs_dlssd.h"
-#else
-#include "../../../external/ngx_sdk_dldn_arm64/include/nvsdk_ngx.h"
-#include "../../../external/ngx_sdk_dldn_arm64/include/nvsdk_ngx_defs_dlssd.h"
-#endif
+#include <atomic>
+#include <cstdint>
+#include <future>
 #include <memory>
+#include <string>
+
+// Note: because this header might be included in another module which does not have access
+// to the DLSS SDK do not include any SDK headers unconditionally.
+#ifdef NVSDK_NGX_H
+// Now when we have main NGX header we can include the feature headers
+#include <nvsdk_ngx_defs.h>
+#include <nvsdk_ngx_defs_dlssd.h>
+#include <nvsdk_ngx_defs_dlssg.h>
+#include <nvsdk_ngx_defs_dlssnr.h>
+#endif
+
 #include "../util/rc/util_rc_ptr.h"
+#include "../util/util_export_macros.h"
 #include "rtx_semaphore.h"
 
 // run DLFG in graphics queue for debugging
@@ -71,6 +79,13 @@ namespace dxvk {
   class NGXDLSSContext;
   class NGXRayReconstructionContext;
   class NGXDLFGContext;
+  class NGXNeuralRenderingContext;
+
+  // Tells the user that an NGX feature failed and what Remix did instead.
+  // Adds a note when video memory is full, which is the likely cause.
+  // Safe to call from any thread.
+  void showNGXFeatureFailure(const DxvkDevice* pDevice, const std::string& title, const std::string& action);
+
   class NGXContext final {
   public:
     explicit NGXContext(DxvkDevice* device);
@@ -85,30 +100,48 @@ namespace dxvk {
     NGXContext& operator=(NGXContext&&) noexcept = delete;
 
     void shutdown();
+    void waitForInitialization() const;
+
+    bool isInitializationComplete() const {
+      return m_initializationComplete.load(std::memory_order_acquire);
+    }
 
     bool supportsDLSS() {
-      return m_supportsDLSS;
+      return isInitializationComplete() && m_initialized && m_supportsDLSS;
     }
 
     bool supportsDLFG() {
-      return m_supportsDLFG;
+      return isInitializationComplete() && m_initialized && m_supportsDLFG;
     }
 
     uint32_t dlfgMaxInterpolatedFrames() {
-      return m_dlfgMaxInterpolatedFrames;
+      return isInitializationComplete() && m_initialized ? m_dlfgMaxInterpolatedFrames : 0;
     }
 
     bool supportsRayReconstruction() {
-      return m_supportsRayReconstruction;
+      return isInitializationComplete() && m_initialized && m_supportsRayReconstruction;
+    }
+
+    bool supportsDlssNeuralRendering() const {
+      return isInitializationComplete() && m_initialized && m_supportsDlssNeuralRendering;
+    }
+
+    bool isDlssNeuralRenderingSupportChecked() const {
+      return isInitializationComplete();
     }
 
     const std::string& getDLFGNotSupportedReason() {
+      static const std::string kInitializingReason = "DLSS is initializing.";
+      if (!isInitializationComplete()) {
+        return kInitializingReason;
+      }
       return m_dlfgNotSupportedReason;
     }
     
     std::unique_ptr<NGXDLSSContext> createDLSSContext();
     std::unique_ptr<NGXRayReconstructionContext> createRayReconstructionContext();
     std::unique_ptr<NGXDLFGContext> createDLFGContext();
+    std::unique_ptr<NGXNeuralRenderingContext> createDlssNeuralRenderingContext();
     
   private:
     bool initialize();
@@ -120,11 +153,16 @@ namespace dxvk {
     bool m_supportsDLFG = false;
     uint32_t m_dlfgMaxInterpolatedFrames = 0;
     bool m_supportsRayReconstruction = false;
+    bool m_supportsDlssNeuralRendering = false;
 
     bool checkDLSSSupport(NVSDK_NGX_Parameter* params);
+    bool checkDlssNeuralRenderingSupport(NVSDK_NGX_Parameter* params);
     void checkDLFGSupport(NVSDK_NGX_Parameter* params);
 
     std::string m_dlfgNotSupportedReason;
+    // Publish the capability fields together after the worker finishes writing them.
+    std::atomic<bool> m_initializationComplete = false;
+    std::future<void> m_initializationTask;
   };
 
   class NGXFeatureContext {
@@ -137,19 +175,22 @@ namespace dxvk {
     virtual ~NGXFeatureContext();
     virtual void releaseNGXFeature() = 0;
 
+    bool hasParameters() const { return m_parameters != nullptr; }
+
   protected:
     explicit NGXFeatureContext(DxvkDevice* device);
 
     DxvkDevice* m_device = nullptr;
     NVSDK_NGX_Parameter* m_parameters = nullptr;
   };
-
+// Note: enabling features only when we have relevant DLSS SDK headers available.
+#ifdef NVSDK_NGX_DEFS_H
   class NGXDLSSContext final : public NGXFeatureContext {
   public:
     struct OptimalSettings {
-      uint32_t optimalRenderSize[2];
-      uint32_t minRenderSize[2];
-      uint32_t maxRenderSize[2];
+      uint32_t optimalRenderSize[2] = {};
+      uint32_t minRenderSize[2] = {};
+      uint32_t maxRenderSize[2] = {};
     };
 
     struct NGXBuffers {
@@ -171,10 +212,12 @@ namespace dxvk {
     };
 
     // Query optimal DLSS settings for a given resolution and performance/quality profile.
-    OptimalSettings queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const;
+    // Returns false and leaves outSettings unchanged when the query fails.
+    bool queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, OptimalSettings& outSettings) const;
 
-    // initialize DLSS context, throws exception on failure
-    void initialize(
+    // Creates the DLSS feature.
+    // Returns false when NGX cannot create it.
+    bool initialize(
       Rc<DxvkContext> renderContext,
       uint32_t maxRenderSize[2],
       uint32_t displayOutSize[2],
@@ -221,13 +264,14 @@ namespace dxvk {
     Matrix4 m_worldToViewMatrix;
     Matrix4 m_viewToProjectionMatrix;
   };
-
+#endif // NVSDK_NGX_DEFS_H
+#ifdef NVSDK_NGX_DEFS_DLSSD_H
   class NGXRayReconstructionContext final : public NGXFeatureContext {
   public:
     struct QuerySettings {
-      uint32_t optimalRenderSize[2];
-      uint32_t minRenderSize[2];
-      uint32_t maxRenderSize[2];
+      uint32_t optimalRenderSize[2] = {};
+      uint32_t minRenderSize[2] = {};
+      uint32_t maxRenderSize[2] = {};
     };
 
     struct NGXBuffers {
@@ -237,30 +281,28 @@ namespace dxvk {
       const Resources::Resource* pDepth;
       const Resources::Resource* pDiffuseAlbedo;
       const Resources::Resource* pSpecularAlbedo;
-      const Resources::Resource* pExposure;
-      const Resources::Resource* pPosition;
       const Resources::Resource* pNormals;
       const Resources::Resource* pRoughness;
-      const Resources::Resource* pBiasCurrentColorMask;
       const Resources::Resource* pHitDistance;
       const Resources::Resource* pDisocclusionMask;
+      const Resources::Resource* pColorBeforeTransparency;
     };
 
     struct NGXSettings {
       bool resetAccumulation;
-      bool antiGhost;
       float preExposure;
       float jitterOffset[2];
       float motionVectorScale[2];
-      bool autoExposure;
       float frameTimeMilliseconds;
     };
 
     // Query optimal DLSS-RR settings for a given resolution and performance/quality profile.
-    QuerySettings queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const;
+    // Returns false and leaves outSettings unchanged when the query fails.
+    bool queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, QuerySettings& outSettings) const;
 
-    // initialize DLSS context, throws exception on failure
-    void initialize(
+    // Creates the DLSS-RR feature.
+    // Returns false when NGX cannot create it.
+    bool initialize(
       Rc<DxvkContext> renderContext,
       uint32_t maxRenderSize[2],
       uint32_t displayOutSize[2],
@@ -309,7 +351,8 @@ namespace dxvk {
     Matrix4 m_worldToViewMatrix;
     Matrix4 m_viewToProjectionMatrix;
   };
-
+#endif // NVSDK_NGX_DEFS_DLSSD_H
+#ifdef NVSDK_NGX_DEFS_DLSSG_H
   class NGXDLFGContext final : public NGXFeatureContext {
   public:
     typedef enum {
@@ -317,11 +360,12 @@ namespace dxvk {
       Success,
     } EvaluateResult;
 
-    void initialize(
+    bool initialize(
       Rc<DxvkContext> renderContext,
       VkCommandBuffer commandList,
       uint32_t displayOutSize[2],
-      VkFormat outputFormat
+      VkFormat outputFormat,
+      bool litePreset
       );
 
     // interpolates one frame
@@ -355,4 +399,67 @@ namespace dxvk {
   private:
     NVSDK_NGX_Handle* m_feature = nullptr;
   };
+#endif // NVSDK_NGX_DEFS_DLSSG_H
+
+#ifdef NVSDK_NGX_DEFS_H
+  class NGXNeuralRenderingContext final : public NGXFeatureContext {
+  public:
+    struct NGXNeuralRenderingBuffers {
+      const Resources::Resource* pInColor;
+      const Resources::Resource* pOutColor;
+      const Resources::Resource* pMotionVectors;
+      const Resources::Resource* pDepth;
+      const Resources::Resource* pControlMask;
+    };
+
+    struct NGXNeuralRenderingSettings {
+      bool resetAccumulation;
+      float jitterOffset[2];
+      float motionVectorScale[2];
+      float intensity;
+      float toneStrength;
+      float structuralStrength;
+      uint32_t model;
+      bool useAutoMask;
+      float skinStructureStrength;
+    };
+
+    void initialize(Rc<DxvkContext> renderContext, const uint32_t displaySize[2], bool queryVramAllocation);
+
+    bool evaluateNeuralRendering(Rc<DxvkContext> renderContext, const NGXNeuralRenderingBuffers& buffers, const NGXNeuralRenderingSettings& settings) const;
+
+    void releaseNGXFeature() override;
+
+    bool isNeuralRenderingInitialized() const {
+      return m_initialized && m_neuralRenderingFeature != nullptr;
+    }
+
+    bool hasVramAllocation() const {
+      return m_hasVramAllocation;
+    }
+
+    uint64_t getVramAllocationBytes() const {
+      return m_vramAllocationBytes;
+    }
+
+  public:
+    // note: ctor is public due to make_unique/unique_ptr, but not intended as public --- use NGXWrapper::createDlssNeuralRenderingContext instead
+    explicit NGXNeuralRenderingContext(DxvkDevice* device);
+    ~NGXNeuralRenderingContext() override;
+
+    NGXNeuralRenderingContext(const NGXNeuralRenderingContext&) = delete;
+    NGXNeuralRenderingContext(NGXNeuralRenderingContext&&) noexcept = delete;
+    NGXNeuralRenderingContext& operator=(const NGXNeuralRenderingContext&) = delete;
+    NGXNeuralRenderingContext& operator=(NGXNeuralRenderingContext&&) noexcept = delete;
+
+  private:
+    bool m_initialized = false;
+    bool m_hasVramAllocation = false;
+    uint64_t m_vramAllocationBytes = 0;
+    NVSDK_NGX_Handle* m_neuralRenderingFeature = nullptr;
+  };
+#endif // NVSDK_NGX_DEFS_H
 }
+
+// -1 while NGX support is unknown, 0 when unavailable, and 1 when available.
+extern "C" REMIXAPI int remixinternal_GetDlssNeuralRenderingStatus();

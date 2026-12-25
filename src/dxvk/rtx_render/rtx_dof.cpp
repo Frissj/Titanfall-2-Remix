@@ -75,7 +75,7 @@ namespace dxvk {
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
     const Resources::Resource& finalRes = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
-    const Resources::Resource& viewZRes = rtOutput.m_primaryLinearViewZ;
+    const Resources::Resource& viewZRes = rtOutput.m_downscaled.primaryLinearViewZ;
     if (finalRes.image == nullptr || viewZRes.image == nullptr || m_dofScratch.image == nullptr) {
       return;
     }

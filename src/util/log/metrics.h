@@ -22,12 +22,15 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "../thread.h"
 
@@ -39,6 +42,8 @@ namespace dxvk {
     dxvk_gpu_idle_time_ms,           // In milliseconds
     dxvk_total_time_ms,              // In milliseconds
     dxvk_frame_count,                // Count of rendered frames
+    dxvk_warmup_time_ms,             // In milliseconds
+    dxvk_shader_compile_time_ms,     // In milliseconds
 
     kCount
   };
@@ -78,8 +83,8 @@ namespace dxvk {
     Metrics();
     ~Metrics();
 
-    // Will log the rolling average of the past 30 frames when the app closes.
-    static void logRollingAverage(Metric metric, const float& value);
+    // Will log the average of all logged values when the app closes.
+    static void logAverage(Metric metric, const float& value);
     // Will log the passed in value when the app closes.
     static void logFloat(Metric metric, const float& value);
     static void serialize();
@@ -87,6 +92,38 @@ namespace dxvk {
     static void configureTestTrace(const TestTraceConfig& config);
     static void setTestTraceScreenshotFrameEnabled(bool enabled);
     static void recordTestTrace(const TestTraceSample& sample);
+
+    // Created for each shader/pipeline compilation.
+    class ShaderCompileScope {
+    public:
+      explicit ShaderCompileScope(const std::string& name);
+      ~ShaderCompileScope();
+
+      ShaderCompileScope(const ShaderCompileScope&) = delete;
+      ShaderCompileScope& operator=(const ShaderCompileScope&) = delete;
+
+      static void setProgressPath(const std::string& path);
+
+      static double totalMs();
+
+    private:
+      struct SharedState {
+        dxvk::mutex mutex;
+        uint64_t nextId = 0;
+        std::chrono::steady_clock::time_point activeStart;
+        int64_t activeStartEpochMs = 0;
+        double totalMs = 0.0;
+        std::string progressPath;
+        std::unordered_map<uint64_t, const ShaderCompileScope*> activeCompiles;
+      };
+
+      static SharedState& state();
+      static void writeProgress(const SharedState& s);
+
+      uint64_t m_id;
+      std::string m_name;
+      int64_t m_startEpochMs;
+    };
 
   private:
     struct TestTraceEvent {
@@ -115,12 +152,16 @@ namespace dxvk {
       "dxvk_gpu_idle_time_ms",
       "dxvk_total_time_ms",
       "dxvk_frame_count",
+      "dxvk_warmup_time_ms",
+      "dxvk_shader_compile_time_ms",
     };
 
     static constexpr uint32_t kTestTraceMaxEvents = 16;
     static_assert(std::size(m_metricNames) == kCount, "m_metricNames must have an entry for every Metric enum value");
 
     std::array<float, Metric::kCount> m_data = {};
+    // Divisor for logAverage and "was logged" flag for serialize. logFloat sets it to 1, so a later logAverage starts a new average.
+    std::array<uint32_t, Metric::kCount> m_sampleCounts = {};
     TestTraceConfig m_testTraceConfig = {};
     bool m_testTraceFlushed = false;
     uint32_t m_testTraceEventCount = 0;

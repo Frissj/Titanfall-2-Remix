@@ -63,7 +63,9 @@
 #include "rtx_render/rtx_dust_particles.h"
 #include "rtx_render/rtx_particle_system.h"
 #include "rtx_render/rtx_point_instancer_system.h"
+#include "rtx_render/rtx_water_sim.h"
 #include "rtx_render/rtx_gpu_crash.h"
+#include "rtx_render/rtx_dlss_neural_rendering.h"
 
 #include "rtx_render/rtx_denoise_type.h"
 #include "../util/util_lazy.h"
@@ -87,8 +89,10 @@ namespace dxvk {
   class OpacityMicromapManager;
   class ImGUI;
   class RtxTextureManager;
+  class GeometryInitializer;
   class NeuralRadianceCache;
   class DxvkXeSS;
+  class SpatiallyHashedRadianceCache;
   class SparseRendering;
 
   class NGXContext;
@@ -183,6 +187,10 @@ namespace dxvk {
       return m_neuralRadianceCache.get();
     }
 
+    SpatiallyHashedRadianceCache& metaSpatiallyHashedRadianceCache() {
+      return m_spatiallyHashedRadianceCache.get();
+    }
+
     DxvkDenoise& metaPrimaryDirectLightDenoiser() {
       return m_primaryDirectLightDenoiser.get();
     }
@@ -225,6 +233,10 @@ namespace dxvk {
 
     DxvkDLFG& metaDLFG() {
       return m_dlfg.get();
+    }
+
+    DlssNeuralRendering& metaDlssNeuralRendering() {
+      return m_dlssNeuralRendering.get();
     }
 
     DxvkNIS& metaNIS() {
@@ -309,6 +321,8 @@ namespace dxvk {
 
     RtxTextureManager& getTextureManager();
     
+    GeometryInitializer& getGeometryInitializer();
+
     ImGUI& getImgui() {
       return m_imgui;
     }
@@ -329,13 +343,13 @@ namespace dxvk {
       return m_capturer;
     }
 
-    RtxDustParticles& metaDustParticles() {
-      return m_dustParticles.get(m_device);
-    }
+    RtxDustParticles& metaDustParticles();
 
     RtxParticleSystemManager& metaParticleSystem() {
       return m_particleSystem.get(m_device);
     }
+
+    RtxWaterSim& metaWaterSim();
 
     RtxPointInstancerSystem& metaPointInstancerSystem() {
       return m_pointInstancerSystem.get(m_device);
@@ -391,6 +405,7 @@ namespace dxvk {
     Resources&         m_rtResources;
     RtxInitializer     m_rtInitializer;
     std::unique_ptr<RtxTextureManager> m_textureManager;
+    std::unique_ptr<GeometryInitializer> m_geometryInitializer;
     livestate::ReloadBlock<ImGUI, 4096> m_imguiBlock;
     ImGUI&             m_imgui;
     Rc<GameCapturer>   m_capturer;
@@ -406,6 +421,7 @@ namespace dxvk {
     Active<DemodulatePass>                  m_demodulate;
     Active<NeeCachePass>                    m_neeCache;
     Active<NeuralRadianceCache>             m_neuralRadianceCache;
+    Active<SpatiallyHashedRadianceCache>    m_spatiallyHashedRadianceCache;
     Active<DxvkDenoise>                     m_primaryDirectLightDenoiser;
     Active<DxvkDenoise>                     m_primaryIndirectLightDenoiser;
     Active<DxvkDenoise>                     m_primaryCombinedLightDenoiser;
@@ -418,6 +434,7 @@ namespace dxvk {
     Active<DxvkDenoise>                     m_referenceDenoiserSecondLobe2;
     Active<DxvkDLSS>                        m_dlss;
     Active<DxvkRayReconstruction>           m_rayReconstruction;
+    Active<DlssNeuralRendering>             m_dlssNeuralRendering;
     Active<DxvkNIS>                         m_nis;
     Active<DxvkTemporalAA>                  m_taa;
     Active<DxvkXeSS>                        m_xess;
@@ -438,6 +455,7 @@ namespace dxvk {
     Lazy<RtxDustParticles>                  m_dustParticles;
     Lazy<RtxParticleSystemManager>          m_particleSystem;
     Lazy<RtxPointInstancerSystem>            m_pointInstancerSystem;
+    Lazy<RtxWaterSim>                       m_waterSim;
 
     std::atomic<HWND>                       m_lastKnownWindowHandle;
   };

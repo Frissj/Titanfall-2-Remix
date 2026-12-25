@@ -35,11 +35,16 @@ static const uint visibilityModeDisableCulling = (1 << 2);             // Disabl
 static const uint visibilityModeEnableSubsurfaceMaterials = (1 << 3);  // Enable subsurface materials or skip them
 static const uint visibilityModeEnablePom = (1 << 4);                  // Enable parallax occlusion mapping visibility
 static const uint visibilityModeOpaqueOnly = (1 << 5);                 // Only query visibility for opaque only, no alphatest/blend
+static const uint visibilityModeLeanOpaqueHits = (1 << 6);             // Evaluate only the opacity of opaque hits, without generating their normals and tangents
 
 // Visibility Helper Functions
 
 // Returns the attenuation factor for the surface, i.e. (1.0 - opacity)
-vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHitInfo, const bool usePreviousTLAS)
+vec3 handleVisibilityVertex<let VisibilityMode : uint>(
+  Ray ray,
+  RayHitInfo rayHitInfo,
+  const bool usePreviousTLAS,
+  const bool allowThinOpaqueSecondaryRays)
 {
   RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
   
@@ -52,9 +57,16 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHi
     }
 
     // Map the surface index from the previous frame to the current frame
+    uint mappingCount;
+    uint mappingStride;
+    surfaceMapping.GetDimensions(mappingCount, mappingStride);
+    if (rayInteraction.surfaceIndex >= mappingCount)
+    {
+      return vec3(1.0f);
+    }
     rayInteraction.surfaceIndex = surfaceMapping[rayInteraction.surfaceIndex];
 
-    if (rayInteraction.surfaceIndex == SURFACE_INDEX_INVALID)
+    if (rayInteraction.surfaceIndex >= cb.surfaceCount)
     {
       // Surface no longer exists - assume it was transparent, which is safer than
       // assuming an opaque surface, because that would introduce more bias in ReSTIR
@@ -86,7 +98,53 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHi
     }
   }
 
-  SurfaceInteraction surfaceInteraction = surfaceInteractionCreate<requiresNormalsAndTangents ? SurfaceGenerateTangents : SurfaceIgnoreTangents>(surface, rayInteraction, ray, usePreviousTLAS);
+  const uint8_t polymorphicType = rayInteraction.materialType;
+
+  // Opaque hits that cannot be thin opaque subsurface or an eye only need their opacity.
+  // The opacity does not depend on interpolated normals or tangents, so they are not generated for these hits.
+  // Note: The material is only read here for the one field of the decision, and again after the surface interaction
+  // for the full path, so that the material data is not live across the surface interaction creation.
+  if ((VisibilityMode & visibilityModeLeanOpaqueHits) && polymorphicType == surfaceMaterialTypeOpaque)
+  {
+    const bool mayBeThinOpaqueSubsurface =
+      (VisibilityMode & visibilityModeEnableSubsurfaceMaterials) &&
+      (cb.sssArgs.enableThinOpaque || cb.sssArgs.enableDiffusionProfile) &&
+      opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex], true).subsurfaceMaterialIndex != SURFACE_INDEX_INVALID;
+
+    if (!mayBeThinOpaqueSubsurface && !(cb.eyeArgs.enableEyes && surface.isEye))
+    {
+      const OpaqueSurfaceMaterial opacityMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex], true);
+
+      Surface opacitySurface = surface;
+      opacitySurface.normalBufferIndex = BINDING_INDEX_INVALID;
+      opacitySurface.normalObjectToWorld = getIdentityMatrix();
+
+      SurfaceInteraction opacityInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(
+        opacitySurface, rayInteraction, ray, usePreviousTLAS);
+
+      if (isSurfaceClipped(opacitySurface, opacityInteraction))
+      {
+        return vec3(1.0f);
+      }
+
+      const OpaqueSurfaceMaterialInteraction opacityMaterialInteraction =
+        opaqueSurfaceMaterialInteractionCreate(opacityMaterial, opacitySurface, opacityInteraction, rayInteraction, rayInteraction.surfaceIndex, 5u, false);
+
+      return vec3(1.0f - opacityMaterialInteraction.opacity);
+    }
+  }
+
+  // Without subsurface materials, an opaque hit only needs its opacity, which does not read the interpolated normal.
+  // Dropping the normal buffer here skips that work at runtime without a second surface interaction instance.
+  if (!(VisibilityMode & visibilityModeEnableSubsurfaceMaterials) &&
+      polymorphicType == surfaceMaterialTypeOpaque && !(cb.eyeArgs.enableEyes && surface.isEye))
+  {
+    surface.normalBufferIndex = BINDING_INDEX_INVALID;
+  }
+
+  // Note: Nothing below reads the motion or the shadow terminator offset of the surface interaction.
+  SurfaceInteraction surfaceInteraction = surfaceInteractionCreateWithoutMotion<requiresNormalsAndTangents ? SurfaceGenerateTangents : SurfaceIgnoreTangents>(
+    surface, rayInteraction, ray, usePreviousTLAS);
 
   if (isSurfaceClipped(surface, surfaceInteraction))
   {
@@ -94,18 +152,20 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHi
     return vec3(1.0f);
   }
 
-  const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[rayInteraction.surfaceIndex];
-  
-  const uint8_t polymorphicType = rayInteraction.materialType;
+  const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
 
   if (polymorphicType == surfaceMaterialTypeOpaque)
   {
     const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial, true);
 
+    // Note: Parallax displacement of the hit surface is not needed to evaluate its opacity for visibility.
     const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-      opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 2u);
+      opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 2u, false);
 
-    const bool isThinOpaqueSubsurface = (VisibilityMode & visibilityModeEnableSubsurfaceMaterials) && isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
+    const bool isThinOpaqueSubsurface =
+      allowThinOpaqueSecondaryRays &&
+      (VisibilityMode & visibilityModeEnableSubsurfaceMaterials) &&
+      isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
 
     const bool handleStochasticAlphaBlend =
       cb.enableStochasticAlphaBlend &&
@@ -150,6 +210,12 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHi
   }
   else if ((VisibilityMode & visibilityModeEnableTranslucentMaterials) && polymorphicType == surfaceMaterialTypeTranslucent)
   {
+    // A translucent surface dissolved by the game's fade lets rays through its cut pixels, see AlphaBlendDissolve::TranslucentFade.
+    if (translucentSurfaceIsAlphaBlendDissolveCut(surface, surfaceInteraction))
+    {
+      return vec3(1.0f);
+    }
+
     const TranslucentSurfaceMaterial translucentSurfaceMaterial = translucentSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial, true);
 
     // Extract the thin walled flag before evaluating the material interaction
@@ -270,7 +336,8 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   // ViewModel instances are not to occlude anything but rays originating from a ViewModel surface
   bool hasRayOriginatedFromViewModel = false,
   bool usePreviousTLAS = false,
-  bool clearOpaqueHitAttenuation = true)
+  bool clearOpaqueHitAttenuation = true,
+  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays)
 {
   // Exclude the portals from the ray mask because we have special handling for them.
   rayMask &= ~OBJECT_MASK_PORTAL;
@@ -349,7 +416,8 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
         RayHitInfo rayHitInfo;
         RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(rayHitInfo, rayQuery)
 
-        vec3 surfaceAttenuation = handleVisibilityVertex<VisibilityMode>(visibilityRay, rayHitInfo, usePreviousTLAS);
+        vec3 surfaceAttenuation = handleVisibilityVertex<VisibilityMode>(
+          visibilityRay, rayHitInfo, usePreviousTLAS, allowThinOpaqueSecondaryRays);
 
         vec3 prevAttenuation = result.attenuation;
         result.attenuation *= surfaceAttenuation;
@@ -414,6 +482,25 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   return result;
 }
 
+Ray createVisibilityRay(
+  MinimalSurfaceInteraction minimalSurfaceInteraction, float3 targetPosition,
+  float coneRadius, float spreadAngle, bool isThinOpaqueSubsurface, vec3 shadingNormal)
+{
+  MinimalRayInteraction minimalRayInteraction = (MinimalRayInteraction) 0;
+  minimalRayInteraction.coneRadius = coneRadius;
+
+  Ray viewRay = (Ray) 0;
+  viewRay.spreadAngle = spreadAngle;
+
+  if (!isThinOpaqueSubsurface)
+  {
+    return rayCreatePosition( minimalRayInteraction, minimalSurfaceInteraction, viewRay, targetPosition, false);
+  }
+
+  return rayCreatePositionSubsurface(
+    minimalRayInteraction, minimalSurfaceInteraction, viewRay, targetPosition, shadingNormal);
+}
+
 VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   MinimalSurfaceInteraction minimalSurfaceInteraction, float3 targetPosition,
   uint8_t rayMask, uint8_t expectedRayPortalIndex, PortalSpace2BitsType rayOriginPortalSpace, bool pomOpaqueSurfaceEncountered,
@@ -423,24 +510,12 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   bool usePreviousTLAS = false,
   uint primarySurfaceIndex = SURFACE_INDEX_INVALID, float2 texCoords = vec2(0.0f),
   bool isThinOpaqueSubsurface = false,
-  vec3 shadingNormal = vec3(0.0f), bool clearOpaqueHitAttenuation = true)
+  vec3 shadingNormal = vec3(0.0f), bool clearOpaqueHitAttenuation = true,
+  float4 texCoordBounds = 0..xxxx,
+  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays)
 {
-  MinimalRayInteraction minimalRayInteraction = (MinimalRayInteraction) 0;
-  minimalRayInteraction.coneRadius = coneRadius;
-  
-  Ray viewRay = (Ray) 0;
-  viewRay.spreadAngle = spreadAngle;
-
-  Ray visibilityRay;
-  if (!isThinOpaqueSubsurface)
-  {
-    visibilityRay = rayCreatePosition( minimalRayInteraction, minimalSurfaceInteraction, viewRay, targetPosition, false);
-  }
-  else
-  {
-    visibilityRay = rayCreatePositionSubsurface(
-      minimalRayInteraction, minimalSurfaceInteraction, viewRay, targetPosition, shadingNormal);
-  }
+  Ray visibilityRay = createVisibilityRay(
+    minimalSurfaceInteraction, targetPosition, coneRadius, spreadAngle, isThinOpaqueSubsurface, shadingNormal);
 
   visibilityRay.tMax *= tMaxFactor;
 
@@ -454,7 +529,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
     {
       if (primarySurfaceIndex != SURFACE_INDEX_INVALID)
       {
-        const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[primarySurfaceIndex];
+        const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surfaces[primarySurfaceIndex].surfaceMaterialIndex];
         if (memoryPolymorphicSurfaceMaterial.isOpaque())
         {
           OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial, true);
@@ -481,13 +556,13 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
 
     if (primarySurfaceIndex != SURFACE_INDEX_INVALID)
     {
-      const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[primarySurfaceIndex];
+      const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surfaces[primarySurfaceIndex].surfaceMaterialIndex];
       if (memoryPolymorphicSurfaceMaterial.hasValidDisplacement())
       {
         OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial, true);
         
         pomAttenuation = opaqueSurfaceMaterialInteractionCalcHeightThroughput(
-          minimalSurfaceInteraction, visibilityRay.direction, opaqueSurfaceMaterial, texCoords
+          minimalSurfaceInteraction, visibilityRay.direction, opaqueSurfaceMaterial, texCoords, texCoordBounds
         );
     
         if (pomAttenuation <= 0.001f)
@@ -505,7 +580,10 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   }
 #endif
 
-  VisibilityResult result = traceVisibilityRay<VisibilityMode>(visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace, hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation);
+  VisibilityResult result = traceVisibilityRay<VisibilityMode>(
+    visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace,
+    hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation,
+    allowThinOpaqueSecondaryRays);
 
   // We want to calculate the attenuation from the light to the surface - which is why we use targetPosition (light) and neg-direction (light to surface)
   result.attenuation *= calcVolumetricAttenuation(cb.volumeArgs, none, false, result.hitDistance, targetPosition, -visibilityRay.direction);

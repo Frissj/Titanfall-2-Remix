@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include <algorithm>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
 
@@ -38,21 +40,34 @@
 // paths, which would change the build being measured.
 #define REMIX_SHADER_LIVE_EDIT
 
+#if defined(RTX_USE_PACKAGED_SHADERS)
+#include "rtx_shader_package.h"
+#endif
+
 // Note: Define Shader Classes within an unnamed namespace to avoid violating One Definition Rule 
 //  where multiple Shader Classes with same names could be defined across different cpp causing
 //  definition aliasing.
 
 // Helper macros for managed shader
+// Defining RTX_TEST_SHADER_SOURCE_FORCE_EMBED embeds the shader code even in packaged builds.
+// It is meant for unit test shaders, which are not part of the shader package.
+#if defined(RTX_USE_PACKAGED_SHADERS) && !defined(RTX_TEST_SHADER_SOURCE_FORCE_EMBED)
+#define PLACE_SHADER_CODE(code) \
+  static const uint32_t* getStaticCodeData() { return nullptr; } \
+  static size_t getStaticCodeSize() { return 0; }
+#else
+#define PLACE_SHADER_CODE(code) \
+  static const uint32_t* getStaticCodeData() { return code; } \
+  static size_t getStaticCodeSize() { return sizeof(code); }
+#endif
+
 #define SHADER_SOURCE(className, stage, code) \
 public: \
-  static const uint32_t* getStaticCodeData() { return code; } \
-  static size_t getStaticCodeSize() { return sizeof(code); } \
+  PLACE_SHADER_CODE(code) \
   static const char* getName() { return #code; } \
   static const VkShaderStageFlagBits getStage() { return stage; } \
   static Rc<DxvkShader> getShader() { \
-    Rc<DxvkShader> shader = ShaderManager::getInstance()->getShader<className>(); \
-    shader->setDebugName(getName()); \
-    return shader; \
+    return ShaderManager::getInstance()->getShader<className>(); \
    } \
   struct Ctor { Ctor() { if (getStage() == VK_SHADER_STAGE_COMPUTE_BIT) AutoShaderPipelinePrewarmer::registerComputeShaderForPrewarm([]{ return className::getShader(); }); }}; \
   static Ctor ctor;
@@ -60,9 +75,13 @@ public: \
 #define PREWARM_SHADER_PIPELINE(className) \
   className::Ctor className::ctor
 
+#if defined(RTX_USE_PACKAGED_SHADERS) && !defined(RTX_TEST_SHADER_SOURCE_FORCE_EMBED)
+#define GET_SHADER_VARIANT(stage, className, code) \
+  ShaderManager::getInstance()->getShaderVariant<className>(stage, 0, nullptr, #code)
+#else
 #define GET_SHADER_VARIANT(stage, className, code) \
   ShaderManager::getInstance()->getShaderVariant<className>(stage, sizeof(code), code, #code)
-
+#endif
 
 #define BINDLESS_ENABLED() static const bool requiresGlobalExtraLayout() { return true; }
 
@@ -267,21 +286,33 @@ namespace dxvk {
         info.m_pushBufferSize = T::getPushBufferSize();
         info.m_requiresExtraLayout = T::requiresGlobalExtraLayout();
         info.m_slots = T::getResourceSlots();
-        info.m_staticCode = SpirvCodeBuffer(uint32_t(codeSize / sizeof(uint32_t)), staticCode);
+        info.m_staticCode = getSpirvCode(name, codeSize, staticCode);
         info.m_interfaceInputs = T::getInterfaceInputSlots();
         info.m_interfaceOutputs = T::getInterfaceOutputSlots();
 
-        Rc<DxvkShader> shader = createShader(info);
-        info.m_shader.push_back(shader);
+#ifdef REMIX_SHADER_DEBUG_INFO_PATH
+        loadDebugSpirv(info);
+#endif
 
-        m_shaderMapLock.lock();
+        Rc<DxvkShader> shader = createShader(info);
+#ifndef REMIX_SHADER_LIVE_EDIT
+        // The shader keeps its own copy of the code, and a reload reads fresh code from disk.
+        // NV-DXVK [ShaderLiveEdit]: kept with live edit, whose reload compares against it to swap only what changed.
+        info.m_staticCode = SpirvCodeBuffer();
+#endif
+
+        std::lock_guard lock(m_shaderMapLock);
+        // Another thread may have added the same variant while this one was creating it. The shader that is in the map is
+        // the one to use, because pipelines are matched by the identity of their shaders and a second copy would make a duplicate pipeline.
         pShaderPair = m_shaderMap.find(shaderName);
         if (pShaderPair == m_shaderMap.end()) {
+          info.m_shader.push_back(findOrRegisterShader(shader, info));
           m_shaderMap[shaderName] = info;
+          pShaderPair = m_shaderMap.find(shaderName);
         }
 
-        m_shaderMapLock.unlock();
-        return info.m_shader.back();
+        Rc<DxvkShader> mappedShader = pShaderPair->second.m_shader.back();
+        return mappedShader;
       } else {
 #ifdef REMIX_SHADER_LIVE_EDIT
         // A live C++ patch changed what the shader takes.
@@ -290,9 +321,9 @@ namespace dxvk {
           changeInterface(pShaderPair->second, slots, T::getPushBufferSize());
         }
 #endif
-        Rc<DxvkShader> shader = pShaderPair->second.m_shader.back();
+        Rc<DxvkShader> mappedShader = pShaderPair->second.m_shader.back();
         m_shaderMapLock.unlock();
-        return shader;
+        return mappedShader;
       }
     }
 
@@ -327,9 +358,64 @@ namespace dxvk {
       uint32_t m_interfaceOutputs;
     };
 
+    // Records a shared shader and the layout that variants reusing it must match.
+    struct SharedShader {
+      Rc<DxvkShader> m_shader;
+      std::vector<dxvk::DxvkResourceSlot> m_slots;
+      uint32_t m_pushBufferSize;
+      bool m_requiresExtraLayout;
+      uint32_t m_interfaceInputs;
+      uint32_t m_interfaceOutputs;
+    };
+
     ShaderManager();
     ~ShaderManager();
 
+    // Returns the static code when it is available.
+    // Returns the code of the shader with the given name from rtx_shaders.pkg when the static code is a nullptr.
+    // Returns an empty buffer when the package or the shader is missing.
+    SpirvCodeBuffer getSpirvCode(const char* name, size_t codeSize, const uint32_t* staticCode);
+
+    // Must be called with m_shaderMapLock held.
+    // Returns the shared shader with the given key and the same layout as info.
+    // Returns nullptr when there is none.
+    Rc<DxvkShader> findSharedShader(const DxvkShaderKey& key, const ShaderInfo& info) const {
+      const auto sameSlot = [](const dxvk::DxvkResourceSlot& a, const dxvk::DxvkResourceSlot& b) {
+        return a.slot == b.slot && a.type == b.type && a.view == b.view && a.access == b.access && a.count == b.count && a.flags == b.flags;
+      };
+
+      const auto [first, last] = m_sharedShaders.equal_range(key.hash());
+      for (auto it = first; it != last; ++it) {
+        const SharedShader& shared = it->second;
+        if (shared.m_shader->getShaderKey().eq(key) &&
+            shared.m_pushBufferSize == info.m_pushBufferSize &&
+            shared.m_requiresExtraLayout == info.m_requiresExtraLayout &&
+            shared.m_interfaceInputs == info.m_interfaceInputs &&
+            shared.m_interfaceOutputs == info.m_interfaceOutputs &&
+            std::equal(shared.m_slots.begin(), shared.m_slots.end(), info.m_slots.begin(), info.m_slots.end(), sameSlot)) {
+          return shared.m_shader;
+        }
+      }
+
+      return nullptr;
+    }
+
+    // Variants with identical SPIR-V and layout share one shader, so they all use its prewarmed pipeline.
+    // Must be called with m_shaderMapLock held.
+    // Returns the shared shader that matches info.
+    // Returns shader, after registering it with the device, when there is none.
+    Rc<DxvkShader> findOrRegisterShader(const Rc<DxvkShader>& shader, const ShaderInfo& info) {
+      Rc<DxvkShader> sharedShader = findSharedShader(shader->getShaderKey(), info);
+      if (sharedShader != nullptr) {
+        return sharedShader;
+      }
+
+      m_device->registerShader(shader, true);
+      m_sharedShaders.emplace(shader->getShaderKey().hash(), SharedShader { shader, info.m_slots, info.m_pushBufferSize, info.m_requiresExtraLayout, info.m_interfaceInputs, info.m_interfaceOutputs });
+      return shader;
+    }
+
+    // Returns a shader that is not registered with the device yet. See findOrRegisterShader.
     Rc<DxvkShader> createShader(const ShaderInfo& info) {
       DxvkShaderOptions options;
 
@@ -342,11 +428,16 @@ namespace dxvk {
         options, DxvkShaderConstData());
 
       shader->setDebugName(info.m_name);
-      shader->generateShaderKey();
-      m_device->registerShader(shader, true);
+      shader->generateShaderKey(info.m_staticCode);
 
       return shader;
     }
+
+#ifdef REMIX_SHADER_DEBUG_INFO_PATH
+    // Replaces the embedded SPIR-V with the build's debug info version when that file exists.
+    // See the enable_shader_debug_info Meson option.
+    static void loadDebugSpirv(ShaderInfo& info);
+#endif
 
 #ifdef REMIX_SHADER_LIVE_EDIT
     // Whether the shader was created with these inputs and this push constant size.
@@ -400,7 +491,13 @@ namespace dxvk {
     std::vector<VkDescriptorSetLayout> m_extraLayouts;
 
     std::unordered_map<std::string, ShaderInfo> m_shaderMap;
+    // Maps shader key hashes to shared shaders. Access it only with m_shaderMapLock held.
+    std::unordered_multimap<size_t, SharedShader> m_sharedShaders;
     dxvk::mutex m_shaderMapLock;
+
+#if defined(RTX_USE_PACKAGED_SHADERS)
+    ShaderPackage m_shaderPackage;
+#endif
 
     // Runtime Shader Recompilation State
 

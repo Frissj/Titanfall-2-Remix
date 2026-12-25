@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "rtx_tone_mapping.h"
+#include "rtx_dlss_neural_rendering.h"
 #include "dxvk_device.h"
 
 #include <algorithm>
@@ -42,6 +43,8 @@
 #include <rtx_shaders/psdt_analysis.h>
 #include <rtx_shaders/psdt_downsample.h>
 #include <rtx_shaders/psdt_state.h>
+#include <rtx_shaders/tonemapping_fast_tonemapping.h>
+#include <rtx_shaders/tonemapping_inverse_tonemapping.h>
 #include "rtx_imgui.h"
 #include "rtx/utility/debug_view_indices.h"
 
@@ -91,6 +94,30 @@ namespace dxvk {
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_ILLUM_INPUT)
         RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_PSDT_STATE_INPUT)
         SAMPLER3D(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT)
+      END_PARAMETER()
+    };
+
+    class FastTonemappingShader : public ManagedShader {
+      SHADER_SOURCE(FastTonemappingShader, VK_SHADER_STAGE_COMPUTE_BIT, tonemapping_fast_tonemapping)
+
+      PUSH_CONSTANTS(FastToneMappingArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(TONEMAPPING_APPLY_TONEMAPPING_COLOR_INPUT)
+        RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_TONEMAPPING_EXPOSURE_INPUT)
+        RW_TEXTURE2D(TONEMAPPING_APPLY_TONEMAPPING_COLOR_OUTPUT)
+      END_PARAMETER()
+    };
+
+    class InverseTonemappingShader : public ManagedShader {
+      SHADER_SOURCE(InverseTonemappingShader, VK_SHADER_STAGE_COMPUTE_BIT, tonemapping_inverse_tonemapping)
+
+      PUSH_CONSTANTS(FastToneMappingArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(TONEMAPPING_APPLY_TONEMAPPING_COLOR_INPUT)
+        RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_TONEMAPPING_EXPOSURE_INPUT)
+        RW_TEXTURE2D(TONEMAPPING_APPLY_TONEMAPPING_COLOR_OUTPUT)
       END_PARAMETER()
     };
 
@@ -434,6 +461,14 @@ namespace dxvk {
   DxvkToneMapping::~DxvkToneMapping()  {  }
 
   void DxvkToneMapping::prewarmShaders(DxvkPipelineManager& pipelineManager) const {
+    const auto& dlssNeuralRendering = m_device->getCommon()->metaDlssNeuralRendering();
+    // Prewarm requested neural-rendering shaders while NGX checks support in the background.
+    if (DlssNeuralRendering::enable() &&
+        (!dlssNeuralRendering.isSupportChecked() || dlssNeuralRendering.supportsDlssNeuralRendering())) {
+      FastTonemappingShader::getShader();
+      InverseTonemappingShader::getShader();
+    }
+
     if (RtxOptions::tonemappingMode() != TonemappingMode::Global) {
       return;
     }
@@ -452,16 +487,6 @@ namespace dxvk {
 
     RemixGui::DragFloat("Global Exposure", &exposureBiasObject(), 0.01f, -4.f, 4.f);
     
-    RemixGui::Checkbox("Color Grading Enabled", &colorGradingEnabledObject());
-    if (colorGradingEnabled()) {
-      ImGui::Indent();
-      RemixGui::DragFloat("Contrast", &contrastObject(), 0.01f, 0.f, 1.f);
-      RemixGui::DragFloat("Saturation", &saturationObject(), 0.01f, 0.f, 1.f);
-      RemixGui::DragFloat3("Color Balance", &colorBalanceObject(), 0.01f, 0.f, 1.f);
-      RemixGui::Separator();
-      ImGui::Unindent();
-    }
-
     RemixGui::Checkbox("Tonemapping Enabled", &tonemappingEnabledObject());
     if (tonemappingEnabled()) {
       ImGui::Indent();
@@ -483,7 +508,6 @@ namespace dxvk {
 
         ImGui::Unindent();
       }
-      RemixGui::Separator();
       ImGui::Unindent();
     }
   }
@@ -734,7 +758,7 @@ namespace dxvk {
 
     // Reprojection needs valid motion vectors; without them fall back to the
     // stateless field rather than reprojecting with garbage.
-    const bool motionAvailable = rtOutput.m_primaryScreenSpaceMotionVector.image != nullptr;
+    const bool motionAvailable = rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image != nullptr;
     const bool accumulate = temporalAccumulation() && motionAvailable && m_psdtHasHistory;
 
     // The renderer-side classification signals. All three are plain
@@ -743,9 +767,9 @@ namespace dxvk {
     // falls back to luminance and compactness alone, which is v0.1 behaviour -
     // worse, but not broken.
     const bool gbufferAvailable =
-         rtOutput.m_primarySurfaceFlags.image != nullptr
-      && rtOutput.m_primaryLinearViewZ.image != nullptr
-      && rtOutput.m_primaryAlbedo.image != nullptr;
+         rtOutput.m_downscaled.primarySurfaceFlags.image != nullptr
+      && rtOutput.m_downscaled.primaryLinearViewZ.image != nullptr
+      && rtOutput.m_downscaled.primaryAlbedo.image != nullptr;
     const bool useRendererSignals = rendererSignals() && gbufferAvailable;
 
     const uint32_t readIndex = m_psdtIndex;
@@ -826,10 +850,10 @@ namespace dxvk {
       ScopedGpuProfileZone(ctx, "PSDT: Scene Analysis");
 
       const VkExtent3D motionExtent = motionAvailable
-        ? rtOutput.m_primaryScreenSpaceMotionVector.image->info().extent
+        ? rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image->info().extent
         : m_psdtFieldExtent;
       const VkExtent3D gbufferExtent = useRendererSignals
-        ? rtOutput.m_primaryLinearViewZ.image->info().extent
+        ? rtOutput.m_downscaled.primaryLinearViewZ.image->info().extent
         : m_psdtFieldExtent;
 
       // Same exponential form the base auto exposure and Auto Exposure Plus
@@ -866,14 +890,14 @@ namespace dxvk {
       ctx->bindResourceView(PSDT_ANALYSIS_COLOR_INPUT, colorBuffer.view, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_EXPOSURE_INPUT, exposureView, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_MOTION_INPUT,
-                            motionAvailable ? rtOutput.m_primaryScreenSpaceMotionVector.view
+                            motionAvailable ? rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view
                                             : standIn, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_SURFACE_FLAGS_INPUT,
-                            useRendererSignals ? rtOutput.m_primarySurfaceFlags.view : standIn, nullptr);
+                            useRendererSignals ? rtOutput.m_downscaled.primarySurfaceFlags.view : standIn, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_VIEW_Z_INPUT,
-                            useRendererSignals ? rtOutput.m_primaryLinearViewZ.view : standIn, nullptr);
+                            useRendererSignals ? rtOutput.m_downscaled.primaryLinearViewZ.view : standIn, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_ALBEDO_INPUT,
-                            useRendererSignals ? rtOutput.m_primaryAlbedo.view : standIn, nullptr);
+                            useRendererSignals ? rtOutput.m_downscaled.primaryAlbedo.view : standIn, nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_FIELD_OUTPUT, m_psdtField[writeIndex].views[0], nullptr);
       ctx->bindResourceView(PSDT_ANALYSIS_FIELD_HISTORY_INPUT, m_psdtField[readIndex].view, nullptr);
       ctx->bindResourceSampler(PSDT_ANALYSIS_FIELD_HISTORY_INPUT, mipSampler);
@@ -1223,7 +1247,6 @@ namespace dxvk {
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, ApplyTonemappingShader::getShader());
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-
   }
 
   void DxvkToneMapping::dispatch(
@@ -1263,5 +1286,60 @@ namespace dxvk {
     dispatchApplyToneMapping(ctx, linearSampler, exposureView, inputColorBuffer, rtOutput.m_finalOutput.resource(Resources::AccessType::Write), autoExposureEnabled, forceFinalizeWithACES);
 
     m_resetState = false;
+  }
+
+  void DxvkToneMapping::dispatchFastToneMapping(
+    Rc<RtxContext> ctx,
+    Rc<DxvkImageView> exposureView,
+    const Resources::RaytracingOutput& rtOutput,
+    bool autoExposureEnabled) {
+
+    ScopedGpuProfileZone(ctx, "Fast Tone Mapping");
+
+    // Prepare shader arguments
+    FastToneMappingArgs pushArgs = {};
+    pushArgs.enableAutoExposure = autoExposureEnabled;
+    pushArgs.exposureFactor = exp2f(exposureBias() + RtxOptions::calcUserEVBias()); // ev100
+
+    const Resources::Resource& inputColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::Read);
+    const VkExtent3D workgroups = util::computeBlockCount(inputColorTexture.view->imageInfo().extent, VkExtent3D { 16 , 16, 1 });
+
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_COLOR_INPUT, inputColorTexture.view, nullptr);
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_EXPOSURE_INPUT, exposureView, nullptr);
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_COLOR_OUTPUT, rtOutput.m_neuralRenderingInput.resource(Resources::AccessType::Write).view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, FastTonemappingShader::getShader());
+    ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  void DxvkToneMapping::dispatchInverseToneMapping(
+    Rc<RtxContext> ctx,
+    Rc<DxvkImageView> exposureView,
+    const Resources::RaytracingOutput& rtOutput,
+    bool autoExposureEnabled) {
+
+    ScopedGpuProfileZone(ctx, "Inverse Tone Mapping");
+
+    // Prepare shader arguments
+    FastToneMappingArgs pushArgs = {};
+    pushArgs.enableAutoExposure = autoExposureEnabled;
+    pushArgs.exposureFactor = exp2f(exposureBias() + RtxOptions::calcUserEVBias()); // ev100
+    // Highlight recovery (inverse-tonemap only path)
+    pushArgs.enableHighlightRecovery = DlssNeuralRendering::enableHighlightRecovery() ? 1u : 0u;
+    {
+      const Vector4& t = DlssNeuralRendering::highlightRecoveryThresholds();
+      pushArgs.highlightRecoveryThresholds = vec4(t.x, t.y, t.z, t.w);
+    }
+
+    const Resources::Resource& inputColorTexture = rtOutput.m_neuralRenderingOutput.resource(Resources::AccessType::Read);
+    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    const VkExtent3D workgroups = util::computeBlockCount(inputColorTexture.view->imageInfo().extent, VkExtent3D { 16 , 16, 1 });
+
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_COLOR_INPUT, inputColorTexture.view, nullptr);
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_EXPOSURE_INPUT, exposureView, nullptr);
+    ctx->bindResourceView(TONEMAPPING_APPLY_TONEMAPPING_COLOR_OUTPUT, inOutColorTexture.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, InverseTonemappingShader::getShader());
+    ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 }

@@ -24,6 +24,7 @@
 #include <cassert>
 #include <atomic>
 #include <algorithm>
+#include <limits>
 
 #include "rtx_light_manager.h"
 #include "rtx_context.h"
@@ -36,6 +37,7 @@
 #include "math.h"
 #include "rtx_lights.h"
 #include "rtx_intersection_test.h"
+#include "rtx_sparse_rendering.h"
 // NV-DXVK [TF2.LightContrib.diag]: included for the once-per-N-frames
 // scene-flag snapshot logged alongside [LightContrib.all]. Diagnostic
 // reads only — no behavior dependency.
@@ -427,18 +429,21 @@ namespace dxvk {
         if (!oldFallbackLightPresent || s_fallbackLightDirty) {
           // Create the Distant Fallback Light
           const auto oldDirectionalLightBufferIndex = oldFallbackLightPresent ? m_fallbackLight->getBufferIdx() : 0;
+          const auto oldDirectionalLightIdentity = oldFallbackLightPresent ? m_fallbackLight->getStableIdentity() : kInvalidLightIdentity;
 
           s_fallbackLightDirty = false;
           m_fallbackLight.emplace(RtDistantLight(
             // Note: Distant light direction must be normalized, but a non-normalized direction is provided as an option.
             normalize(fallbackLightDirection()),
             fallbackLightAngle() * kDegreesToRadians / 2.0f,
-            fallbackLightRadiance()
+            fallbackLightRadiance(),
+            fallbackLightVolumetricRadianceScale()
           ));
 
           if (oldFallbackLightPresent) {
             // Note: Carry buffer index over from previous frame if the fallback light was present on the last frame.
             m_fallbackLight->setBufferIdx(oldDirectionalLightBufferIndex);
+            m_fallbackLight->setStableIdentity(oldDirectionalLightIdentity);
           }
         }
       } else if (type == FallbackLightType::Sphere) {
@@ -448,6 +453,7 @@ namespace dxvk {
         s_fallbackLightDirty = false;
 
         const auto oldSphereLightBufferIndex = oldFallbackLightPresent ? m_fallbackLight->getBufferIdx() : 0;
+        const auto oldSphereLightIdentity = oldFallbackLightPresent ? m_fallbackLight->getStableIdentity() : kInvalidLightIdentity;
 
         const auto enableFallback = enableFallbackLightShaping();
 
@@ -477,7 +483,8 @@ namespace dxvk {
           mainCamera.getPosition() + fallbackLightPositionOffset(),
           fallbackLightRadiance(),
           fallbackLightRadius(),
-          RtLightShaping(shapingEnabled, primaryAxis, cosConeAngle, coneSoftness, focusExponent)
+          RtLightShaping(shapingEnabled, primaryAxis, cosConeAngle, coneSoftness, focusExponent),
+          fallbackLightVolumetricRadianceScale()
         ));
 
         // Update light dynamic properties
@@ -488,6 +495,7 @@ namespace dxvk {
         if (oldFallbackLightPresent) {
           // Note: Carry buffer index over from previous frame if the fallback light was present on the last frame.
           m_fallbackLight->setBufferIdx(oldSphereLightBufferIndex);
+          m_fallbackLight->setStableIdentity(oldSphereLightIdentity);
         }
       }
     } else if (
@@ -553,9 +561,9 @@ namespace dxvk {
       ++m_lightTypeRanges[static_cast<uint32_t>(light.getType())].count;
       ++m_currentActiveLightCount;
 
-      // Note: Highest light index reserved for the invalid index sentinel.
-      if (m_currentActiveLightCount == LIGHT_INDEX_INVALID) {
-        ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing support more than 65535 lights currently, skipping some lights for now.")));
+      // Note: The two highest light indices are reserved for the invalid index sentinel and the environment light.
+      if (m_currentActiveLightCount == LIGHT_INDEX_ENVIRONMENT) {
+        ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing supports at most 65534 lights currently, skipping some lights for now.")));
         break;
       }
     }
@@ -641,11 +649,30 @@ namespace dxvk {
     // Clear all slots to new light
     memset(m_lightMappingData.data(), kNewLightIdx, sizeof(uint16_t) * m_lightMappingData.size());
 
+    // RTXDI never reuses at inactive pixels, so their reservoirs go stale across light renumbering.
+    const bool sparseRenderingEnabled = SparseRendering::isEnabledByOptions();
+    // One extra update after sparse rendering turns off resolves those stale reservoirs before the one-frame light mapping takes over.
+    const bool buildLightIdentityTable = sparseRenderingEnabled || m_sparseRenderingEnabledLastUpdate;
+    m_sparseRenderingEnabledLastUpdate = sparseRenderingEnabled;
+
+    // Section A [0, N) maps current light index to light identity; 
+    // section B [N, 2N) is sorted by identity for the GPU's identity->index binary search. 
+    // Zero-initialised so any unused slot holds the "no identity" value (0).
+    if (buildLightIdentityTable) {
+      m_lightIdentityData.assign(static_cast<size_t>(m_currentActiveLightCount) * 2, LightIdentityGpuEntry {});
+    } else {
+      m_lightIdentityData.clear();
+    }
+
     // Write the light data into the previously allocated ranges
     for (auto&& linearizedLight : m_linearizedLights) {
       RtLight& light = *linearizedLight;
 
       if (light.getColorAndIntensity().w > 0 && lightsWritten < m_currentActiveLightCount) {
+        if (light.getStableIdentity() == kInvalidLightIdentity) {
+          light.setStableIdentity(allocateLightIdentity());
+        }
+
         // Find the buffer location for this light
         LightRange& range = m_lightTypeRanges[static_cast<uint32_t>(light.getType())];
         uint32_t newBufferIdx = range.offset + range.count;
@@ -657,6 +684,14 @@ namespace dxvk {
 
         // Also a mapping from current light idx to previous (for unbiased resampling)
         m_lightMappingData[newBufferIdx] = light.getBufferIdx();
+
+        // Record this light's stable identity indexed by its current buffer position (section A).
+        // This lets a reservoir recover the light after renumbering, regardless of its age or
+        // changes to the light's transform and other properties.
+        if (buildLightIdentityTable) {
+          m_lightIdentityData[newBufferIdx].identity = light.getStableIdentity();
+          m_lightIdentityData[newBufferIdx].index = newBufferIdx;
+        }
 
         // Prepare data for GPU
         size_t dataOffset = newBufferIdx * kLightGPUSize;
@@ -672,6 +707,17 @@ namespace dxvk {
         // This light is either disabled or didn't fit into the buffer, so set its buffer index to invalid.
         light.setBufferIdx(kNewLightIdx);
       }
+    }
+
+    // Build the sorted section (B) of the identity table from section (A) so the GPU can map a
+    // reservoir's stored identity back to its current index via binary search.
+    if (buildLightIdentityTable && m_currentActiveLightCount > 0) {
+      std::copy_n(m_lightIdentityData.begin(), m_currentActiveLightCount,
+                  m_lightIdentityData.begin() + m_currentActiveLightCount);
+      std::sort(m_lightIdentityData.begin() + m_currentActiveLightCount, m_lightIdentityData.end(),
+                [](const LightIdentityGpuEntry& a, const LightIdentityGpuEntry& b) {
+                  return a.identity < b.identity;
+                });
     }
 
     // Allocate the light buffer and copy its contents from host to device memory
@@ -694,6 +740,11 @@ namespace dxvk {
       m_lightMappingBuffer = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "Light Mapping Buffer");
     }
     
+    info.size = align(m_lightIdentityData.size() * sizeof(LightIdentityGpuEntry), kBufferAlignment);
+    if (info.size > 0 && (m_lightIdentityBuffer == nullptr || info.size > m_lightIdentityBuffer->info().size)) {
+      m_lightIdentityBuffer = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "Light Identity Buffer");
+    }
+    
     if (!m_lightsGPUData.empty()) {
       ctx->writeToBuffer(m_lightBuffer, 0, m_lightsGPUData.size(), m_lightsGPUData.data());
     }
@@ -702,27 +753,18 @@ namespace dxvk {
       ctx->writeToBuffer(m_lightMappingBuffer, 0, m_lightMappingData.size() * sizeof(uint16_t), m_lightMappingData.data());
     }
 
+    if (!m_lightIdentityData.empty()) {
+      ctx->writeToBuffer(m_lightIdentityBuffer, 0, m_lightIdentityData.size() * sizeof(LightIdentityGpuEntry), m_lightIdentityData.data());
+    }
+
     // If there are no lights with >0 intensity, then clear the list...
     if (m_currentActiveLightCount == 0)
       clear();
 
-    // Generate a GPU dome light if necessary
-    {
-      // reset state
-      m_gpuDomeLightArgs.active = false;
-      m_gpuDomeLightArgs.radiance = Vector3(0.0f);
-      m_gpuDomeLightArgs.textureIndex = BINDING_INDEX_INVALID;
-      DomeLight activeDomeLight;
-      if (getActiveDomeLight(activeDomeLight)) {
-        // Ensures a texture stays in VidMem
-        SceneManager& sceneManager = device()->getCommon()->getSceneManager();
-        sceneManager.trackTexture(activeDomeLight.texture, m_gpuDomeLightArgs.textureIndex, true, false);
-
-        if (m_gpuDomeLightArgs.textureIndex != BINDING_INDEX_INVALID) {
-          m_gpuDomeLightArgs.active = true;
-          m_gpuDomeLightArgs.radiance = activeDomeLight.radiance;
-          m_gpuDomeLightArgs.worldToLightTransform = activeDomeLight.worldToLight;
-        }
+    // Note: An API light that was not drawn has no slot in this light buffer, which the next frame maps from.
+    for (auto& [handle, light] : m_externalLights) {
+      if (m_externalActiveLightList.count(handle) == 0) {
+        light.setBufferIdx(kNewLightIdx);
       }
     }
 
@@ -893,8 +935,10 @@ namespace dxvk {
     }
 
     // Reset external active light list.
-    m_externalActiveDomeLight = nullptr;
     m_externalActiveLightList.clear();
+
+    // Note: A removed light's buffer index only maps to the buffer that was just replaced.
+    m_removedExternalLights.clear();
   }
 
   static const float kNotSimilar = -1.f;
@@ -949,6 +993,15 @@ namespace dxvk {
     // This is somewhat of a blank slate currently to allow for future improvement.
     out.isStaticCount = 0; // This light is not static anymore.
     out.setBufferIdx(in.getBufferIdx());  // We remapped this light.
+    out.setStableIdentity(in.getStableIdentity());
+  }
+
+  uint32_t LightManager::allocateLightIdentity() {
+    if (m_nextLightIdentity > std::numeric_limits<uint32_t>::max()) {
+      throw DxvkError("Light identity space exhausted");
+    }
+
+    return static_cast<uint32_t>(m_nextLightIdentity++);
   }
 
   RtLight* LightManager::addLight(const RtLight& rtLight, const DrawCallState& drawCallState, const RtLightAntiCullingType antiCullingType) {
@@ -1023,16 +1076,20 @@ namespace dxvk {
           // If this light hasnt moved for N frames, put it to sleep.  This is a defeat device to stop games aggressively ramping up/down intensity as lights 
           if (isStaticCount < RtxOptions::getNumFramesToPutLightsToSleep()) {
             uint32_t bufferIdx = foundLightIt->second.getBufferIdx();
+            uint32_t stableIdentity = foundLightIt->second.getStableIdentity();
             foundLightIt->second = rtLight;
             foundLightIt->second.setBufferIdx(bufferIdx);
+            foundLightIt->second.setStableIdentity(stableIdentity);
           }
 
           // Still static, so increment our counter.
           foundLightIt->second.isStaticCount = isStaticCount + 1;
         } else {
           uint32_t bufferIdx = foundLightIt->second.getBufferIdx();
+          uint32_t stableIdentity = foundLightIt->second.getStableIdentity();
           foundLightIt->second = rtLight;
           foundLightIt->second.setBufferIdx(bufferIdx);
+          foundLightIt->second.setStableIdentity(stableIdentity);
         }
 
         // We saw this light so bump its frame counter.
@@ -1114,58 +1171,49 @@ namespace dxvk {
     }
     assert(light->getExternallyTrackedLightId() != kInvalidExternallyTrackedLightId && " light passed to updateExternallyTrackedLight is not actually externally tracked.");
     uint16_t bufferIdx = light->getBufferIdx();
+    uint32_t stableIdentity = light->getStableIdentity();
     *light = newLight;
     light->setBufferIdx(bufferIdx);
+    light->setStableIdentity(stableIdentity);
   }
 
   void LightManager::addExternalLight(remixapi_LightHandle handle, const RtLight& rtlight) {
+    m_externalLights.insert(m_removedExternalLights.extract(handle));
+
     auto found = m_externalLights.find(handle);
     if (found != m_externalLights.end()) {
       // TODO: warn the user about id collision,
       //       or just overwriting existing one is fine?
+      uint32_t bufferIdx = found->second.getBufferIdx();
+      uint32_t stableIdentity = found->second.getStableIdentity();
       found->second = rtlight;
+      found->second.setBufferIdx(bufferIdx);
+      found->second.setStableIdentity(stableIdentity);
     } else {
       m_externalLights.emplace(handle, rtlight);
     }
   }
 
   void LightManager::removeExternalLight(remixapi_LightHandle handle) {
-    m_externalLights.erase(handle);
+    if (!m_lightDebugUILock.owns_lock()) {
+      m_lightDebugUILock.lock();
+    }
+
+    auto removed = m_externalLights.extract(handle);
+
+    // A light without a stable identity was never written to a light buffer, so it has no RTXDI history to keep.
+    // It is still retained while the last linearized light list points to it.
+    if (!removed.empty() &&
+        (removed.mapped().getStableIdentity() != kInvalidLightIdentity ||
+         std::find(m_linearizedLights.begin(), m_linearizedLights.end(), &removed.mapped()) != m_linearizedLights.end())) {
+      m_removedExternalLights.insert(std::move(removed));
+    }
     m_externalDomeLights.erase(handle);
   }
 
-  bool LightManager::getActiveDomeLight(DomeLight& domeLightOut) {
-    if (m_externalActiveDomeLight == nullptr) {
-      return false;
-    }
-
-    if (m_externalDomeLights.size() == 0) {
-      m_externalActiveDomeLight = nullptr;
-      return false;
-    }
-
-    auto found = m_externalDomeLights.find(m_externalActiveDomeLight);
-    if (found == m_externalDomeLights.end()) {
-      // Invalid active dome light, reset it
-      m_externalActiveDomeLight = nullptr;
-      return false;
-    }
-
-    domeLightOut = found->second;
-
-    return true;
-  }
-
-  const DomeLightArgs& LightManager::getDomeLightArgs() {
-    const remixapi_LightHandle activeDomeLightHandle = m_externalActiveDomeLight;
-    DomeLight activeDomeLight;
-    if (!getActiveDomeLight(activeDomeLight) && activeDomeLightHandle != nullptr) {
-      m_gpuDomeLightArgs.active = false;
-      m_gpuDomeLightArgs.radiance = Vector3(0.0f);
-      m_gpuDomeLightArgs.textureIndex = BINDING_INDEX_INVALID;
-    }
-
-    return m_gpuDomeLightArgs;
+  const DomeLight* LightManager::getExternalDomeLight(remixapi_LightHandle handle) const {
+    const auto found = m_externalDomeLights.find(handle);
+    return found != m_externalDomeLights.end() ? &found->second : nullptr;
   }
 
   void LightManager::addExternalDomeLight(remixapi_LightHandle handle, const DomeLight& domeLight) {
@@ -1182,8 +1230,6 @@ namespace dxvk {
   void LightManager::addExternalLightInstance(remixapi_LightHandle enabledLight) {
     if (m_externalLights.find(enabledLight) != m_externalLights.end()) {
       m_externalActiveLightList.insert(enabledLight);
-    } else if (m_externalDomeLights.find(enabledLight) != m_externalDomeLights.end() && m_externalActiveDomeLight == nullptr) {
-      m_externalActiveDomeLight = enabledLight;
     }
   }
 

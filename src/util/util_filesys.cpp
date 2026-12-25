@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "util_filesys.h"
+#include "util_env.h"
 
 #include "log/log.h"
 
@@ -96,6 +97,22 @@ std::optional<std::ofstream> createDirectoriesAndOpenFile(const std::filesystem:
   return outputFile;
 }
 
+// Writes a byte to a new file, because folder attributes do not reflect ACLs such as those on Program Files.
+bool isDirWritable(const std::filesystem::path& dir) {
+  // CREATE_NEW never opens an existing file, and FILE_FLAG_DELETE_ON_CLOSE removes the probe even if the process dies.
+  const std::filesystem::path probePath = dir / format(".remix_write_probe_", GetCurrentProcessId());
+  const HANDLE file = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const char byte = 0;
+  DWORD written = 0;
+  const bool ok = WriteFile(file, &byte, 1, &written, nullptr) && written == 1;
+  CloseHandle(file);
+  return ok;
+}
+
 
 
 bool RtxFileSys::s_bInit = false;
@@ -134,9 +151,16 @@ void RtxFileSys::init(const std::string rootPath) {
 }
 
 void RtxFileSys::print() {
+  Logger::debug(format("[RtxFileSys] Remix dir:   ", s_paths[Remix]));
   Logger::debug(format("[RtxFileSys] Mods dir:    ", s_paths[Mods]));
   Logger::debug(format("[RtxFileSys] Capture dir: ", s_paths[Captures]));
   Logger::debug(format("[RtxFileSys] Logs dir:    ", s_paths[Logs]));
+}
+
+void RtxFileSys::lazyInit() {
+  const auto exePath = env::getExePath();
+  const auto exeDir = std::filesystem::path(exePath).parent_path();
+  init(exeDir.string());
 }
 
 }

@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -150,6 +150,19 @@ void adjustProbabilityValue(inout float value, float zeroThreshold, float minPro
   }
 
   // Clamp any probabilities to the minimum if they are below it
+
+  value = max(value, minProbability);
+}
+
+// Zeroes the probability only when the support is at or below the threshold as well.
+void adjustProbabilityValue(inout float value, float support, float zeroThreshold, float minProbability)
+{
+  if (max(value, support) <= zeroThreshold)
+  {
+    value = 0.0f;
+
+    return;
+  }
 
   value = max(value, minProbability);
 }

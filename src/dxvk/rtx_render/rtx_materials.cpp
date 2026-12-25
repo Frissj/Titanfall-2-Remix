@@ -71,6 +71,14 @@ const UvDistortion* UvDistortion::find(uint32_t id) {
   return id != 0 && id <= g_uvDistortionCount.load(std::memory_order_acquire) ? &g_uvDistortions[id - 1] : nullptr;
 }
 
+// The default legacy material is rebuilt after an option it reads changed.
+// as() and the options' change callbacks both run on the CS thread.
+static bool s_defaultLegacyOpaqueMaterialChanged = true;
+
+void LegacyMaterialDefaults::onDefaultChanged(DxvkDevice*) {
+  s_defaultLegacyOpaqueMaterialChanged = true;
+}
+
 XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   // Only fields consumed by determineMaterialData(), mergeLegacyMaterial(), and
   // InstanceManager surface alpha/blend setup. D3DMATERIAL9 constants, color-source
@@ -98,8 +106,9 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
     uint8_t textureAlphaArg2Source;
     uint8_t textureAlphaOperation;
     uint8_t isTextureFactorBlend;
+    uint8_t textureFactorFade;
     uint8_t isVertexColorBakedLighting;
-    uint8_t padding[7];
+    uint8_t padding[6];
   };
 
   LegacyMaterialIdentityHashData data{};
@@ -125,9 +134,15 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   data.textureAlphaArg2Source = static_cast<uint8_t>(textureAlphaArg2Source);
   data.textureAlphaOperation = static_cast<uint8_t>(textureAlphaOperation);
   data.isTextureFactorBlend = isTextureFactorBlend ? 1u : 0u;
+  data.textureFactorFade = static_cast<uint8_t>(textureFactorFade);
   data.isVertexColorBakedLighting = isVertexColorBakedLighting ? 1u : 0u;
 
-  return hashStructByMemory<LegacyMaterialIdentityHashData,
+  // NV-DXVK: fold in the inputs this fork's conversion reads on top of upstream's
+  // (the PBR and TF2 aux textures, the emissive tint, the source* markers). Without
+  // them the preserve path would keep a material whose tint or texture changed.
+  const XXH64_hash_t conversionKey = getOpaqueConversionKey() ^ (sourcePsWritesCoverageMask ? 1ull : 0ull);
+
+  return XXH64(&conversionKey, sizeof(conversionKey), hashStructByMemory<LegacyMaterialIdentityHashData,
       &LegacyMaterialIdentityHashData::colorTextureHash0,
       &LegacyMaterialIdentityHashData::colorTextureHash1,
       &LegacyMaterialIdentityHashData::samplerHash0,
@@ -150,8 +165,9 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
       &LegacyMaterialIdentityHashData::textureAlphaArg2Source,
       &LegacyMaterialIdentityHashData::textureAlphaOperation,
       &LegacyMaterialIdentityHashData::isTextureFactorBlend,
+      &LegacyMaterialIdentityHashData::textureFactorFade,
       &LegacyMaterialIdentityHashData::isVertexColorBakedLighting,
-      &LegacyMaterialIdentityHashData::padding>(data);
+      &LegacyMaterialIdentityHashData::padding>(data));
 }
 
 bool getEnableDiffuseLayerOverrideHack() {
@@ -288,12 +304,16 @@ XXH64_hash_t LegacyMaterialData::getOpaqueConversionKey() const {
 
 template<> OpaqueMaterialData LegacyMaterialData::as() const {
   // Legacy materials have parameters that can directly carry over onto the opaque material.
-  // NV-DXVK [perf]: createDefault() already returns a fresh value-typed default;
-  // move/copy-elide it straight into opaqueMat instead of materializing a separate
-  // `defaultLegacyOpaqueMaterial` and copy-constructing from it. That dropped one
-  // full OpaqueMaterialData copy (a large struct holding ~18 TextureRefs) per
-  // conversion — and this runs once per no-replacement draw, i.e. ~every TF2 draw.
-  OpaqueMaterialData opaqueMat = createDefault();
+  // NV-DXVK [perf]: this runs once per no-replacement draw, i.e. ~every TF2 draw, so it
+  // makes exactly one full OpaqueMaterialData copy (a large struct holding ~18 TextureRefs).
+  // createDefault() reads the options and hashes the material, so it runs only after one of its options changed
+  static OpaqueMaterialData defaultLegacyOpaqueMaterial;
+  if (s_defaultLegacyOpaqueMaterialChanged) {
+    s_defaultLegacyOpaqueMaterialChanged = false;
+    defaultLegacyOpaqueMaterial = createDefault();
+  }
+  // Copy off the defaults, and make dynamic adjustments for the remaining params from this legacy material
+  OpaqueMaterialData opaqueMat(defaultLegacyOpaqueMaterial);
   if (LegacyMaterialDefaults::useAlbedoTextureIfPresent()) {
     opaqueMat.setAlbedoOpacityTextureDeferred(getColorTexture());
   }

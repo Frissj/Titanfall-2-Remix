@@ -22,7 +22,10 @@
 #pragma once
 
 #include "rtx_initializer.h"
+#include "rtx_scene_manager.h"
+#include "rtx_asset_replacer.h"
 #include "rtx_options.h"
+#include "rtx_opacity_micromap_manager.h"
 #include "../../util/thread.h"
 #include "dxvk_context.h"
 #include "dxvk_device.h"
@@ -38,10 +41,29 @@
 #include "rtx_tone_mapping.h"
 #include "rtx_neural_radiance_cache.h"
 #include "rtx_ray_reconstruction.h"
+#include "rtx_geometry_initializer.h"
 
 namespace dxvk {
   RtxInitializer::RtxInitializer(DxvkDevice* device)
   : CommonDeviceObject(device) { 
+  }
+
+  void RtxInitializer::onDestroy() {
+    // Raised before the joins below so the asset loaders abandon their prim walks rather
+    // than running the stage to completion - otherwise quitting while enhancements load
+    // blocks for the whole remaining load and looks like a hang.
+    if (auto& replacer = m_device->getCommon()->getSceneManager().getAssetReplacer()) {
+      replacer->cancelLoading();
+    }
+
+    waitForShaderPrewarm();
+
+    if (m_asyncAssetLoadThread.joinable()) {
+      if (!m_assetsLoaded) {
+        Logger::warn("Async asset loading thread is running while device is being destroyed! Attempting to join...");
+      }
+      m_asyncAssetLoadThread.join();
+    }
   }
 
   void RtxInitializer::initialize() {
@@ -55,6 +77,12 @@ namespace dxvk {
     DxvkObjects* pCommon = m_device->getCommon();
     pCommon->getTextureManager().startAsync();
 #endif
+
+    m_device->getCommon()->getGeometryInitializer().start();
+
+    const VkPhysicalDeviceProperties& gpuProperties = m_device->adapter()->devicePropertiesExt().core.properties;
+    GpuOverrides::setCurrentGpu(gpuProperties.vendorID, gpuProperties.deviceID);
+    GpuOverrides::logInvalidEntries();
 
     // Initialize RTX settings presets
     // Todo: Improve this preset override functionality [REMIX-1482]
@@ -90,8 +118,13 @@ namespace dxvk {
     ShaderManager::getInstance()->addGlobalExtraLayout(pCommon->getSceneManager().getBindlessResourceManager().getGlobalBindlessTableLayout(BindlessResourceManager::Textures));
     ShaderManager::getInstance()->addGlobalExtraLayout(pCommon->getSceneManager().getBindlessResourceManager().getGlobalBindlessTableLayout(BindlessResourceManager::Samplers));
 
+    // Opacity micromap support selects the ray tracing pipeline variants, so it has to be known before prewarming picks them.
+    RtxOptions::setIsOpacityMicromapSupported(OpacityMicromapManager::checkIsOpacityMicromapSupported(*m_device));
+
     // Need to promote all of the hardware support Options before prewarming shaders.
     RtxOptionManager::applyPendingValues(m_device, /* forceOnChange */ true);
+    // Nothing has been rendered yet, so a clear that the option callbacks requested needs no context.
+    pCommon->getSceneManager().clearIfRequested(nullptr);
 
     // Kick off shader prewarming
     startPrewarmShaders();

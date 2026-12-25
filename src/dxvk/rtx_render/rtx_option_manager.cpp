@@ -35,6 +35,9 @@ namespace dxvk {
   // This should only ever be modified or read on the dxvk-cs thread.
   bool RtxOptionManager::s_drawcallTranslationInvalid = false;
 
+  // Thread-local: each thread tracks its own active RtxOptionInvalidationScope independently.
+  thread_local uint32_t RtxOptionInvalidationScope::s_requiredFlags = 0;
+
   // ============================================================================
   // RtxOptionManager static method implementations
   // ============================================================================
@@ -64,7 +67,8 @@ namespace dxvk {
   RtxOptionLayer* RtxOptionManager::acquireLayer(
     const std::string& configPath, const RtxOptionLayerKey& layerKey,
     float blendStrength, float blendThreshold,
-    bool isSystemLayer, const Config* config) {
+    bool isSystemLayer, const Config* config, bool initiallyEnabled,
+    ConfigFileLoadFailureBehavior fileLoadFailureBehavior) {
     
     std::lock_guard<std::mutex> lock(s_layerMutex);
     
@@ -108,7 +112,12 @@ namespace dxvk {
     if (config) {
       layer = std::make_unique<RtxOptionLayer>(*config, configPath, effectiveLayerKey, blendStrength, blendThreshold);
     } else if (!configPath.empty()) {
-      layer = std::make_unique<RtxOptionLayer>(Config::getOptionLayerConfig(configPath), configPath, effectiveLayerKey, blendStrength, blendThreshold);
+      bool fileRead = false;
+      Config loadedConfig = Config::getOptionLayerConfig(configPath, &fileRead);
+      if (!fileRead && fileLoadFailureBehavior == ConfigFileLoadFailureBehavior::Fail) {
+        return nullptr;
+      }
+      layer = std::make_unique<RtxOptionLayer>(loadedConfig, configPath, effectiveLayerKey, blendStrength, blendThreshold);
     } else {
       // Create an empty layer with no file
       layer = std::make_unique<RtxOptionLayer>(Config(), configPath, effectiveLayerKey, blendStrength, blendThreshold);
@@ -116,6 +125,7 @@ namespace dxvk {
     
     // Insert into the registry
     RtxOptionLayer* result = layer.get();
+    result->m_enabled = initiallyEnabled;
     layerMap.emplace(result->getLayerKey(), std::move(layer));
     
     // Increment reference count for the new layer
@@ -140,8 +150,8 @@ namespace dxvk {
       // Remove the layer values from all RtxOptions
       // Note: NoReset flag is NOT checked here - when a layer is completely removed,
       // all its values should be removed. NoReset only applies to layer reset/clear operations.
-      auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
-      for (auto& rtxOptionMapEntry : globalRtxOptions) {
+      const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+      for (auto& rtxOptionMapEntry : *globalRtxOptions) {
         RtxOptionImpl& rtxOption = *rtxOptionMapEntry.second;
         rtxOption.disableLayerValue(layer);
       }
@@ -202,9 +212,14 @@ namespace dxvk {
     };
     dbgWrite(std::string("=== applyPendingValues force=") + (forceOnChange ? "1" : "0"));
 
+    // API writes wait until the onChange callbacks have settled, so none can arrive between resolve passes.
+    std::lock_guard<std::mutex> apiWriteLock(s_apiWriteMutex);
+
     // First, process all pending layer changes (blend strength requests, enable/disable)
     {
       const auto tLayerStart = Clock::now();
+      // Layers cannot be acquired or released while queued dynamic edits are matched to them.
+      std::lock_guard<std::mutex> layerLock(s_layerMutex);
       std::unique_lock<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
 
       // Resolve pending requests and apply changes for each layer
@@ -212,18 +227,21 @@ namespace dxvk {
         optionLayerPtr->resolvePendingRequests();
         optionLayerPtr->applyPendingChanges();
       }
+
+      applyValueRequests();
       layerSyncUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tLayerStart).count();
     }
 
     // Then resolve dirty options and invoke callbacks
-    constexpr static int32_t maxResolves = 4;
     int32_t numResolves = 0;
 
-    // Iteratively resolve dirty options, invoke callbacks, repeat until none left
-    while (numResolves < maxResolves) {
-      passCount++;
-      std::unique_lock<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
+    // Other threads mark options dirty whenever the lock is released, so it stays held from the
+    // last check of the dirty map until the map is cleared.
+    std::unique_lock<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
 
+    // Iteratively resolve dirty options, invoke callbacks, repeat until none left
+    while (numResolves < kMaxResolves) {
+      passCount++;
       auto& dirtyOptions = getDirtyOptionMap();
       dbgWrite(std::string("  pass ") + std::to_string(numResolves)
                + " dirtyCount=" + std::to_string(dirtyOptions.size()));
@@ -274,16 +292,17 @@ namespace dxvk {
       numResolves++;
 
       // If callbacks didn't generate any dirtied options, bail
+      lock.lock();
       if (dirtyOptions.empty()) {
         break;
       }
     }
 
 #if RTX_OPTION_DEBUG_LOGGING
-    const bool unresolvedChanges = numResolves == maxResolves && !getDirtyOptionMap().empty();
+    const bool unresolvedChanges = numResolves == kMaxResolves && !getDirtyOptionMap().empty();
     if (unresolvedChanges) {
       auto& dirtyOptions = getDirtyOptionMap();
-      Logger::warn(str::format("Dirty RtxOptions remaining after ", maxResolves, " passes, suggesting cyclic dependency."));
+      Logger::warn(str::format("Dirty RtxOptions remaining after ", kMaxResolves, " passes, suggesting cyclic dependency."));
       for (auto& rtxOption : dirtyOptions) {
         Logger::warn(str::format("- Abandoned resolve of option ", rtxOption.second->m_name));
       }
@@ -361,8 +380,8 @@ namespace dxvk {
   void RtxOptionManager::logEffectiveValues() {
     Logger::info("Effective RtxOption values (after all config layers and migrations):");
     
-    auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
-    for (const auto& [hash, optionPtr] : globalRtxOptions) {
+    const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+    for (const auto& [hash, optionPtr] : *globalRtxOptions) {
       const RtxOptionImpl& rtxOption = *optionPtr;
       if (!rtxOption.isDefault()) {
         Logger::info(str::format("  ", rtxOption.getFullName(), " = ", rtxOption.getResolvedValueAsString()));
@@ -373,8 +392,8 @@ namespace dxvk {
   void RtxOptionManager::markOptionsWithCallbacksDirty() {
     std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
     
-    auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
-    for (auto& [hash, optionPtr] : globalRtxOptions) {
+    const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+    for (auto& [hash, optionPtr] : *globalRtxOptions) {
       RtxOptionImpl& rtxOption = *optionPtr;
       if (rtxOption.m_onChangeCallback) {
         rtxOption.markDirty();
@@ -390,9 +409,9 @@ namespace dxvk {
     std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
     
     size_t removedCount = 0;
-    auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+    const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
     
-    for (auto& [hash, optionPtr] : globalRtxOptions) {
+    for (auto& [hash, optionPtr] : *globalRtxOptions) {
       RtxOptionImpl& rtxOption = *optionPtr;
       
       if (!rtxOption.hasValueInLayer(layer)) {
@@ -408,7 +427,7 @@ namespace dxvk {
     
     if (removedCount > 0) {
       bool hasRemainingSettings = false;
-      for (auto& [hash, optionPtr] : globalRtxOptions) {
+      for (auto& [hash, optionPtr] : *globalRtxOptions) {
         if (optionPtr->hasValueInLayer(layer)) {
           hasRemainingSettings = true;
           break;
@@ -422,8 +441,8 @@ namespace dxvk {
   }
 
   void RtxOptionManager::writeOptions(Config& options, const RtxOptionLayer* layer, bool changedOptionsOnly) {
-    auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
-    for (auto& pPair : globalRtxOptions) {
+    const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+    for (auto& pPair : *globalRtxOptions) {
       auto& impl = *pPair.second;
       impl.writeOption(options, layer, changedOptionsOnly);
     }
@@ -436,10 +455,11 @@ namespace dxvk {
       return;
     }
     
-    auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+    std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
+    const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
     bool headerPrinted = false;
     
-    for (auto& [hash, optionPtr] : globalRtxOptions) {
+    for (auto& [hash, optionPtr] : *globalRtxOptions) {
       RtxOptionImpl& impl = *optionPtr;
       
       // Try to load the env var; if successful, log it
@@ -485,13 +505,16 @@ This file is auto-generated by RTX Remix. To regenerate it, run Remix with `DXVK
         "| :-- | :-: | :-: | :-: | :-: | :-- |\n"; // Text alignment per column
 
       // Write out all RTX Options
-      auto& globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
+      const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
 
       // Need to sort the options alphabetically by full name.
+      // Dynamic options are runtime data, documented per namespace in RemixConfig.md instead.
       std::vector<RtxOptionImpl*> sortedOptions;
-      sortedOptions.reserve(globalRtxOptions.size());
-      for (const auto& rtxOptionMapEntry : globalRtxOptions) {
-        sortedOptions.push_back(rtxOptionMapEntry.second);
+      sortedOptions.reserve(globalRtxOptions->size());
+      for (const auto& rtxOptionMapEntry : *globalRtxOptions) {
+        if (!rtxOptionMapEntry.second->isDynamic()) {
+          sortedOptions.push_back(rtxOptionMapEntry.second);
+        }
       }  
       std::sort(sortedOptions.begin(), sortedOptions.end(), [](RtxOptionImpl* a, RtxOptionImpl* b) {
         return a->getFullName() < b->getFullName();
@@ -601,6 +624,7 @@ This file is auto-generated by RTX Remix. To regenerate it, run Remix with `DXVK
     return true;
   }
 
+  std::mutex RtxOptionManager::s_apiWriteMutex;
   std::mutex RtxOptionManager::s_layerMutex;
 
   void RtxOptionManager::releaseLayer(const RtxOptionLayer* layer) {

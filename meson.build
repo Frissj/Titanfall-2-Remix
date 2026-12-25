@@ -43,16 +43,14 @@ current_build_dir_norm = meson.current_build_dir().replace('\\', '/')
 #     early outs if everything's already fetched, so the waste is negligible + forgiveable.
 get_dependencies_script_path = join_paths(global_src_root_norm, 'scripts-common/update-deps.cmd')
 message('Downloading dependencies...')
-# Note: arm64 deps placed in a separate xml to keep x64 builds functional
-dependencies_file = target_machine.cpu() != 'armv8' ? 'packman-external.xml' : 'packman-external-arm64.xml'
-packman_out = run_command(get_dependencies_script_path, dependencies_file, 'update-deps.log', check: true)
+packman_out = run_command(get_dependencies_script_path, 'packman-external.xml', 'update-deps.log', check: true)
 message(packman_out.stdout().strip())
 if packman_out.returncode() != 0
   message(packman_out.stderr().strip())
   error('Failed to get dependencies.')
 endif
 fetch_packman_target = custom_target('fetch_packman',
-  input            : [dependencies_file, get_dependencies_script_path],
+  input            : ['packman-external.xml', get_dependencies_script_path],
   output           : 'update-deps.log',
   command          : [get_dependencies_script_path, '@INPUT0@', '@OUTPUT0@' ] )
 
@@ -75,6 +73,7 @@ dxvk_is_msvc = dxvk_compiler.get_id() == 'msvc'
 dxvk_is_ninja = meson.backend() == 'ninja'
 dxvk_is_woa = target_machine.cpu() == 'armv8'
 dxvk_is_woa_ec = target_machine.cpu() == 'arm64ec'
+dxvk_is_x64 = not dxvk_is_woa and not dxvk_is_woa_ec
 enable_rtxio = get_option('enable_rtxio')
 
 external_dll_paths = []
@@ -108,6 +107,12 @@ if dxvk_is_msvc
     add_global_link_arguments('/OPT:REF', language : 'cpp')
     add_global_link_arguments('/OPT:ICF', language : 'cpp')
   endif
+endif
+
+# Passed per target because global link arguments do not always reach the VS backend targets (e.g. d3d9, HdRemix).
+dxvk_release_link_args = []
+if dxvk_is_msvc and dxvk_is_woa_ec and get_option('buildtype') == 'release'
+  dxvk_release_link_args = ['/DEBUG', '/OPT:REF', '/OPT:ICF']
 endif
 
 if enable_rtxio == true
@@ -197,7 +202,6 @@ if not dxvk_is_msvc
 endif
 
 remix_api_include_path = include_directories('./public/include')
-add_global_arguments('/DREMIX_LIBRARY_EXPORTS=1', language : 'cpp')
 
 if dxvk_is_woa
   nrc_include_path = 'external/nrc_arm64/include'
@@ -205,11 +209,23 @@ else
   nrc_include_path = 'submodules/nrc/include'
 endif
 
+rtxdi_include_path = 'submodules/rtxdi/rtxdi-sdk/include'
+
+nsight_graphics_capture_supported = (target_machine.cpu_family() == 'x86_64') or dxvk_is_woa_ec
+if nsight_graphics_capture_supported
+  add_project_arguments('-DDXVK_ENABLE_NSIGHT_GRAPHICS_CAPTURE=1', language : 'cpp')
+endif
+
 dxvk_include_dirs = [
   './include',
   './include/vulkan/include',
+  rtxdi_include_path,
   nrc_include_path
 ]
+
+if nsight_graphics_capture_supported
+  dxvk_include_dirs += './external/nsight_graphics/include'
+endif
 
 dxvk_include_path = include_directories(dxvk_include_dirs)
 dxvk_shader_include_path = include_directories('./src/dxvk/shaders')
@@ -289,25 +305,11 @@ if lib_dbghelp.found()
   dxvk_extradep += lib_dbghelp
 endif
 
-if enable_rtxio == true
-  if dxvk_is_woa
-    rtxio_bin_path = join_paths(global_src_root_norm, 'external/rtxio_arm64/bin')
-    rtxio_lib = dxvk_compiler.find_library('rtxio', dirs : join_paths(global_src_root_norm, 'external/rtxio_arm64/lib'))
-    rtxio_include_path = include_directories('external/rtxio_arm64/include')
-  else
-    rtxio_bin_path = join_paths(global_src_root_norm, 'external/rtxio/bin')
-    rtxio_lib = dxvk_compiler.find_library('rtxio', dirs : join_paths(global_src_root_norm, 'external/rtxio/lib'))
-    rtxio_include_path = include_directories('external/rtxio/include')
-  endif
-
-  external_dll_paths += rtxio_bin_path
-  dxvk_extradep += rtxio_lib
-endif
-
 # Shader Compile Tools
 glsl_compiler = find_program('external/glslangvalidator/glslangValidator')
 slang_compiler = find_program('external/slang/slangc')
 spirv_val = find_program('external/spirv_tools/spirv-val')
+shader_blob_compress = find_program('external/shader_blob_compress/bin/shader_blob_compress')
 python_interpreter = find_program('python3', 'python')
 shader_compile_script = join_paths(global_src_root_norm, 'scripts-common/compile_shaders.py')
 
@@ -342,10 +344,7 @@ rtx_shader_source_directory = join_paths(global_src_root_norm, 'src/dxvk/shaders
 # directory, this is just the best way currently for organizing it into the respective project it is outputting data for.
 rtx_shader_output_directory = join_paths(current_build_dir_norm, 'src/dxvk/rtx_shaders')
 
-rtxdi_include_path = include_directories('submodules/rtxdi/rtxdi-sdk/include')
-# Need to use the include path as an argument to the shader build string,
-# and I couldn't find how to convert the IncludeDirs thing to a string... Meson.
-rtxdi_include_path_string = join_paths(global_src_root_norm, 'submodules/rtxdi/rtxdi-sdk/include')
+rtxdi_include_path_string = join_paths(global_src_root_norm, rtxdi_include_path)
 volumetrics_include_path_string = join_paths(global_src_root_norm, 'submodules/rtxdi/rtxdi-sdk/include/volumetrics')
 
 rtxcr_include_path = include_directories('submodules/rtxcr/shaders/include')
@@ -365,7 +364,7 @@ rtx_shaders_command_arguments = [
   # See this for more info: https://mesonbuild.com/Reference-manual_returned_external_program.html#external_programfull_path
   '-glslang', fs.as_posix(glsl_compiler.full_path()),
   '-slangc', fs.as_posix(slang_compiler.full_path()),
-  '-spirvval', fs.as_posix(spirv_val.full_path()),
+  '-spirvtools', fs.as_posix(fs.parent(spirv_val.full_path())),
   '-input', rtx_shader_source_directory,
   '-include', shader_directory,
   '-include', rtxdi_include_path_string,
@@ -379,12 +378,49 @@ rtx_shaders_command_arguments = [
 if get_option('buildtype').startswith('debug')
   # Note: Append -debug to the argument list for debug-esque builds
   rtx_shaders_command_arguments += [ '-debug' ]
+else
+  if get_option('minify_shaders') == 'basic'
+    rtx_shaders_command_arguments += [ '-minify', '0' ]
+  elif get_option('minify_shaders') == 'full'
+    rtx_shaders_command_arguments += [ '-minify', '1' ]
+  endif
 endif
 
 # Note: Make a copy of the command arguments up to this point for the runtime shader recompilation system as it requires a slightly
 # different set of arguments.
 # Note: Append -binary to the runtime shader command arguments to output SPIR-V in binary form rather than as C headers.
 rtx_shaders_runtime_command_arguments = rtx_shaders_command_arguments + [ '-binary' ]
+rtx_shader_runtime_output_directory = rtx_shader_output_directory
+
+# Shader Debug Info
+# Note: Debug info makes the SPIR-V far too large to embed as C headers, so these shaders are written as .spv files to their own directory
+# and the runtime loads them from there. The later -output overrides the earlier one because argparse keeps the last value.
+# The runtime recompilation uses the same flags and directory so reloaded shaders keep their debug info.
+if get_option('enable_shader_debug_info')
+  rtx_shader_debug_output_directory = join_paths(current_build_dir_norm, 'src/dxvk/rtx_shaders_debug')
+  rtx_shaders_debug_command_arguments = rtx_shaders_command_arguments + [ '-output', rtx_shader_debug_output_directory, '-binary', '-debuginfo' ]
+  rtx_shaders_runtime_command_arguments += [ '-output', rtx_shader_debug_output_directory, '-debuginfo' ]
+  rtx_shader_runtime_output_directory = rtx_shader_debug_output_directory
+
+  add_global_arguments('/DREMIX_SHADER_DEBUG_INFO_PATH="' + rtx_shader_debug_output_directory + '"', language : 'cpp')
+  vs_project_defines += 'REMIX_SHADER_DEBUG_INFO_PATH="' + rtx_shader_debug_output_directory + '";'
+endif
+
+package_shaders = get_option('package_shaders') and not get_option('buildtype').startswith('debug')
+compress_packaged_shaders = package_shaders and get_option('compress_packaged_shaders')
+embed_shader_package = package_shaders and get_option('embed_shader_package')
+
+if package_shaders
+  # Note: The package header has to be written to the custom target's declared output path rather than next to the compiled
+  # shaders, otherwise Ninja has no edge producing it and the sources including it rebuild one build later than they should.
+  rtx_shaders_command_arguments += [ '-package', '@OUTPUT0@', '-packageheader', '@OUTPUT1@' ]
+  if compress_packaged_shaders
+    rtx_shaders_command_arguments += [ '-blobcompress', fs.as_posix(shader_blob_compress.full_path()) ]
+  endif
+
+  add_global_arguments('/DRTX_USE_PACKAGED_SHADERS', language : 'cpp')
+  vs_project_defines += 'RTX_USE_PACKAGED_SHADERS;'
+endif
 
 # Runtime Shader Recompilation Definitions
 # Note: Runtime shader recompilation requires various paths and script arguments as constant strings, so this information is generated
@@ -396,8 +432,8 @@ add_global_arguments('/DRUNTIME_SHADER_RECOMPILATION_PYTHON_ARGUMENTS="' + rtx_s
 vs_project_defines += 'RUNTIME_SHADER_RECOMPILATION_PYTHON_ARGUMENTS="' + rtx_shaders_runtime_command_argument_string + '";'
 add_global_arguments('/DRUNTIME_SHADER_RECOMPILATION_SHADER_SOURCE_PATH="' + rtx_shader_source_directory + '"', language : 'cpp')
 vs_project_defines += 'RUNTIME_SHADER_RECOMPILATION_SHADER_SOURCE_PATH="' + rtx_shader_source_directory + '";'
-add_global_arguments('/DRUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH="' + rtx_shader_output_directory + '"', language : 'cpp')
-vs_project_defines += 'RUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH="' + rtx_shader_output_directory + '";'
+add_global_arguments('/DRUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH="' + rtx_shader_runtime_output_directory + '"', language : 'cpp')
+vs_project_defines += 'RUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH="' + rtx_shader_runtime_output_directory + '";'
 
 exe_ext = ''
 dll_ext = ''
@@ -524,23 +560,13 @@ add_project_arguments('-DVK_ENABLE_BETA_EXTENSIONS', language : 'cpp')
 
 # External dependencies configuration
 # Configures Sentry, USD include/lib paths, MDL includes and the RTX IO dependency.
-# (NVAPI, Reflex, Aftermath, DLSS, DLFG, NRD, NRC and XeSS are configured below,
-#  as they carry Windows-on-Arm specific handling.)
+# (Reflex, NRD, NRC and XeSS are configured below)
 subdir('external-build')
 
 # This will be populated by the usd plugin builder
 usd_plugins = []
 usd_plugin_deps = []
 usd_plugin_delay_load_args = []
-
-nvapi_include_paths = include_directories('submodules/nvapi')
-if dxvk_is_woa
-  nvapi_lib_path = join_paths(global_src_root_norm, 'external/nvapi_arm64/arm64')
-  nvapi_lib = dxvk_compiler.find_library('nvapia64', dirs : nvapi_lib_path)
-else
-  nvapi_lib_path = join_paths(global_src_root_norm, 'submodules/nvapi/amd64')
-  nvapi_lib = dxvk_compiler.find_library('nvapi64', dirs : nvapi_lib_path)
-endif
 
 # Cache lib locations
 external_dll_paths += usd_lib_path
@@ -585,34 +611,6 @@ endif
 external_dll_paths += reflex_lib_path
 reflex_lib = dxvk_compiler.find_library('NvLowLatencyVk', dirs : reflex_lib_path)
 
-if dxvk_is_woa
-  aftermath_lib_path = join_paths(global_src_root_norm, 'external/aftermath_arm64/lib/arm64/')
-  external_dll_paths += aftermath_lib_path
-  aftermath_lib = dxvk_compiler.find_library('GFSDK_Aftermath_Lib.arm64', dirs : aftermath_lib_path)
-  aftermath_include_path = include_directories( 'external/aftermath_arm64/include')
-else
-  aftermath_lib_path = join_paths(global_src_root_norm, 'external/aftermath/lib/x64/')
-  external_dll_paths += aftermath_lib_path
-  aftermath_lib = dxvk_compiler.find_library('GFSDK_Aftermath_Lib.x64', dirs : aftermath_lib_path)
-  aftermath_include_path = include_directories( 'external/aftermath/include')
-endif
-
-# this is repeated below, since we overwrite dlss_lib_path in src/dxvk/meson.build for some reason
-if dxvk_is_woa
-  dlss_root_path = 'external/ngx_sdk_dldn_arm64'
-  dlfg_root_path = 'external/ngx_sdk_dlfg_arm64'
-  dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_arm64/rel/')
-  dlfg_lib_path = join_paths(global_src_root_norm, dlfg_root_path, 'lib/Windows_arm64/rel/')
-else
-  dlss_root_path = 'external/ngx_sdk_dldn'
-  dlfg_root_path = 'external/ngx_sdk_dlfg'
-  dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_x86_64/rel/')
-  dlfg_lib_path = join_paths(global_src_root_norm, dlfg_root_path, 'lib/Windows_x86_64/rel/')
-endif
-
-external_dll_paths += dlss_lib_path
-external_dll_paths += dlfg_lib_path
-
 nrc_dll_name = 'NRC_Vulkan.dll'
 if dxvk_is_woa
   nrc_dll_path = join_paths(global_src_root_norm, 'external/nrc_arm64/bin/')
@@ -639,16 +637,6 @@ reflex_dep = declare_dependency(
   include_directories : reflex_include_path
 )
 
-aftermath_dep = declare_dependency(
-    dependencies : [ aftermath_lib ],
-    include_directories : aftermath_include_path
-  )
-
-nvapi_dep = declare_dependency(
-    dependencies : [ nvapi_lib ],
-    include_directories : nvapi_include_paths
-  )
-
 embedded_includes = [ mdl_include_dir ]
 
 embedded_dep = declare_dependency(
@@ -663,7 +651,10 @@ if enable_tests
   subdir('tests')
 endif
 
-hdremix_outdir = join_paths(meson.current_source_dir(), 'nv-private', 'hdremix', 'bin', get_option('buildtype'))
+subdir('tools/usdg-converter')
+
+hdremix_arch_outdir = dxvk_is_woa_ec ? 'bin_a64ec' : 'bin'
+hdremix_outdir = join_paths(meson.current_source_dir(), 'nv-private', 'hdremix', hdremix_arch_outdir, get_option('buildtype'))
 
 # dict of "output" targets --- key is an output path, value is an optional executable inside that path,
 # which is used to run that "output" from the IDE
@@ -692,19 +683,6 @@ if dxvk_is_ninja or dxvk_is_woa_ec
   fs.read('vsgen/testcase_project.vcxproj.user.template')
   fs.read('vsgen/testcase_project.args.json.template')
   fs.read('vsgen/vsutil.py')
-
-  # ... and now we do this again, because src/dxvk/meson.build overwrites this for some reason
-  if dxvk_is_woa
-    dlss_root_path = 'external/ngx_sdk_dldn_arm64'
-    dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_arm64/rel/')
-    dlfg_root_path = 'external/ngx_sdk_dlfg_arm64'
-    dlfg_lib_path = join_paths(global_src_root_norm, dlfg_root_path, 'lib/Windows_arm64/rel/')
-  else
-    dlss_root_path = 'external/ngx_sdk_dldn'
-    dlss_lib_path = join_paths(global_src_root_norm, dlss_root_path, 'lib/Windows_x86_64/rel/')
-    dlfg_root_path = 'external/ngx_sdk_dlfg'
-    dlfg_lib_path = join_paths(global_src_root_norm, dlfg_root_path, 'lib/Windows_x86_64/rel/')
-  endif
 
   # meson seems to force / as the path separator in custom_target
   # ... except in the case where the path separators are inconsistent, in which case it does nothing
@@ -818,15 +796,13 @@ if dxvk_is_ninja or dxvk_is_woa_ec
       install_tag: target_suffix 
     )
 
+    install_data(join_paths(nrc_dll_path, nrc_dll_name), install_dir : output_path, install_tag: target_suffix)
+    install_data(join_paths(nrc_dll_path, 'cudart64_13.dll'), install_dir : output_path, install_tag: target_suffix)
+    install_data(join_paths(nrc_dll_path, 'nvrtc64_130_0.dll'), install_dir : output_path, install_tag: target_suffix)
+
     if dxvk_is_woa
-      install_data(join_paths(nrc_dll_path, nrc_dll_name), install_dir : output_path, install_tag: target_suffix)
-      install_data(join_paths(nrc_dll_path, 'cudart64_13.dll'), install_dir : output_path, install_tag: target_suffix)
-      install_data(join_paths(nrc_dll_path, 'nvrtc64_130_0.dll'), install_dir : output_path, install_tag: target_suffix)
-      install_data(join_paths(nrc_dll_path, 'nvrtc-builtins64_131.dll'), install_dir : output_path, install_tag: target_suffix)
+      install_data(join_paths(nrc_dll_path, 'nvrtc-builtins64_134.dll'), install_dir : output_path, install_tag: target_suffix)
     else
-      install_data(join_paths(nrc_dll_path, nrc_dll_name), install_dir : output_path, install_tag: target_suffix)
-      install_data(join_paths(nrc_dll_path, 'cudart64_13.dll'), install_dir : output_path, install_tag: target_suffix)
-      install_data(join_paths(nrc_dll_path, 'nvrtc64_130_0.dll'), install_dir : output_path, install_tag: target_suffix)
       install_data(join_paths(nrc_dll_path, 'nvrtc-builtins64_133.dll'), install_dir : output_path, install_tag: target_suffix)
     endif
 
@@ -836,18 +812,14 @@ if dxvk_is_ninja or dxvk_is_woa_ec
       install_data(join_paths(xess_dll_path, 'libxess.dll'), install_dir : output_path, install_tag: target_suffix)
     endif
 
-    install_data(join_paths(dlss_lib_path, 'nvngx_dlss.dll'), install_dir : output_path, install_tag: target_suffix) 
-    install_data(join_paths(dlss_lib_path, 'nvngx_dlssd.dll'), install_dir : output_path, install_tag: target_suffix) 
-
-    install_data(join_paths(dlfg_lib_path, 'nvngx_dlssg.dll'), install_dir : output_path, install_tag: target_suffix) 
+    install_data(join_paths(dlss_bin_path, 'nvngx_dlss.dll'), install_dir : output_path, install_tag: target_suffix) 
+    install_data(join_paths(dlss_bin_path, 'nvngx_dlssd.dll'), install_dir : output_path, install_tag: target_suffix) 
+    install_data(join_paths(dlfg_bin_path, 'nvngx_dlssg.dll'), install_dir : output_path, install_tag: target_suffix)
+    install_data(join_paths(dlnr_bin_path, 'nvngx_dlssnr.dll'), install_dir : output_path, install_tag: target_suffix)
 
     install_data(join_paths(reflex_lib_path, 'NvLowLatencyVk.dll'), install_dir : output_path, install_tag: target_suffix) 
 
-    if dxvk_is_woa
-      install_data(join_paths(aftermath_lib_path, 'GFSDK_Aftermath_Lib.arm64.dll'), install_dir : output_path, install_tag: target_suffix) 
-    else
-      install_data(join_paths(aftermath_lib_path, 'GFSDK_Aftermath_Lib.x64.dll'), install_dir : output_path, install_tag: target_suffix)
-    endif
+    install_data(aftermath_binary, install_dir : output_path, install_tag: target_suffix)
 
     if enable_rtxio == true
       install_data(join_paths(rtxio_bin_path, 'rtxio.dll'), install_dir : output_path, install_tag: target_suffix)
@@ -857,6 +829,14 @@ if dxvk_is_ninja or dxvk_is_woa_ec
     if enable_sentry == true
       install_data(join_paths(sentry_bin_path, 'crashpad_handler.exe'), install_dir : output_path, install_tag: target_suffix)
       install_data(join_paths(sentry_bin_path, 'crashpad_wer.dll'), install_dir : output_path, install_tag: target_suffix)
+    endif
+
+    # Note: An embedded package lives inside the DLL, so there is no file to install.
+    if package_shaders and not embed_shader_package
+      meson.add_install_script(
+        join_paths(global_src_root_norm, 'scripts-common/install_file_in_dir.bat'),
+        rtx_shaders[0].full_path(), output_path,
+        install_tag : target_suffix)
     endif
 
     if src_exe != ''
@@ -871,6 +851,16 @@ if dxvk_is_ninja or dxvk_is_woa_ec
       meson.add_install_script(
         join_paths(global_src_root_norm, 'scripts-common/install_file_in_dir.bat'),
         src_exe, output_path,
+        install_tag: target_suffix
+      )
+    endif
+
+    # install usdg-converter for sdk and output only
+    if target_suffix == 'output' or target_suffix == 'sdk'
+      filesToInstall = requires_pdb ? '*.*' : '*.exe'
+      meson.add_install_script(
+        join_paths(global_src_root_norm, 'scripts-common/install_file_in_dir.bat'),
+        join_paths(current_build_dir_norm, 'tools/usdg-converter', filesToInstall), output_path,
         install_tag: target_suffix
       )
     endif
@@ -917,6 +907,7 @@ endif # dxvk_is_ninja
 # then aborts the whole configure. That fires on any reconfigure, not just a
 # fresh setup, so it shows up as an unrelated build failure the moment any
 # meson.build in the tree is touched.
+# Installing hdremix outputs creates nv-private, so public checkouts can have the directory without meson.build.
 if fs.is_file('nv-private/meson.build')
   subdir('nv-private')
 endif

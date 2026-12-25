@@ -193,6 +193,8 @@ namespace dxvk {
       uint32_t texcoord1Offset = 0;
       bool hasColor0 = false;
       uint32_t color0Offset = 0;
+      bool hasTexcoordBounds = false;
+      uint32_t texcoordBoundsOffset = 0;
       // NV-DXVK: TF2 worldspace VGUI per-vertex extras (8 floats appended at
       // the end of the interleaved per-vertex output by the slang interleaver
       // when input.vguiLayoutEnable is set). vguiOffset is in BYTES, like the
@@ -213,6 +215,27 @@ namespace dxvk {
     static void processGeometryBuffers(const RasterGeometry& input, RaytraceGeometry& output);
     static size_t computeOptimalVertexStride(const RasterGeometry& input, bool forceNormals = false);
     static void cacheVertexDataOnGPU(const Rc<DxvkContext>& ctx, const RasterGeometry& input, RaytraceGeometry& output, bool forceNormals = false);
+    
+    // The layout in which a BLAS build reads a geometry. vertexSource holds the vertices it reads:
+    // the device local copy of a replacement when it has one.
+    struct BlasInputLayout {
+      bool verticesReadableInPlace = false;  // Interleaved, in formats the build reads, so the vertices need no copy
+      bool indicesReadableInPlace = false;   // A topology the build reads, so the indices need no copy
+      size_t vertexStride = 0;               // Of the vertices the build reads
+    };
+    static BlasInputLayout getBlasInputLayout(const RasterGeometry& input, const RasterGeometry& vertexSource, bool forceNormals);
+    static uint32_t getBlasIndexCount(const RasterGeometry& input, const BlasInputLayout& layout);
+    static VkIndexType getBlasIndexType(const RasterGeometry& input, const BlasInputLayout& layout);
+    // Whether a first build writes the vertices or indices to a buffer of its own, rather than reading the promoted geometry.
+    // A skinned draw always writes its vertices.
+    static bool firstBuildCopiesVertices(const BlasInputLayout& layout, bool readsPromotedGeometry, bool isSkinned) {
+      return isSkinned || !layout.verticesReadableInPlace || !readsPromotedGeometry;
+    }
+    static bool firstBuildCopiesIndices(const BlasInputLayout& layout, bool readsPromotedGeometry) {
+      return !layout.indicesReadableInPlace || !readsPromotedGeometry;
+    }
+    // The size of the vertex and index buffers that the first build of an unskinned draw allocates for the geometry.
+    static size_t getFirstBuildBufferBytes(const RasterGeometry& input, const BlasInputLayout& layout, bool readsPromotedGeometry);
     
     // Calculate the maximum UV tile size (i.e. minimum UV density) of a draw call.
     static float computeMaxUVTileSize(const RasterGeometry& input, const Matrix4& objectToWorld);

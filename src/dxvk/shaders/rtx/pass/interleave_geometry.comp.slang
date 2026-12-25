@@ -50,6 +50,8 @@ layout(binding = INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT)
 StructuredBuffer<float> srcTexcoord;
 layout(binding = INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT)
 StructuredBuffer<uint32_t> srcColor0;
+layout(binding = INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT)
+StructuredBuffer<uint32_t> srcTexcoordBounds;
 
 // NV-DXVK: Source Engine 2 bone matrix and bone index buffers
 layout(binding = INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX)
@@ -97,5 +99,5 @@ void main(uint idx : SV_DispatchThreadID)
     return;
   }
 
-  interleaver::interleave(idx, dst, srcPosition, srcNormal, srcTexcoord, srcColor0, srcBoneMatrix, srcBoneIndex, srcBoneWeight, srcTexcoord1, srcVguiTexcoord3, srcVguiGlyphDims, srcBoneBase, cb);
+  interleaver::interleave(idx, dst, srcPosition, srcNormal, srcTexcoord, srcColor0, srcBoneMatrix, srcBoneIndex, srcBoneWeight, srcTexcoord1, srcVguiTexcoord3, srcVguiGlyphDims, srcBoneBase, srcTexcoordBounds, cb);
 }

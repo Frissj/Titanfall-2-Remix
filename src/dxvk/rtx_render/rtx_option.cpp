@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "rtx_options.h"
+#include "rtx_option_dynamic.h"
 
 #include <filesystem>
 #include <fstream>
@@ -196,15 +197,69 @@ namespace dxvk {
     }
   }
 
-  bool RtxOptionImpl::s_isInitialized = false;
+  std::atomic<bool> RtxOptionImpl::s_isInitialized { false };
+  bool RtxOptionImpl::s_registryShared = false;
+
+  std::mutex& RtxOptionImpl::getRegistrySnapshotMutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+
+  std::mutex& RtxOptionImpl::getRegistryWriteMutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+
+  std::shared_ptr<RtxOptionImpl::RtxOptionMap>& RtxOptionImpl::getRegistryStorage() {
+    // Function-local static: RtxOption<T> statics register before file-scope statics are guaranteed to exist.
+    static std::shared_ptr<RtxOptionMap> storage = std::make_shared<RtxOptionMap>();
+    return storage;
+  }
+
+  RtxOptionImpl::RtxOptionMapSnapshot RtxOptionImpl::getGlobalOptionMap() {
+    std::lock_guard<std::mutex> lock(getRegistrySnapshotMutex());
+    s_registryShared = true;
+    return getRegistryStorage();
+  }
+
+  RtxOptionImpl* RtxOptionImpl::getOptionByFullName(const std::string& fullName) {
+    const RtxOptionMapSnapshot optionMap = getGlobalOptionMap();
+    auto it = optionMap->find(StringToXXH64(fullName, 0));
+    if (it == optionMap->end() || it->second->getFullName() != fullName) {
+      return nullptr;
+    }
+    return it->second;
+  }
 
   bool RtxOptionImpl::registerOption(XXH64_hash_t hash, RtxOptionImpl* option) {
-    auto& globalOptions = getGlobalOptionMap();
-    if (globalOptions.find(hash) != globalOptions.end()) {
-      return false;  // Option with this hash already exists
+    std::lock_guard<std::mutex> writeLock(getRegistryWriteMutex());
+    {
+      std::lock_guard<std::mutex> lock(getRegistrySnapshotMutex());
+      std::shared_ptr<RtxOptionMap>& storage = getRegistryStorage();
+      if (storage->find(hash) != storage->end()) {
+        return false;  // Option with this hash already exists
+      }
+      // Static options register during single-threaded static initialization before any snapshot exists,
+      // so they insert in place rather than copying the map once per option.
+      if (!s_registryShared) {
+        storage->emplace(hash, option);
+        return true;
+      }
     }
-    globalOptions[hash] = option;
+    publishOptionsLocked({ option });
     return true;
+  }
+
+  void RtxOptionImpl::publishOptionsLocked(const std::vector<RtxOptionImpl*>& options) {
+    if (options.empty()) {
+      return;
+    }
+    auto nextMap = std::make_shared<RtxOptionMap>(*getGlobalOptionMap());
+    for (RtxOptionImpl* option : options) {
+      nextMap->emplace(option->m_hash, option);
+    }
+    std::lock_guard<std::mutex> lock(getRegistrySnapshotMutex());
+    getRegistryStorage() = std::move(nextMap);
   }
 
   RtxOptionImpl::~RtxOptionImpl() {
@@ -273,7 +328,11 @@ namespace dxvk {
   }
 
   std::string RtxOptionImpl::genericValueToString(const GenericValue& value) const {
-    switch (m_type) {
+    return genericValueToString(m_type, value);
+  }
+
+  std::string RtxOptionImpl::genericValueToString(OptionType type, const GenericValue& value) {
+    switch (type) {
     case OptionType::Bool: return Config::generateOptionString(value.b);
     case OptionType::Int: return Config::generateOptionString(value.i);
     case OptionType::Float: return Config::generateOptionString(value.f);
@@ -287,6 +346,38 @@ namespace dxvk {
     case OptionType::String: return *value.string;
     default:
       return "unknown type";
+    }
+  }
+
+  bool RtxOptionImpl::parseValue(OptionType type, const std::string& text, GenericValue& value) {
+    switch (type) {
+    case OptionType::Bool: return Config::parseOptionValue(text, value.b);
+    case OptionType::Int: return Config::parseOptionValue(text, value.i);
+    case OptionType::Float: return Config::parseOptionValue(text, value.f);
+    case OptionType::Vector2: return Config::parseOptionValue(text, *value.v2);
+    case OptionType::Vector3: return Config::parseOptionValue(text, *value.v3);
+    case OptionType::Vector2i: return Config::parseOptionValue(text, *value.v2i);
+    case OptionType::Vector4: return Config::parseOptionValue(text, *value.v4);
+    case OptionType::String: return Config::parseOptionValue(text, *value.string);
+    case OptionType::VirtualKeys: return Config::parseOptionValue(text, *value.virtualKeys);
+    case OptionType::HashSet:
+    case OptionType::HashVector: {
+      std::vector<std::string> hashStrings;
+      Config::parseOptionValue(text, hashStrings);
+      // The hash parsers throw on text that is not a hexadecimal number.
+      try {
+        if (type == OptionType::HashSet) {
+          value.hashSet->parseFromStrings(hashStrings);
+        } else {
+          fillHashVector(hashStrings, *value.hashVector);
+        }
+      } catch (const std::exception&) {
+        return false;
+      }
+      return true;
+    }
+    default:
+      return false;
     }
   }
 
@@ -437,27 +528,6 @@ namespace dxvk {
     }
   }
 
-  void RtxOptionImpl::readOption(const Config& options, const RtxOptionLayer* layer) {
-    if (!layer) {
-      return;
-    }
-    
-    const std::string fullName = getFullName();
-    
-    // Check if the option exists in config
-    if (!options.findOption(fullName.c_str())) {
-      return;
-    }
-    
-    // Read into the specified layer (create entry since we know option exists)
-    auto [layerValue, _] = getOrCreateGenericValue(layer);
-    if (layerValue) {
-      readValue(options, fullName, *layerValue);
-    }
-    
-    markDirty();
-  }
-
   bool RtxOptionImpl::loadFromEnvironmentVariable(const RtxOptionLayer* envLayer, std::string* outValue) {
     // Skip options without environment variable names
     if (m_environment == nullptr || strlen(m_environment) == 0) {
@@ -482,54 +552,7 @@ namespace dxvk {
       return false;
     }
     
-    // Parse the environment variable value based on the option type
-    bool success = false;
-    switch (m_type) {
-    case OptionType::Bool:
-      success = Config::parseOptionValue(envVarValue, layerValue->b);
-      break;
-    case OptionType::Int:
-      success = Config::parseOptionValue(envVarValue, layerValue->i);
-      break;
-    case OptionType::Float:
-      success = Config::parseOptionValue(envVarValue, layerValue->f);
-      break;
-    case OptionType::Vector2:
-      success = Config::parseOptionValue(envVarValue, *layerValue->v2);
-      break;
-    case OptionType::Vector3:
-      success = Config::parseOptionValue(envVarValue, *layerValue->v3);
-      break;
-    case OptionType::Vector2i:
-      success = Config::parseOptionValue(envVarValue, *layerValue->v2i);
-      break;
-    case OptionType::Vector4:
-      success = Config::parseOptionValue(envVarValue, *layerValue->v4);
-      break;
-    case OptionType::String:
-      success = Config::parseOptionValue(envVarValue, *layerValue->string);
-      break;
-    case OptionType::VirtualKeys:
-      success = Config::parseOptionValue(envVarValue, *layerValue->virtualKeys);
-      break;
-    case OptionType::HashSet: {
-      std::vector<std::string> hashStrings;
-      success = Config::parseOptionValue(envVarValue, hashStrings);
-      layerValue->hashSet->parseFromStrings(hashStrings);
-      break;
-    }
-    case OptionType::HashVector: {
-      std::vector<std::string> hashStrings;
-      success = Config::parseOptionValue(envVarValue, hashStrings);
-      fillHashVector(hashStrings, *layerValue->hashVector);
-      break;
-    }
-    default:
-      Logger::warn(str::format("[RTX Option]: Unsupported type for environment variable: ", getFullName()));
-      return false;
-    }
-    
-    if (!success) {
+    if (!parseValue(m_type, envVarValue, *layerValue)) {
       Logger::warn(str::format("[RTX Option]: Environment variable failed to parse: ", getFullName()));
       return false;
     }
@@ -653,12 +676,31 @@ namespace dxvk {
     }
     // Only insert into queue when the option can be found in the config of option layer
     if (optionLayer.getConfig().findOption(fullName.c_str())) {
+      if (m_isDynamic) {
+        readDynamicLayerValue(optionLayer, fullName, value.data);
+        return;
+      }
       readValue(optionLayer.getConfig(), fullName, value.data);
       // All layer properties (priority, blend strength, threshold) are read from the layer itself
       insertOptionLayerValue(value.data, &optionLayer);
       // When adding a new option layer, dirty current option
       markDirty();
     }
+  }
+
+  void RtxOptionImpl::readDynamicLayerValue(const RtxOptionLayer& optionLayer, const std::string& fullName, GenericValue& value) {
+    const std::string text = optionLayer.getConfig().getOption<std::string>(fullName.c_str(), "");
+    if (!parseDynamicValue(m_type, text, value)) {
+      Logger::warn(str::format("[RTX Option]: Ignoring invalid ", getTypeString(), " value '", text, "' for ", fullName,
+                               " in layer '", optionLayer.getName(), "'."));
+      optionLayer.setKeyRejected(fullName, true);
+      // Drop this layer's previous opinion so a stale value cannot mask weaker layers.
+      disableLayerValue(&optionLayer);
+      return;
+    }
+    optionLayer.setKeyRejected(fullName, false);
+    insertOptionLayerValue(value, &optionLayer);
+    markDirty();
   }
 
   void RtxOptionImpl::disableLayerValue(const RtxOptionLayer* layer) {
@@ -813,6 +855,7 @@ namespace dxvk {
     }
 
     // Notify dest layer that a value was added
+    destLayer->setKeyRejected(getFullName(), false);
     destLayer->onLayerValueChanged();
     
     // Remove source layer value and notify it changed
@@ -844,6 +887,8 @@ namespace dxvk {
       }
 
       if (transform(sourcePrioritizedValue.value, *destValue, !destIsNew)) {
+        layer->setKeyRejected(destOption->getFullName(), false);
+        layer->onLayerValueChanged();
         destOption->markDirty();
         migrated = true;
       }
@@ -880,9 +925,13 @@ namespace dxvk {
   }
 
   const RtxOptionLayer* RtxOptionImpl::getTargetLayer(const RtxOptionLayer* explicitLayer) const {
+    return getTargetLayerForFlags(getFlags(), explicitLayer);
+  }
+
+  const RtxOptionLayer* RtxOptionImpl::getTargetLayerForFlags(uint32_t flags, const RtxOptionLayer* explicitLayer) {
     // NoSave options should always go to the Derived layer, never to saved config layers
     // This overrides even explicit layer specifications
-    if ((m_flags & RtxOptionFlags::NoSave) != 0) {
+    if ((flags & RtxOptionFlags::NoSave) != 0) {
       return RtxOptionLayer::getDerivedLayer();
     }
     
@@ -892,7 +941,7 @@ namespace dxvk {
     }
     
     const RtxOptionEditTarget editTarget = RtxOptionLayerTarget::getEditTarget();
-    const bool hasUserSettingsFlag = (m_flags & RtxOptionFlags::UserSetting) != 0;
+    const bool hasUserSettingsFlag = (flags & RtxOptionFlags::UserSetting) != 0;
     
     // User-driven changes (UI edit target)
     if (editTarget == RtxOptionEditTarget::User) {
@@ -992,6 +1041,28 @@ namespace dxvk {
     return true;
   }
 
+  bool RtxOptionImpl::hasEffectiveOpinionBelow(const RtxOptionLayer* layer) const {
+    // Mirrors resolveValue(): blended types weight every layer, other types skip layers below their threshold.
+    const bool isBlended = m_type == OptionType::Float || m_type == OptionType::Vector2 ||
+                           m_type == OptionType::Vector3 || m_type == OptionType::Vector4;
+    bool passedLayer = false;
+    for (const auto& [layerKey, prioritizedValue] : m_optionLayerValueQueue) {
+      if (!passedLayer) {
+        passedLayer = layerKey == layer->getLayerKey();
+        continue;
+      }
+      if (layerKey == kRtxOptionLayerDefaultKey) {
+        continue;
+      }
+      const bool takesEffect = isBlended ? prioritizedValue.blendStrength > 0.0f
+                                         : prioritizedValue.blendStrength >= prioritizedValue.blendThreshold;
+      if (takesEffect) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool RtxOptionImpl::isLayerValueRedundant(const RtxOptionLayer* layer) const {
     if (!layer) {
       return true;
@@ -1003,12 +1074,42 @@ namespace dxvk {
       return true;
     }
 
+    // Dynamic option consumers ignore the namespace default, so only a weaker opinion that takes effect can replace this value.
+    if (m_isDynamic && !hasEffectiveOpinionBelow(layer)) {
+      return false;
+    }
+
     // Compute what the resolved value would be without this layer (and stronger layers)
     GenericValueWrapper valueWithoutLayer(m_type);
     const_cast<RtxOptionImpl*>(this)->resolveValue(valueWithoutLayer.data, layer);
 
     // The layer is redundant if its value equals the resolved value without it
     return isEqual(*layerValue, valueWithoutLayer.data);
+  }
+
+  void RtxOptionImpl::publishResolvedValue() {
+    switch (m_type) {
+    case OptionType::Bool:
+    case OptionType::Int:
+    case OptionType::Float:
+      m_publishedValue.write(&m_resolvedValue.value, sizeof(m_resolvedValue.value));
+      break;
+    case OptionType::Vector2:
+      m_publishedValue.write(m_resolvedValue.v2, sizeof(Vector2));
+      break;
+    case OptionType::Vector3:
+      m_publishedValue.write(m_resolvedValue.v3, sizeof(Vector3));
+      break;
+    case OptionType::Vector4:
+      m_publishedValue.write(m_resolvedValue.v4, sizeof(Vector4));
+      break;
+    case OptionType::Vector2i:
+      m_publishedValue.write(m_resolvedValue.v2i, sizeof(Vector2i));
+      break;
+    default:
+      // Other types are not trivially copyable: getters read them under the mutex.
+      break;
+    }
   }
 
   void RtxOptionImpl::copyValue(const GenericValue& source, GenericValue& target) {
@@ -1189,6 +1290,9 @@ namespace dxvk {
     if (valueHasChanged) {
       // Copy to m_resolvedValue
       copyValue(optionValue.data, value);
+      if (&value == &m_resolvedValue) {
+        publishResolvedValue();
+      }
     }
     if (traceUI) {
       const size_t finalPos = (m_type == OptionType::HashSet && value.hashSet)

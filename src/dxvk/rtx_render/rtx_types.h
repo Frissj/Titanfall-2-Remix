@@ -33,6 +33,7 @@
 
 #include <inttypes.h>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <unordered_set>
 #include <future>
@@ -41,17 +42,20 @@
 
 using remixapi_MaterialHandle = struct remixapi_MaterialHandle_T*;
 using remixapi_MeshHandle = struct remixapi_MeshHandle_T*;
+using remixapi_TextureHandle = struct remixapi_TextureHandle_T*;
 
 namespace dxvk 
 {
 class RtCamera;
 class RtInstance;
+class DxvkOpacityMicromap;
 struct RtLight;
 class GraphInstance;
 struct RtxVSConstants;
 struct RtxPSConstants;
 struct DrawCallState;
 struct AssetReplacement;
+struct ReplacementBucket;
 struct ReplacementInstance;
 
 struct ShaderProgramInfo {
@@ -130,6 +134,22 @@ struct ReplacementInstance {
 
   static constexpr uint32_t kInvalidReplacementIndex = UINT32_MAX;
 
+  // The placement a skinned draw's bones give its bounding box: the box's centre and the rotation and scale of the bones.
+  // Two poses turned differently about the same centre differ only in the axes.
+  struct Pose {
+    Vector3 center = Vector3(0.f);
+    Vector3 axes[3] = { Vector3(0.f), Vector3(0.f), Vector3(0.f) };
+
+    // Ranks how far another pose is from this one.
+    // The centre distance decides, and the axes only separate poses with equal centre distances.
+    std::pair<float, float> rank(const Pose& other) const {
+      return {
+        lengthSqr(center - other.center),
+        lengthSqr(axes[0] - other.axes[0]) + lengthSqr(axes[1] - other.axes[1]) + lengthSqr(axes[2] - other.axes[2])
+      };
+    }
+  };
+
   // Bundled hash/position/transform parameters used to look up or create a
   // ReplacementInstance. Constructed by callers from whatever source they have
   // (DrawCallState, D3DLIGHT9, ExternalDrawState).
@@ -149,6 +169,16 @@ struct ReplacementInstance {
     // so they don't churn dirty flags.
     Matrix4 textureTransform = Matrix4();
     TexGenMode texgenMode = TexGenMode::None;
+    const void* sourceVertexBufferAddress = nullptr;
+    // Holds the original draw call's combined asset hash under geometryAssetHashRule.
+    // Capture prims (mesh_<HASH>), tags and replacement lookups all key on this hash.
+    // Only the DrawCallState overload of findOrCreateReplacementInstance sets it.
+    // It is declared last with a default, so positional aggregate initializers elsewhere stay valid.
+    XXH64_hash_t originalMeshHash = kEmptyHash;
+    // The pose of a skinned draw, for skinned draws that can share one transform.
+    // Bones can carry the world placement, so a match's pose centre must be within the tracking distance.
+    // Of the instances that match the draw equally well by transform and centroid, the nearest pose wins.
+    std::optional<Pose> pose;
   };
 
   ReplacementInstance() = delete;
@@ -157,8 +187,8 @@ struct ReplacementInstance {
 
   // Per-submission update routing. Lookup-drift bits (Transform, VertexPosHash,
   // MaterialHash, Other) reflect LookupKey changes; cleared on the first exact-match
-  // lookup each frame. Dynamic-feature bits (ParticleSystem, EffectLight) are set
-  // during processDrawCallState and cleared only when entering the dynamic path.
+  // lookup each frame. Dynamic-feature bits are set while processing a draw and
+  // cleared on entry to the dynamic path.
   //
   // Note: distinct from boundingBoxDirty. That flag is a "pending work" signal
   // set externally and cleared by the consumer (recalculateBoundingBox).
@@ -171,6 +201,7 @@ struct ReplacementInstance {
     
     // These bits indicate that something in the previous frame's update required the next frame to be dynamic.
     ParticleSystem,
+    NewMeshRoot,
   };
   using DirtyFlags = Flags<DirtyFlag>;
   inline static const DirtyFlags kLookupDriftMask{
@@ -181,6 +212,7 @@ struct ReplacementInstance {
   };
   inline static const DirtyFlags kDynamicFeatureMask{
     DirtyFlag::ParticleSystem,
+    DirtyFlag::NewMeshRoot,
   };
   inline static const DirtyFlags kAllDirtyFlags = kLookupDriftMask | kDynamicFeatureMask;
 
@@ -194,33 +226,48 @@ struct ReplacementInstance {
   std::vector<PrimInstance> prims;
   PrimInstance root;
 
-  // Reset the RI and re-initialize it with the given root, prim count, and
-  // tracking pointer to the replacement vector that owns those prims (pass
-  // nullptr for non-replacement contexts -- e.g. standalone draws or external
-  // mesh submissions). The stored pointer is used by drawReplacements to
-  // detect when the underlying replacement data has changed across frames.
+  // Reset the RI and re-initialize it with the given root, prim count, and a
+  // reference to the replacement bucket that owns those prims (pass nullptr for
+  // non-replacement contexts -- e.g. standalone draws or external mesh
+  // submissions). The stored bucket is used by drawReplacements to detect when
+  // the underlying replacement data has changed across frames.
   void setup(PrimInstance newRoot, size_t numPrims,
-             const std::vector<AssetReplacement>* replacements);
+             std::shared_ptr<const ReplacementBucket> replacements);
+
+  void promoteMeshRoot(size_t index) {
+    if (root.getUntyped() == nullptr) {
+      assert(prims[index].getInstance() != nullptr);
+      root = prims[index];
+
+      // Give a graph reset after root creation one dynamic submission before preserving.
+      dirtyFlags.set(DirtyFlag::NewMeshRoot);
+    }
+  }
 
   // Frame-to-frame tracking fields (used by SceneManager two-level lookup)
   uint32_t id = 0;
   XXH64_hash_t identityHash = kEmptyHash;
   XXH64_hash_t spatialMapHash = kEmptyHash;
   XXH64_hash_t materialHash = kEmptyHash;
+  // See LookupKey::originalMeshHash. It lets consumers report the game's identity for a replacement prim,
+  // whose own BLAS carries the replacement geometry.
+  XXH64_hash_t originalMeshHash = kEmptyHash;
   XXH64_hash_t legacyMaterialIdentityHash = kEmptyHash;
   XXH64_hash_t vertexPositionHash = kEmptyHash;
   Vector3 centroid = Vector3(0.f);
+  Vector3 prevCentroid = Vector3(0.f);
+  // See LookupKey::pose. Without one, the centroid.
+  Pose pose;
+  const void* sourceVertexBufferAddress = nullptr; // Address of DXVK buffer object mapped to source D3D9 VB (L2 match key)
   uint32_t frameCreated = 0;
-  uint32_t frameLastSeen = 0;
+  uint32_t frameLastSeen = UINT32_MAX;
   XXH64_hash_t spatialCacheTransformHash = kEmptyHash;
 
-  // Pointer to the replacement data this RI was set up with. Used to detect when
-  // replacements change (async load, hot reload, variant toggle) and the RI needs reinitialization.
-  // Comparing this against getReplacementsForMesh's return value is sufficient for all transitions:
-  // first-time publishes go nullptr → live ptr, and variant toggles produce a different lookup key
-  // (assetHash + variantId), which returns a different vector pointer. drawReplacements clears and
-  // rebuilds prims when this mismatches.
-  const std::vector<AssetReplacement>* activeReplacements = nullptr;
+  // The replacement data this RI was set up with. Used to detect when replacements
+  // change (async load, hot reload, variant toggle) and the RI needs reinitialization.
+  // Anti-culled RIs keep this reference between submissions; recalculateBoundingBox
+  // dereferences it, and the stale flag on it is checked by invalidateChangedReplacements.
+  std::shared_ptr<const ReplacementBucket> activeReplacements;
 
   // Draw call properties that affect anti-culling GC decisions.
   // Set from the original DrawCallState each time the RI is matched.
@@ -416,7 +463,10 @@ struct RaytraceGeometry {
   RaytraceBuffer normalBuffer;
   RaytraceBuffer texcoordBuffer;
   RaytraceBuffer color0Buffer;
+  RaytraceBuffer texcoordBoundsBuffer;
   RaytraceBuffer indexBuffer;
+  RaytraceBuffer particlePickingBuffer;
+  uint16_t particlePickingPrimitivesPerParticle = 0;
   // NV-DXVK: TF2 worldspace VGUI auxiliary structured buffers. Held as
   // RaytraceBuffer for the bindless tracking pass in
   // SceneManager::updateBufferCache; not part of the interleaved per-vertex
@@ -447,7 +497,9 @@ struct RaytraceGeometry {
   uint32_t normalBufferIndex = kSurfaceInvalidBufferIndex;
   uint32_t texcoordBufferIndex = kSurfaceInvalidBufferIndex;
   uint32_t color0BufferIndex = kSurfaceInvalidBufferIndex;
+  uint32_t texcoordBoundsBufferIndex = kSurfaceInvalidBufferIndex;
   uint32_t indexBufferIndex = kSurfaceInvalidBufferIndex;
+  uint32_t particlePickingBufferIndex = kSurfaceInvalidBufferIndex;
   // NV-DXVK: bindless storage-buffer indices for the 3 VGUI structured-
   // buffer SRVs captured at draw-capture time. Populated by SceneManager
   // via m_bufferCache.track(); slang VGUI evaluator reads them via
@@ -503,6 +555,10 @@ struct RasterGeometry {
   // This allows replacements to have different values from the original.
   uint32_t numBonesPerVertex = 0;
 
+  // rtx.bakeRigidReplacementSkinning: static replacement geometry that follows this bone of the draw, else -1.
+  // The bone's matrix moves it in its instance transform.
+  int32_t rigidBone = -1;
+
   // Hashed values
   VkPrimitiveTopology topology = VkPrimitiveTopology(0);
   VkCullModeFlags cullMode = VkCullModeFlags(0);
@@ -510,6 +566,10 @@ struct RasterGeometry {
 
   // Used by replacements mostly, to force the cull bit to that set by the geometry data
   bool forceCullBit = false;
+
+  // One emitter picking ID per generated particle, in triangle draw order.
+  RasterBuffer particlePickingBuffer;
+  uint16_t particlePickingPrimitivesPerParticle = 0;
 
   RasterBuffer positionBuffer;
   RasterBuffer normalBuffer;
@@ -539,9 +599,13 @@ struct RasterGeometry {
         || fmt == VK_FORMAT_R32G32_SFLOAT;
   }
   RasterBuffer color0Buffer;
+  RasterBuffer texcoordBoundsBuffer;
   RasterBuffer indexBuffer;
   RasterBuffer blendWeightBuffer;
   RasterBuffer blendIndicesBuffer;
+
+  // Address of the DXVK buffer object of the source vertex buffer (L2 match key) that is captured from drawCallState. Used in instance matching.
+  const void* sourceVertexBufferAddress = nullptr;
 
   // NV-DXVK: Source Engine 2 bone matrix buffer (VS SRV t30, stride=48)
   // and per-instance bone index buffer (slot 1, R16G16B16A16_UINT)
@@ -813,6 +877,10 @@ struct RasterGeometry {
     if (color0Buffer.defined() && (!positionBuffer.matches(color0Buffer) || positionBuffer.stride() != color0Buffer.stride()))
       return false;
 
+    if (texcoordBoundsBuffer.defined() && (!positionBuffer.matches(texcoordBoundsBuffer) || positionBuffer.stride() != texcoordBoundsBuffer.stride())) {
+      return false;
+    }
+
     return true;
   }
 
@@ -830,6 +898,10 @@ struct RasterGeometry {
 
     if (color0Buffer.defined() && (color0Buffer.vertexFormat() != VK_FORMAT_B8G8R8A8_UNORM))
       return false;
+
+    if (texcoordBoundsBuffer.defined() && (texcoordBoundsBuffer.vertexFormat() != VK_FORMAT_R16G16B16A16_SFLOAT)) {
+      return false;
+    }
 
     return true;
   }
@@ -894,6 +966,9 @@ struct GeometryBufferData {
   uint32_t* vertexColorData;
   size_t vertexColorStride;
 
+  uint32_t* texcoordBoundsData;
+  size_t texcoordBoundsStride;
+
   GeometryBufferData(const RasterGeometry& geometryData) {
     if (geometryData.indexBuffer.defined()) {
       constexpr size_t indexSize = sizeof(uint16_t);
@@ -944,6 +1019,15 @@ struct GeometryBufferData {
       vertexColorStride = 0;
       vertexColorData = nullptr;
     }
+
+    if (geometryData.texcoordBoundsBuffer.defined()) {
+      constexpr size_t texcoordBoundsSubElementSize = sizeof(std::uint32_t);
+      texcoordBoundsStride = geometryData.texcoordBoundsBuffer.stride() / texcoordBoundsSubElementSize;
+      texcoordBoundsData = (uint32_t*) geometryData.texcoordBoundsBuffer.mapPtr((size_t) geometryData.texcoordBoundsBuffer.offsetFromSlice());
+    } else {
+      texcoordBoundsStride = 0;
+      texcoordBoundsData = nullptr;
+    }
   }
 
   uint16_t getIndex(uint32_t i) const {
@@ -964,6 +1048,10 @@ struct GeometryBufferData {
 
   uint32_t& getVertexColor(uint32_t index) const {
     return vertexColorData[index * vertexColorStride];
+  }
+
+  uint32_t* getTexcoordBounds(uint32_t index) const {
+    return &texcoordBoundsData[index * texcoordBoundsStride];
   }
 };
 
@@ -987,6 +1075,10 @@ struct DrawCallTransforms {
   // instance arrays) are not owned by an AssetReplacement and may be recycled
   // before the next full scene clear, so the draw keeps its transforms alive.
   std::shared_ptr<const std::vector<Matrix4>> instancesToObject;
+  // Set for a rigid replacement baked with its bone B, where objectToWorld is O * B.
+  // Skinning turns normals by B, then the instance turns them by the inverse transpose of O.
+  // The instance gets the same from this matrix, the inverse transpose of O times B, instead of the inverse transpose of O * B.
+  std::optional<Matrix3> normalObjectToWorld;
 
   // NV-DXVK [fanout split]: true when instancesToObject holds one transform per
   // GAME-submitted prop of a bone-instanced fanout batch (d3d11_rtx path 10),
@@ -1251,11 +1343,59 @@ enum class InstanceCategories : uint32_t {
   ParticleEmitter,
   SmoothNormals,
   HairCards,
+  Sludge,
 
   Count,
 };
 
 using CategoryFlags = Flags<InstanceCategories>;
+
+// A capture saves a category as TRUE, FALSE or EMPTY (no override, nothing written into a capture).
+// This function checks if we need to explicitly save 'FALSE' when the instance category is not set in a mask.
+// Otherwise, it's saved as 'EMPTY'.
+inline bool isCategoryCapturedWhenFalse(InstanceCategories category) {
+  #ifdef _MSC_VER
+    #pragma warning(push)
+    #pragma warning(error: 4062) // compile error if enum is not explicitly handled
+  #endif
+  switch (category) {
+  case InstanceCategories::WorldUI:
+  case InstanceCategories::WorldMatte:
+  case InstanceCategories::Sky:
+  case InstanceCategories::Ignore:
+  case InstanceCategories::IgnoreLights:
+  case InstanceCategories::IgnoreAntiCulling:
+  case InstanceCategories::IgnoreMotionBlur:
+  case InstanceCategories::IgnoreOpacityMicromap:
+  case InstanceCategories::IgnoreAlphaChannel:
+  case InstanceCategories::Hidden:
+  case InstanceCategories::Particle:
+  case InstanceCategories::Beam:
+  case InstanceCategories::DecalStatic:
+  case InstanceCategories::DecalDynamic:
+  case InstanceCategories::DecalSingleOffset:
+  case InstanceCategories::DecalNoOffset:
+  case InstanceCategories::AlphaBlendToCutout:
+  case InstanceCategories::Terrain:
+  case InstanceCategories::AnimatedWater:
+  case InstanceCategories::ThirdPersonPlayerModel:
+  case InstanceCategories::ThirdPersonPlayerBody:
+  case InstanceCategories::IgnoreBakedLighting:
+  case InstanceCategories::ParticleEmitter:
+  case InstanceCategories::SmoothNormals:
+    return true; // Category is saved as 'FALSE' if not set
+  case InstanceCategories::HairCards:
+  case InstanceCategories::Sludge:
+  case InstanceCategories::Count:
+    return false; // Category is saved as 'EMPTY' if not set. Add new categories here, so existing captures stay unchanged.
+  }
+  assert( 0 && "isCategoryCapturedWhenFalse: invalid category value" );
+  return false;
+  #ifdef _MSC_VER
+    #pragma warning(pop)
+  #endif
+}
+
 
 #define DECAL_CATEGORY_FLAGS InstanceCategories::DecalStatic, InstanceCategories::DecalDynamic, InstanceCategories::DecalSingleOffset, InstanceCategories::DecalNoOffset
 
@@ -1411,6 +1551,11 @@ struct DrawCallState {
     return skinningData;
   }
 
+  // Refreshes cached bone matrices only. Geometry, material and hash fields must stay stable for pairing.
+  SkinningData& getSkinningStateMutable() {
+    return skinningData;
+  }
+
   // NV-DXVK [RigidFinal]: marker (set to 1 by D3D11Rtx::SubmitDraw) tagging the instanced
   // GPU-skinned hull draw so the [RigidFinal] probe can distinguish it from the non-instanced
   // widow parts. Repurposed from the (removed) GPU rigid-bake path.
@@ -1492,9 +1637,57 @@ struct DrawCallState {
   bool zEnable = false;
 
   uint32_t drawCallID = 0;
+  std::optional<uint32_t> particleObjectPickingValue;
+
+  uint32_t getParticleObjectPickingValue() const {
+    return particleObjectPickingValue.value_or(drawCallID);
+  }
+
+  // Set for draws submitted through the Remix API rather than by the game.
+  bool isExternalDraw = false;
+
+  // Set for the meshes of a mesh replacement, whose vertices come from the mod rather than the game.
+  bool isReplacementMesh = false;
 
   bool isDrawingToRaytracedRenderTarget = false;
   bool isUsingRaytracedRenderTarget = false;
+  bool isRaytracedRenderTargetScreenSpace = false; // Rays teleport to the render target camera, instead of being projected with UV
+
+  void setRaytracedRenderTarget(const Rc<DxvkImage>& pImage) {
+    raytracedRenderTargetImage = pImage;
+    raytracedRenderTargetDescriptorHash = pImage != nullptr ? pImage->getDescriptorHash() : kEmptyHash;
+    isUsingRaytracedRenderTarget = pImage != nullptr;
+    isRaytracedRenderTargetScreenSpace = false;
+  }
+
+  XXH64_hash_t getCapturedMaterialHash(XXH64_hash_t legacyMaterialHash) const {
+    return isUsingRaytracedRenderTarget && raytracedRenderTargetDescriptorHash != kEmptyHash
+      ? raytracedRenderTargetDescriptorHash : legacyMaterialHash;
+  }
+
+  template<typename LookupMaterial>
+  std::shared_ptr<MaterialData> findMaterialReplacement(LookupMaterial&& lookupMaterial) const {
+    auto pMaterial = lookupMaterial(getMaterialData().getHash());
+    if (pMaterial == nullptr && isUsingRaytracedRenderTarget && raytracedRenderTargetDescriptorHash != kEmptyHash) {
+      pMaterial = lookupMaterial(raytracedRenderTargetDescriptorHash);
+    }
+    return pMaterial;
+  }
+
+  bool isCameraMaterialDirty(const std::unordered_set<XXH64_hash_t>& dirtyMaterialHashes) const {
+    return isUsingRaytracedRenderTarget && raytracedRenderTargetDescriptorHash != kEmptyHash &&
+      dirtyMaterialHashes.count(raytracedRenderTargetDescriptorHash) != 0;
+  }
+
+  bool isRaytracedRenderTargetTexture(const TextureRef& texture) const {
+    const auto* pImageView = texture.getImageView();
+    return isUsingRaytracedRenderTarget && raytracedRenderTargetImage != nullptr &&
+      pImageView != nullptr && pImageView->image() == raytracedRenderTargetImage;
+  }
+
+  // Retain the categorized resource independently of the primary albedo/opacity input.
+  Rc<DxvkImage> raytracedRenderTargetImage;
+  XXH64_hash_t raytracedRenderTargetDescriptorHash = kEmptyHash;
 
   // Set when the Sky category was assigned by skyAutoDetect heuristic
   // (as opposed to explicit methods like skyBoxTextures/skyBoxGeometries/skyMinZThreshold).
@@ -1669,12 +1862,16 @@ struct DrawCallState {
 #endif
   }
 
-  void overrideGeometryData(const RasterGeometry* overriddenGeometryData) {
-    overrides.geometryData = overriddenGeometryData;
+  void overrideGeometryData(std::shared_ptr<const RasterGeometry> overriddenGeometryData) {
+    overrides.geometryData = std::move(overriddenGeometryData);
   }
 
   void overrideCullMode(VkCullModeFlags overriddenCullMode) {
     overrides.cullMode = overriddenCullMode;
+  }
+
+  bool isGeometryOverriden() const {
+    return overrides.geometryData != nullptr;
   }
 
 private:
@@ -1728,9 +1925,11 @@ private:
 
   CategoryFlags categories = 0;
 
-  // Overridden geometry (replaced or external) and states
+  // Overridden geometry (replaced or external) and states.
+  // geometryData is an aliased shared pointer, and keeps the source MeshReplacement
+  // alive until the DrawCallState is released.
   struct {
-    const RasterGeometry* geometryData = nullptr; // TBD: use a shared ptr?
+    std::shared_ptr<const RasterGeometry> geometryData;
     VkCullModeFlags cullMode = VK_CULL_MODE_FLAG_BITS_MAX_ENUM;
   } overrides;
 
@@ -1770,8 +1969,10 @@ struct PooledBlas : public RcObject {
   uint32_t frameLastTouched = kInvalidFrameIndex;
 
   // Hash of a bound opacity micromap
-  // Note: only used for tracking of OMMs for static BLASes
+  // Note: only used for tracking of OMMs for BLASes that belong to one geometry
   XXH64_hash_t opacityMicromapSourceHash = kEmptyHash;
+  // Attachment presence from the actual last build, including dynamic BLASes returned to the pool.
+  bool hasOmmAttachments = false;
 
   // Keep a copy of the build info so we can validate BLAS update compatibility
   VkAccelerationStructureBuildGeometryInfoKHR buildInfo = {};
@@ -1786,11 +1987,27 @@ struct PooledBlas : public RcObject {
   // unchanged, the GPU build can be skipped entirely.
   XXH64_hash_t contentHash = kEmptyHash;
 
+  // The frame of the last build, and the compacted size the GPU reported for it. The size is 0 until the report arrives.
+  uint32_t frameLastBuilt = kInvalidFrameIndex;
+  VkDeviceSize compactedSize = 0;
+  // Set by a build that allows compaction, until the BLAS is compacted or compaction is known not to happen.
+  bool awaitingCompaction = false;
+
   explicit PooledBlas();
   ~PooledBlas();
+
+  // Returns the micromaps bound into this BLAS's build geometry (see OpacityMicromapManager::bindOpacityMicromap).
+  const std::vector<Rc<DxvkOpacityMicromap>>& getBoundOmms() const { return m_boundOmms; }
+
+  // Replaces the bound micromaps and updates their BLAS pin counts.
+  void setBoundOmms(std::vector<Rc<DxvkOpacityMicromap>>&& omms);
+
+private:
+  // Strong references that keep the bound micromaps alive for as long as this BLAS is.
+  std::vector<Rc<DxvkOpacityMicromap>> m_boundOmms;
 };
 
-// Information about a geometry, such as vertex buffers, and possibly a static BLAS for that geometry
+// Information about a geometry, such as vertex buffers, and possibly a BLAS of its own for that geometry
 struct BlasEntry {
   // input contains legacy or replacements (the data can be on CPU or GPU)
   //  - Data on CPU is guaranteed to be alive during draw call's submission.
@@ -1883,10 +2100,38 @@ struct BlasEntry {
 
   using InstanceMap = SpatialMap<RtInstance>;
 
-  Rc<PooledBlas> dynamicBlas = nullptr;
+  // A BLAS of this geometry alone, when it is not merged with others.
+  // This also holds a static BLAS, despite the name.
+  struct DynamicBlas {
+    Rc<PooledBlas> blas = nullptr;
+    // Holds the geometry flags that the BLAS bakes in.
+    VkGeometryFlagsKHR geometryFlags = 0;
+    // Holds the frameLastUpdated that the BLAS was last built or updated with.
+    // A geometry can change while all its instances are hidden, and this tells that its BLAS misses the change.
+    uint32_t geometryFrame = kInvalidFrameIndex;
+  };
+  // Holds a BLAS for each set of geometry flags that the instances of this geometry use.
+  std::vector<DynamicBlas> dynamicBlases;
+
+  // Is true when this geometry gets a static BLAS under rtx.staticBlas: a BLAS of its own, built once for trace speed and compacted. Skinned geometries do not get one.
+  // AccelManager decides it once per scene pass for all instances of the geometry, so that they all take the same route.
+  // It only holds for the scene pass in staticBlasPass, so use AccelManager::isStaticBlas to read it.
+  bool staticBlas = false;
+  // Holds the scene pass that last decided staticBlas.
+  uint32_t staticBlasPass = 0;
+  // Records whether that pass changed staticBlas.
+  bool staticBlasChanged = false;
+  // Records whether, in that pass, an instance of this geometry gets a BLAS of its own without a static BLAS (AccelManager::requestsOwnBlas).
+  // Only such a geometry, or one that had a static BLAS in the previous pass, can get a static BLAS.
+  bool staticBlasOwnRequested = false;
+  // Holds the scene pass in which an instance of this geometry splits it into one build geometry per billboard, to bind opacity micromaps per billboard.
+  // A BLAS of its own holds one build geometry, so in that pass all instances of the geometry are merged, whatever their geometry flags.
+  uint32_t splitLayoutPass = 0;
 
   std::vector<VkAccelerationStructureGeometryKHR> buildGeometries;
   std::vector<VkAccelerationStructureBuildRangeInfoKHR> buildRanges;
+  // Holds the frameLastUpdated that buildGeometries and buildRanges were filled with.
+  uint32_t buildGeometriesFrame = kInvalidFrameIndex;
 
   // NV-DXVK [BlasSizeCache]: memoized result of
   // vkGetAccelerationStructureBuildSizesKHR for this entry. The driver call
@@ -1914,6 +2159,34 @@ struct BlasEntry {
   BlasEntry() = default;
 
   BlasEntry(const DrawCallState& input_);
+
+  // Returns the BLAS for these geometry flags.
+  // Adds one without a BLAS when there is none.
+  DynamicBlas& getDynamicBlas(VkGeometryFlagsKHR geometryFlags) {
+    for (DynamicBlas& dynamicBlas : dynamicBlases) {
+      if (dynamicBlas.geometryFlags == geometryFlags) {
+        return dynamicBlas;
+      }
+    }
+    DynamicBlas& dynamicBlas = dynamicBlases.emplace_back();
+    dynamicBlas.geometryFlags = geometryFlags;
+    return dynamicBlas;
+  }
+
+  // NV-DXVK: returns the BLAS of its own that this geometry last used, or null. For probes and
+  // keep-alives that don't know the geometry flags; a geometry only holds more than one BLAS
+  // when its instances use different flags.
+  const Rc<PooledBlas>& getLastDynamicBlas() const {
+    static const Rc<PooledBlas> kNoBlas = nullptr;
+    const Rc<PooledBlas>* last = &kNoBlas;
+    for (const DynamicBlas& dynamicBlas : dynamicBlases) {
+      if (dynamicBlas.blas != nullptr
+          && (*last == nullptr || dynamicBlas.blas->frameLastTouched >= (*last)->frameLastTouched)) {
+        last = &dynamicBlas.blas;
+      }
+    }
+    return *last;
+  }
 
   void cacheMaterial(const LegacyMaterialData& newMaterial) {
     if (input.getMaterialData().getHash() != newMaterial.getHash()) {
@@ -1964,7 +2237,7 @@ struct BlasEntry {
       "  cachedMaterials: ", m_materials.size(), "\n",
       "  buildGeometries: ", buildGeometries.size(), "\n",
       "  buildRanges: ", buildRanges.size(), "\n",
-      "  dynamicBlas: ", (dynamicBlas != nullptr ? "valid" : "null")));
+      "  dynamicBlases: ", dynamicBlases.size()));
     
     // Print main material info
     Logger::warn("=== Main Material Info ===");
@@ -2042,16 +2315,17 @@ enum class RtxFramePassStage {
   VolumeIntegrateRestirSpatialResampling,
   VolumeIntegrateRaytracing,
   GBufferPrimaryRays,
-  ReflectionPSR,
-  TransmissionPSR,
+  PSR,
   RTXDI_InitialTemporalReuse,
   RTXDI_SpatialReuse,
   NEE_Cache,
   DirectIntegration,
   RTXDI_ComputeGradients,
+  IndirectIntegrationUpdate,
   IndirectIntegration,
   NEE_Integration,
   NRC,
+  SHaRCUpdate,
   RTXDI_FilterGradients,
   RTXDI_ComputeConfidence,
   ReSTIR_GI_TemporalReuse,
@@ -2063,6 +2337,7 @@ enum class RtxFramePassStage {
   Composition,
   DLSS,
   DLSSRR,
+  DLSSNR,
   NIS,
   XeSS,
   TAA,

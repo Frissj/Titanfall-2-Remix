@@ -33,11 +33,12 @@
 //!> axis pipeline raygen.rgen RT_TRACE_RAY RAY_PIPELINE
 //!> axis pipeline raygen_ser.rgen RT_TRACE_RAY RAY_PIPELINE RT_SHADER_EXECUTION_REORDERING
 //!> axis pipeline rayquery_raygen.rgen RAY_PIPELINE ATMOSPHERE_AVAILABLE
-//!> axis nrc -
-//!> axis nrc nrc ENABLE_NRC=1
+//!> axis radiance_cache -
+//!> axis radiance_cache nrc ENABLE_NRC=1
+//!> axis radiance_cache sharc SHARC_UPDATE=1
 //!> axis wboit -
 //!> axis wboit wboit UNORDERED_RESOLVE_WBOIT
-//!> order features psr pipeline nrc wboit
+//!> order features psr pipeline radiance_cache wboit
 //!end-variants
 
 // Note: Opacity lighting approximation used in the GBuffer pass due to it being most visually
@@ -46,6 +47,7 @@
 // Note: Use thin film in the GBuffer pass for its usage in PSR on mirrorlike surfaces.
 #define OPAQUE_MATERIAL_USE_THIN_FILM 1
 #define OPAQUE_MATERIAL_USE_POM 1
+#define WATER_SIM_SAMPLE 1
 
 #ifdef GBUFFER_PSR
 // Note: This is done in primary rays only currently so that attenuation from volumetrics can be factored in
@@ -79,7 +81,7 @@ void main()
   uvec2 pixelCoordinate = threadIndex;
 
   #ifdef GBUFFER_PSR
-  geometryPSRResolverPass(pixelCoordinate);
+  geometryPSRResolverPasses(pixelCoordinate);
   #else
   geometryResolver(pixelCoordinate);
   #endif
@@ -97,7 +99,7 @@ void main(uint2 threadIndex : SV_DispatchThreadID)
   uvec2 pixelCoordinate = threadIndex;
 
   #ifdef GBUFFER_PSR
-  geometryPSRResolverPass(pixelCoordinate);
+  geometryPSRResolverPasses(pixelCoordinate);
   #else
   geometryResolver(pixelCoordinate);
   #endif

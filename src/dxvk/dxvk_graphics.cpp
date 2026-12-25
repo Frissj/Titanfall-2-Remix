@@ -3,6 +3,9 @@
 
 #include "../util/util_time.h"
 #include "../util/thread.h"
+// NV-DXVK start: Metric to track shader compile times
+#include "../util/log/metrics.h"
+// NV-DXVK end
 
 #include "dxvk_device.h"
 #include "dxvk_graphics.h"
@@ -67,7 +70,8 @@ namespace dxvk {
   VkPipeline DxvkGraphicsPipeline::getPipelineHandle(
     const DxvkGraphicsPipelineStateInfo& state,
     const DxvkRenderPass*                renderPass) {
-    DxvkGraphicsPipelineInstance* instance = nullptr;
+    // NV-DXVK start: Read the pipeline handle while holding the lock
+    VkPipeline pipeline = VK_NULL_HANDLE;
 
     // NV-DXVK [Perf.PipeGfx]: graphics-pipeline lookup census.
     //
@@ -105,7 +109,8 @@ namespace dxvk {
 
     { std::lock_guard<sync::Spinlock> lock(m_mutex);
 
-      instance = this->findInstance(state, renderPass);
+      DxvkGraphicsPipelineInstance* instance =
+        this->findInstance(state, renderPass);
 
       if (instance) {
         s_hits.fetch_add(1, std::memory_order_relaxed);
@@ -125,6 +130,9 @@ namespace dxvk {
         while (compileNs > prevMax
             && !s_maxCompileNs.compare_exchange_weak(prevMax, compileNs, std::memory_order_relaxed)) { }
       }
+
+      if (instance)
+        pipeline = instance->pipeline();
     }
 
     // The clock is read once per 1024 lookups, never on the plain hit path.
@@ -158,7 +166,7 @@ namespace dxvk {
       }
     }
 
-    if (!instance)
+    if (!pipeline)
       return VK_NULL_HANDLE;
 
     // Only a freshly created instance is worth writing to the state cache; the
@@ -169,7 +177,8 @@ namespace dxvk {
     if (compiledHere)
       this->writePipelineStateToCache(state, renderPass->format());
 
-    return instance->pipeline();
+    return pipeline;
+    // NV-DXVK end
   }
 
 
@@ -500,8 +509,22 @@ namespace dxvk {
       t0 = dxvk::high_resolution_clock::now();
     
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (m_vkd->vkCreateGraphicsPipelines(m_vkd->device(),
-          m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+    // NV-DXVK start: Metric to track shader compile times
+    VkResult result;
+    {
+      std::string compileName;
+      std::vector<Rc<DxvkShader>> shaders = { m_shaders.vs, m_shaders.tcs, m_shaders.tes, m_shaders.gs, m_shaders.fs };
+      // Append shader debug names
+      for (const auto& shader : shaders) {
+        if (shader != nullptr) {
+          compileName += (compileName.empty() ? "" : " + ") + shader->debugName();
+        }
+      }
+      Metrics::ShaderCompileScope compileScope(compileName);
+      result = m_vkd->vkCreateGraphicsPipelines(m_vkd->device(), m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline);
+    }
+    // NV-DXVK end
+    if (result != VK_SUCCESS) {
       Logger::err("DxvkGraphicsPipeline: Failed to compile pipeline");
       this->logPipelineState(LogLevel::Error, state);
       return VK_NULL_HANDLE;

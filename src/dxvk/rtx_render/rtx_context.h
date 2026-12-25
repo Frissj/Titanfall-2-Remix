@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2021-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -30,13 +30,18 @@
 // NV-DXVK [perf]: DxvkDLFGTimestampQueryPool, reused for per-pass GPU timing.
 #include "rtx_dlfg.h"
 
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <atomic>
+#include <optional>
 #include "rtx_options.h"
+#include "rtx_capture_termination_guard.h"
 
 struct VolumeArgs;
 struct RaytraceArgs;
+struct remixapi_LightHandle_T;
+using remixapi_LightHandle = remixapi_LightHandle_T*;
 
 namespace dxvk {
   class DxvkContext;
@@ -44,6 +49,7 @@ namespace dxvk {
   class SceneManager;
   class TerrainBaker;
   struct ExternalDrawState;
+  struct PendingExternalSkyDraws;
 
   struct RtxVertexCaptureData;
   struct RtxVSConstants;
@@ -82,6 +88,9 @@ namespace dxvk {
       * \param [in] upscaleExtent: New desired resolution.
       */
     void resetScreenResolution(const VkExtent3D& upscaleExtent);
+
+    // Complete deferred NGX-dependent resolution setup before updating a scene camera.
+    void prepareScreenResolution();
 
     /**
       * \brief Triggers the RTX renderer.  Writes to targetImage (if specified) 
@@ -122,6 +131,10 @@ namespace dxvk {
     // record only the GPU residue. Owned by the Phase C EmitCs lambda.
     void commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState, ShardedDrawInfo* shardInfo = nullptr);
     void commitExternalGeometryToRT(std::unique_ptr<ExternalDrawState> state);
+    void commitExternalLightToRT(remixapi_LightHandle handle);
+    void queueExternalSkyDraw(ExternalDrawState&& state);
+    void rasterizePendingExternalSkyDraws();
+    void discardPendingExternalSkyDraws();
 
     // NV-DXVK [ResidentScene] slice 6: the skip lives INSIDE commitGeometryToRT,
     // immediately ahead of submitDrawState. See the comment there for why the
@@ -137,7 +150,6 @@ namespace dxvk {
     Resources& getResourceManager();
   
     static void triggerScreenshot() { s_triggerScreenshot = true; }
-    static void triggerUsdCapture() { s_triggerUsdCapture = true; }
     // [SpawnGeomDiag.FloorObjDump] dedicated trigger — independent of
     // USD capture / scene capture infrastructure. Wired to its own
     // hotkey (Ctrl+Shift+O) in dxvk_imgui.cpp so it never piggybacks
@@ -165,6 +177,8 @@ namespace dxvk {
     void setSpecConstantsInfo(VkPipelineBindPoint pipeline, const DxvkScInfo& newSpecConstantInfo);
 
     bool useRayReconstruction() const;
+    Rc<DxvkImageView> acquireSkyMatteRenderTargetView();
+    const std::array<Rc<DxvkImageView>, 6>& acquireSkyProbeRenderTargetViews();
 
 #ifdef REMIX_DEVELOPMENT
     /** When crash hotkeys are armed, checks if CPU or GPU crash hotkey was pressed; returns true if injectRTX should return immediately (e.g. after GPU crash). */
@@ -293,10 +307,11 @@ namespace dxvk {
       // (Frames that bail out of the RT branch early are NOT the problem - their 3
       // marks align with the first 3 names, which is what samplesAt handles.)
       //
-      // Read it as: marks=28..28 means the table is aligned and the per-stage names
-      // can be trusted. Anything less than 28, or a min != max, means names at and
-      // after the gap are shifted and the attribution is suspect. 28 = t0 plus the
-      // 27 kStageNames entries, since accumMs[i] is named kStageNames[i - 1].
+      // Read it as: marks=N..N, with N = t0 plus one per kStageNames entry (accumMs[i]
+      // is named kStageNames[i - 1]), means the table is aligned and the per-stage
+      // names can be trusted. Anything less, or a min != max, means names at and
+      // after the gap are shifted and the attribution is suspect. [Perf.GpuPass]
+      // prints N itself (kExpectedMarks), so it can't go stale here.
       uint32_t marksMin = ~0u;
       uint32_t marksMax = 0;
 
@@ -567,11 +582,11 @@ namespace dxvk {
 
     void checkOpacityMicromapSupport();
     void checkShaderExecutionReorderingSupport();
-    void checkNeuralRadianceCacheSupport();
+    void checkIndirectLightingSupport();
 
     VkExtent3D setDownscaleExtent(const VkExtent3D& upscaleExtent);
 
-    VkExtent3D onInjectRtxFrameBegin(const VkExtent3D& upscaleExtent);
+    void onInjectRtxFrameBegin(const VkExtent3D& downscaledExtent, const VkExtent3D& upscaledExtent);
     void onInjectRtxFrameEnd(bool raytracedThisFrame);
 
     void dispatchVolumetrics(const Resources::RaytracingOutput& rtOutput);
@@ -613,7 +628,8 @@ namespace dxvk {
     void dispatchNIS(const Resources::RaytracingOutput& rtOutput);
     void dispatchXeSS(const Resources::RaytracingOutput& rtOutput);
     void dispatchTemporalAA(const Resources::RaytracingOutput& rtOutput);
-    void dispatchToneMapping(const Resources::RaytracingOutput& rtOutput);
+    bool dispatchDlssNR(const Resources::RaytracingOutput& rtOutput);
+    void dispatchToneMapping(const Resources::RaytracingOutput& rtOutput, bool updateAutoExposure = true);
     void dispatchAutoExposurePlus(const Resources::RaytracingOutput& rtOutput);
     void dispatchBloom(const Resources::RaytracingOutput& rtOutput);
     void dispatchDepthOfField(const Resources::RaytracingOutput& rtOutput);
@@ -622,10 +638,14 @@ namespace dxvk {
     void dispatchSRGBDither(const Resources::RaytracingOutput& rtOutput, bool performSRGBConversion);
     void dispatchDebugView(Rc<DxvkImage>& srcImage, const Resources::RaytracingOutput& rtOutput, bool captureScreenImage);
     void dispatchObjectPicking(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent, const VkExtent3D& targetExtent);
+    // Keeps the first-hit surface-index image alive while a request waits for it, and reads it back.
+    void dispatchFirstHitSurfaceIndexReadback(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent);
     void dispatchDLFG();
-    void updateMetrics(const float gpuIdleTimeMilliseconds) const;
+    void updateMetrics(const float gpuIdleTimeMilliseconds, const bool raytracedThisFrame);
     void rasterizeToSkyMatte(const DrawParameters& params, const DrawCallState& drawCallState);
     void initSkyProbe();
+    void createSkyProbePlaneViews(const Rc<DxvkImage>& image, VkFormat format, std::array<Rc<DxvkImageView>, 6>& planes);
+    void prepareApiSkyTargets();
     void rasterizeToSkyProbe(const DrawParameters& params, const DrawCallState& drawCallState);
     void rasterizeSky(const DrawParameters& params, const DrawCallState& drawCallState);
     enum class TryHandleSkyResult {
@@ -642,6 +662,9 @@ namespace dxvk {
     InternalUpscaler m_previousUpscaler = InternalUpscaler::None;
 
     uint32_t m_frameLastInjected = kInvalidFrameIndex;
+    uint32_t m_firstRaytracedFrameId = kInvalidFrameIndex;
+    uint32_t m_lastMetricsFrameId = kInvalidFrameIndex;
+    float m_metricsGpuIdleTimeMs = 0.0f;
     bool m_skipBackbufferBlitThisFrame = false;
 
     // NV-DXVK [HUD-Option5 v4]: persistent scratch that saves POST-tonemap
@@ -656,7 +679,7 @@ namespace dxvk {
     bool m_captureStateForRTX = true;
 
     Rc<DxvkImage> m_skyProbeImage;
-    Rc<DxvkImageView> m_skyProbeCubePlanes[6];
+    std::array<Rc<DxvkImageView>, 6> m_skyProbeCubePlanes;
     // [SkyTrace.probePrefill] Per-face single-layer STORAGE views. The
     // cube-prefill compute pass dispatches once per face with the matching
     // view bound at compute slot 1. We tried a single 2D-array view + one
@@ -670,6 +693,10 @@ namespace dxvk {
     VkFormat m_skyRtColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkClearValue m_skyClearValue;
     bool m_skyClearDirty = false;
+    Rc<DxvkImage> m_apiSkyProbeImage;
+    std::array<Rc<DxvkImageView>, 6> m_apiSkyProbeCubePlanes;
+    uint32_t m_apiSkyFrame = kInvalidFrameIndex;
+    std::unique_ptr<PendingExternalSkyDraws> m_pendingExternalSkyDraws;
     // NV-DXVK [SkyProbe.cubeRender]: set true after rasterizeToSkyProbe
     // successfully renders TF2's sky into all 6 cube faces. The path
     // tracer's IBL sample sites consult this (via cb.skyProbePopulated)
@@ -695,7 +722,6 @@ namespace dxvk {
     bool shouldUseUpscaler() const { return shouldUseDLSS() || shouldUseNIS() || shouldUseTAA() || shouldUseXeSS(); }
 
     inline static bool s_triggerScreenshot = false;
-    inline static bool s_triggerUsdCapture = false;
     // [SpawnGeomDiag.FloorObjDump] one-shot flag; consumed by
     // AccelManager BBI-readback to dump the floor PI BLAS to disk
     // as paired local/world OBJ files. Atomic because the consumer
@@ -705,6 +731,7 @@ namespace dxvk {
 
     bool m_rayTracingSupported;
     bool m_dlssSupported;
+    std::optional<VkExtent3D> m_pendingScreenResolution;
     bool m_submitContainsInjectRtx = false;
     uint64_t m_cachedReflexFrameId = 0;
 
@@ -718,8 +745,10 @@ namespace dxvk {
     bool m_triggerDelayedTerminate = false;
     uint32_t m_screenshotFrameNum = -1;
     uint32_t m_terminateAppFrameNum = -1;
+    CaptureTerminationGuard m_captureTerminationGuard;
     uint32_t m_framesWithoutValidScene = 0;
     IntegrateIndirectMode m_prevIntegrateIndirectMode = IntegrateIndirectMode::Count;
+    float m_prevSparseRenderingSamplingRate = 1.0f;
 
     DxvkRaytracingInstanceState m_rtState;
 
@@ -727,6 +756,8 @@ namespace dxvk {
       std::atomic<uint64_t>           signalValue = 1;
       Rc<sync::Fence>                 signal = new sync::Fence{};
       std::vector<std::future<void>>  asyncTasks = {};
+      // Holds the readbacks of the first-hit surface-index image, which do not keep the object-picking image alive.
+      std::vector<std::future<void>>  surfaceIndexTasks = {};
     } m_objectPickingReadback {};
 
     // NV-DXVK: per-frame log of unique surface indices visible at primary hit.

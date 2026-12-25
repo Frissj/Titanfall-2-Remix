@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2022-2023, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -65,26 +65,9 @@ float lumaAverage(float3 color)
   return dot(color, float3(1.f / 3.f));
 }
 
-float3 setSaturation(float3 color, float saturation) 
-{
-  return mix(float3(calcBt709Luminance(color)), color, saturation);
-}
-
 float3 setSaturationAverage(float3 color, float saturation) 
 {
   return mix(float3(lumaAverage(color)), color, saturation);
-}
-
-float3 colorGrading(float3 inputColor) 
-{
-  // Apply color temperature & tint
-  inputColor = inputColor * cb.colorBalance;
-  
-  // Adjust contrast & saturation
-  inputColor = saturate((cb.contrast * (inputColor - 0.18f)) + 0.18f); // 0.18 = Mid level grey
-  inputColor = setSaturation(inputColor, cb.saturation);
-  
-  return inputColor;
 }
 
 // Photographic Tone Reproduction for Digital Images
@@ -204,7 +187,7 @@ float3 applyToneMapping(float3 color, uint2 pixelPosition)
   
   if (cb.colorGradingEnabled > 0)
   {
-    color = colorGrading(color);
+    color = colorGrading(color, cb.colorBalance, cb.contrast, cb.saturation);
   }
 
   // The game's color correction, as its final post shader does it: a 32^3 volume
@@ -226,6 +209,14 @@ float3 applyToneMapping(float3 color, uint2 pixelPosition)
 [numthreads(16, 16, 1)]
 void main(uint2 threadId : SV_DispatchThreadID)
 {
+  uint width;
+  uint height;
+  OutColorBuffer.GetDimensions(width, height);
+  if (threadId.x >= width || threadId.y >= height)
+  {
+    return;
+  }
+
   float3 inputColor = imageLoad(InColorBuffer, threadId).xyz;
 
   float3 outputColor = applyToneMapping(inputColor, threadId);

@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -19,6 +19,12 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
 
 #define WIN32_NO_STATUS
 #include <windows.h>
@@ -41,28 +47,85 @@
 #include <nvsdk_ngx_helpers_dlssd_vk.h>
 
 #include <vulkan/vulkan.h>
-#include <nvsdk_ngx_vk.h>
-#include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_helpers_dlssg.h>
 #include <nvsdk_ngx_helpers_dlssg_vk.h>
 #include <nvsdk_ngx_defs_dlssg.h>
 
+#include <nvsdk_ngx_defs_dlssnr.h>
+#include <nvsdk_ngx_helpers_dlssnr_vk.h>
+
 #include "rtx_resources.h"
 #include "rtx_semaphore.h"
+#include "../imgui/dxvk_imgui.h"
 
 #include <dxvk_device.h>
+#include <dxvk_memory_diagnostics.h>
 
-#include <cstdio>
-#include <cstdarg>
+#define NGX_CALL(...) ngxCall([&] { return (__VA_ARGS__); })
+
+namespace {
+  std::atomic<int> s_dlssNeuralRenderingStatus { -1 };
+  std::mutex s_ngxMutex;
+
+  // NGX requires client-enforced thread safety across render and frame-generation threads.
+  template <typename Callback>
+  auto ngxCall(Callback&& callback) {
+    std::lock_guard<std::mutex> lock(s_ngxMutex);
+    return callback();
+  }
+}
 
 namespace dxvk
 {
   namespace {
+    NVSDK_NGX_Result queryDlssNeuralRenderingVramAllocation(
+        NVSDK_NGX_Parameter* pParameters,
+        unsigned long long* pVramAllocationBytes) {
+      // Invoke the stats callback directly to avoid the generic helper's D3D header dependency.
+      void* pCallback = nullptr;
+      NVSDK_NGX_Result result = NVSDK_NGX_Parameter_GetVoidPointer(
+        pParameters, NVSDK_NGX_Parameter_DLSSNRGetStatsCallback, &pCallback);
+      if (NVSDK_NGX_FAILED(result)) {
+        return result;
+      }
+
+      if (pCallback == nullptr) {
+        return NVSDK_NGX_Result_FAIL_OutOfDate;
+      }
+
+      const auto pStatsCallback = reinterpret_cast<PFN_NVSDK_NGX_DLSSNR_GetStatsCallback>(pCallback);
+      result = pStatsCallback(pParameters);
+      if (NVSDK_NGX_FAILED(result)) {
+        return result;
+      }
+
+      return NVSDK_NGX_Parameter_GetULL(pParameters, NVSDK_NGX_Parameter_SizeInBytes, pVramAllocationBytes);
+    }
+
     std::string resultToString(NVSDK_NGX_Result result) {
       char buf[1024];
       snprintf(buf, sizeof(buf), "(code: 0x%08x, info: %ls)", result, GetNGXResultAsString(result));
       buf[sizeof(buf) - 1] = '\0';
       return std::string(buf);
+    }
+
+    // Returns true when an allocation recently ran out of video memory, or the driver reports a device-local heap over budget.
+    bool isVideoMemoryShort(const DxvkDevice* pDevice) {
+      if (DxvkMemoryDiagnostics::get().hadVideoMemoryExhaustion(DxvkMemoryDiagnostics::nowMs())) {
+        return true;
+      }
+
+      const DxvkAdapterMemoryInfo memoryInfo = pDevice->adapter()->getMemoryHeapInfo();
+
+      for (uint32_t i = 0; i < memoryInfo.heapCount; i++) {
+        const DxvkAdapterMemoryHeapInfo& heap = memoryInfo.heaps[i];
+
+        if ((heap.heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap.memoryAllocated > heap.memoryBudget) {
+          return true;
+        }
+      }
+
+      return false;
     }
 
     NVSDK_NGX_Resource_VK ViewToResourceVK(const Rc<DxvkImageView>& view, bool isUAV) {
@@ -80,6 +143,24 @@ namespace dxvk
 
       return ViewToResourceVK(tex->view, isUAV);
     }
+
+    // Returns no context when NGX did not provide capability parameters.
+    template <typename T>
+    std::unique_ptr<T> createFeatureContext(DxvkDevice* pDevice) {
+      std::unique_ptr<T> pContext = std::make_unique<T>(pDevice);
+      if (!pContext->hasParameters()) {
+        return nullptr;
+      }
+      return pContext;
+    }
+  }
+
+  void showNGXFeatureFailure(const DxvkDevice* pDevice, const std::string& title, const std::string& action) {
+    const std::string subText = isVideoMemoryShort(pDevice)
+      ? action + "\nLikely cause: Video memory is full. See the log file."
+      : action + "\nSee the log file for details.";
+
+    ImGUI::showToast(title, subText);
   }
 
   void NVSDK_CONV NVSDK_NGX_AppLogCallback(const char* message, NVSDK_NGX_Logging_Level loggingLevel, NVSDK_NGX_Feature sourceComponent) {
@@ -98,11 +179,14 @@ namespace dxvk
       return true;
     }
 
-    // Reset DLSS/DLSS-RR support flags
+    s_dlssNeuralRenderingStatus.store(-1, std::memory_order_release);
+
+    // Reset DLSS feature support flags.
     // Note: This is done here so that if initialization fails before feature checking the support will be false as expected.
 
     m_supportsDLSS = false;
     m_supportsRayReconstruction = false;
+    m_supportsDlssNeuralRendering = false;
 
     const std::string exePath = env::getExePath();
     const std::string exeFolder = exePath.substr(0, exePath.find_last_of("\\/"));
@@ -116,26 +200,48 @@ namespace dxvk
     auto instance = m_device->instance();
     VkInstance vkInstance = instance->handle();
 
+    // Kit may load HdRemix through a symbolic link and report its module path in extended-length form. The current
+    // NGX loader does not discover feature DLLs from that path form, so convert drive and UNC paths before passing it on.
+    std::string featureDirectory = env::getDllDirectory();
+    const bool hasExtendedPathPrefix = featureDirectory.compare(0, 4, R"(\\?\)") == 0;
+    const bool isExtendedUncPath = featureDirectory.size() >= 8
+      && hasExtendedPathPrefix
+      && _strnicmp(featureDirectory.c_str() + 4, R"(UNC\)", 4) == 0;
+    const bool isExtendedDrivePath = featureDirectory.size() >= 7
+      && hasExtendedPathPrefix
+      && ((featureDirectory[4] >= 'A' && featureDirectory[4] <= 'Z')
+        || (featureDirectory[4] >= 'a' && featureDirectory[4] <= 'z'))
+      && featureDirectory[5] == ':'
+      && (featureDirectory[6] == '\\' || featureDirectory[6] == '/');
+    if (isExtendedUncPath) {
+      featureDirectory.replace(0, 8, R"(\\)");
+    } else if (isExtendedDrivePath) {
+      featureDirectory.erase(0, 4);
+    } else if (hasExtendedPathPrefix) {
+      Logger::warn(str::format("Unsupported extended-length NGX feature path: ", featureDirectory));
+    }
+    const std::wstring featureDirectoryWide = str::tows(featureDirectory.c_str());
+    const wchar_t* featureSearchPath = featureDirectoryWide.c_str();
+
+    NVSDK_NGX_FeatureCommonInfo featureCommonInfo{};
+    if (!featureDirectoryWide.empty()) {
+      featureCommonInfo.PathListInfo.Path = &featureSearchPath;
+      featureCommonInfo.PathListInfo.Length = 1;
+    }
+
     // Note: Enable DLSS logging for debugging in debug mode. Note this will disable all other DLSS logging sinks to ensure all logging
     // goes through the DXVK logging system.
 #ifndef NDEBUG
-    NVSDK_NGX_FeatureCommonInfo featureCommonInfo{};
-
     featureCommonInfo.LoggingInfo.LoggingCallback = &NVSDK_NGX_AppLogCallback;
     featureCommonInfo.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
     featureCommonInfo.LoggingInfo.DisableOtherLoggingSinks = true;
 #endif
 
-    result = NVSDK_NGX_VULKAN_Init(
+    result = NGX_CALL(NVSDK_NGX_VULKAN_Init(
       RtxOptions::applicationId(), logFolder.c_str(),
       vkInstance, vkPhysicalDevice, vkDevice,
       nullptr, nullptr,
-#ifndef NDEBUG
-      &featureCommonInfo
-#else
-      nullptr
-#endif
-    );
+      &featureCommonInfo));
 
     if (NVSDK_NGX_FAILED(result)) {
       if (result == NVSDK_NGX_Result_FAIL_FeatureNotSupported || result == NVSDK_NGX_Result_FAIL_PlatformError) {
@@ -144,15 +250,19 @@ namespace dxvk
         Logger::err(str::format("Failed to initialize NGX: ", resultToString(result)));
       }
 
+      s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
       return false;
     }
 
     NVSDK_NGX_Parameter* tempParams = nullptr;
-    result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&tempParams);
+    result = NGX_CALL(NVSDK_NGX_VULKAN_GetCapabilityParameters(&tempParams));
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("NVSDK_NGX_VULKAN_GetCapabilityParameters failed: ", resultToString(result)));
+      s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
       return false;
     }
+
+    m_supportsDlssNeuralRendering = checkDlssNeuralRenderingSupport(tempParams);
     
 #if defined(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver)        \
     && defined (NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor) \
@@ -169,6 +279,8 @@ namespace dxvk
         message += "Minimum driver version required: " + std::to_string(majorVersion) + "." + std::to_string(minorVersion);
       }
       Logger::err(message);
+      m_supportsDlssNeuralRendering = false;
+      s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
       return false;
     }
 #endif
@@ -176,19 +288,30 @@ namespace dxvk
     int dlssAvailable = 0;
     result = tempParams->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &dlssAvailable);
     if (NVSDK_NGX_FAILED(result) || !dlssAvailable) {
-      Logger::err(str::format("NVIDIA DLSS not available on this hardware/platform: ", resultToString(result)));
+      int featureInitResult = NVSDK_NGX_Result_Fail;
+      const NVSDK_NGX_Result featureInitResultQuery = tempParams->Get(
+        NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult,
+        &featureInitResult);
+      Logger::err(str::format(
+        "NVIDIA DLSS not available on this hardware/platform. Available: ", dlssAvailable,
+        ", availability query: ", resultToString(result),
+        ", feature initialization: ", resultToString(static_cast<NVSDK_NGX_Result>(featureInitResult)),
+        ", feature initialization query: ", resultToString(featureInitResultQuery)));
+      m_supportsDlssNeuralRendering = false;
+      s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
       return false;
     }
 
+    s_dlssNeuralRenderingStatus.store(m_supportsDlssNeuralRendering ? 1 : 0, std::memory_order_release);
     m_supportsDLSS = checkDLSSSupport(tempParams);
     checkDLFGSupport(tempParams);
 
     // Check DLSS-RR Support
     NVSDK_NGX_FeatureCommonInfo ci = {};
     memset(&ci, 0, sizeof(ci));
-    const wchar_t* pathes[] = { logFolder.c_str(), L"." };
-    ci.PathListInfo.Path = pathes;
-    ci.PathListInfo.Length = 2;
+    const wchar_t* paths[] = { featureDirectoryWide.c_str(), logFolder.c_str(), L"." };
+    ci.PathListInfo.Path = paths + (featureDirectoryWide.empty() ? 1 : 0);
+    ci.PathListInfo.Length = featureDirectoryWide.empty() ? 2 : 3;
     ci.InternalData = nullptr;
     ci.LoggingInfo.LoggingCallback = nullptr;
     ci.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF;
@@ -203,7 +326,7 @@ namespace dxvk
     di.FeatureInfo = &ci;
     NVSDK_NGX_FeatureRequirement fr = {};
 
-    result = NVSDK_NGX_VULKAN_GetFeatureRequirements(vkInstance, vkPhysicalDevice, &di, &fr);
+    result = NGX_CALL(NVSDK_NGX_VULKAN_GetFeatureRequirements(vkInstance, vkPhysicalDevice, &di, &fr));
     if (NVSDK_NGX_FAILED(result) || fr.FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported) {
       if (result == NVSDK_NGX_Result_FAIL_OutOfDate || fr.FeatureSupported == NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported) {
         Logger::warn(str::format("NVIDIA DLSS-RR cannot be loaded due to outdated driver: ", resultToString(result)));
@@ -214,27 +337,50 @@ namespace dxvk
       m_supportsRayReconstruction = true;
     }
 
-    NVSDK_NGX_VULKAN_DestroyParameters(tempParams);
+    NGX_CALL(NVSDK_NGX_VULKAN_DestroyParameters(tempParams));
     m_initialized = true;
     return true;
   }
 
   NGXContext::NGXContext(DxvkDevice* device)
     : m_device(device) {
+    // NGX loads and initializes every available feature library. Keep this work off
+    // device creation so the game can present its loading screen while it completes.
+    m_initializationTask = std::async(std::launch::async, [this] {
+      env::setThreadName("rtx-initialize-ngx");
+      try {
+        initialize();
+      } catch (const std::exception& error) {
+        Logger::err(str::format("NGX initialization failed: ", error.what()));
+        s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
+      } catch (...) {
+        Logger::err("NGX initialization failed with an unknown exception.");
+        s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
+      }
+      m_initializationComplete.store(true, std::memory_order_release);
+    });
+  }
+
+  void NGXContext::waitForInitialization() const {
+    if (m_initializationTask.valid()) {
+      m_initializationTask.wait();
+    }
   }
 
   void NGXContext::shutdown() {
+    // The worker uses the Vulkan device; join it before either NGX or the device is destroyed.
+    waitForInitialization();
+    s_dlssNeuralRenderingStatus.store(-1, std::memory_order_release);
     if (m_initialized) {
-      NVSDK_NGX_VULKAN_Shutdown1(m_device->handle());
+      NGX_CALL(NVSDK_NGX_VULKAN_Shutdown1(m_device->handle()));
       m_initialized = false;
     }
   }
 
   std::unique_ptr<NGXDLSSContext> NGXContext::createDLSSContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsDLSS()) {
@@ -242,14 +388,13 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXDLSSContext>(m_device);
+    return createFeatureContext<NGXDLSSContext>(m_device);
   }
 
   std::unique_ptr<NGXRayReconstructionContext> NGXContext::createRayReconstructionContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsRayReconstruction()) {
@@ -257,14 +402,13 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXRayReconstructionContext>(m_device);
+    return createFeatureContext<NGXRayReconstructionContext>(m_device);
   }
 
   std::unique_ptr<NGXDLFGContext> NGXContext::createDLFGContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsDLFG()) {
@@ -272,7 +416,21 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXDLFGContext>(m_device);
+    return createFeatureContext<NGXDLFGContext>(m_device);
+  }
+
+  std::unique_ptr<NGXNeuralRenderingContext> NGXContext::createDlssNeuralRenderingContext() {
+    waitForInitialization();
+    if (!m_initialized) {
+      return nullptr;
+    }
+
+    if (!supportsDlssNeuralRendering()) {
+      Logger::err("NVIDIA DLSS-NR not supported");
+      return nullptr;
+    }
+
+    return createFeatureContext<NGXNeuralRenderingContext>(m_device);
   }
 
   bool NGXContext::checkDLSSSupport(NVSDK_NGX_Parameter* params) {
@@ -301,6 +459,44 @@ namespace dxvk
     result = params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &dlssAvailable);
     if (NVSDK_NGX_FAILED(result) || !dlssAvailable) {
       Logger::warn(str::format("NVIDIA DLSS not available on this hardware/platform: ", resultToString(result)));
+      return false;
+    }
+
+    return true;
+  }
+
+  bool NGXContext::checkDlssNeuralRenderingSupport(NVSDK_NGX_Parameter* params) {
+    int needsUpdatedDriver = 0;
+    NVSDK_NGX_Result result = params->Get(NVSDK_NGX_Parameter_DLSSNR_NeedsUpdatedDriver, &needsUpdatedDriver);
+    if (NVSDK_NGX_FAILED(result)) {
+      Logger::warn(str::format("NVIDIA DLSS-NR support query failed: ", resultToString(result)));
+      return false;
+    }
+
+    if (needsUpdatedDriver) {
+      std::string message = "NVIDIA DLSS-NR cannot be loaded due to an outdated driver.";
+      unsigned int majorVersion = 0;
+      unsigned int minorVersion = 0;
+      if (!NVSDK_NGX_FAILED(params->Get(NVSDK_NGX_Parameter_DLSSNR_MinDriverVersionMajor, &majorVersion)) &&
+          !NVSDK_NGX_FAILED(params->Get(NVSDK_NGX_Parameter_DLSSNR_MinDriverVersionMinor, &minorVersion))) {
+        message += " Minimum driver version required: " + std::to_string(majorVersion) + "." + std::to_string(minorVersion) + ".";
+      }
+      Logger::warn(message);
+      return false;
+    }
+
+    int dlssNeuralRenderingAvailable = 0;
+    result = params->Get(NVSDK_NGX_Parameter_DLSSNR_Available, &dlssNeuralRenderingAvailable);
+    if (NVSDK_NGX_FAILED(result) || !dlssNeuralRenderingAvailable) {
+      int featureInitResult = NVSDK_NGX_Result_Fail;
+      const NVSDK_NGX_Result featureInitResultQuery = params->Get(
+        NVSDK_NGX_Parameter_DLSSNR_FeatureInitResult,
+        &featureInitResult);
+      Logger::warn(str::format(
+        "NVIDIA DLSS-NR not available on this hardware/platform. Available: ", dlssNeuralRenderingAvailable,
+        ", availability query: ", resultToString(result),
+        ", feature initialization: ", resultToString(static_cast<NVSDK_NGX_Result>(featureInitResult)),
+        ", feature initialization query: ", resultToString(featureInitResultQuery)));
       return false;
     }
 
@@ -411,7 +607,7 @@ namespace dxvk
 
   NGXFeatureContext::~NGXFeatureContext() {
     if (m_parameters) {
-      NVSDK_NGX_VULKAN_DestroyParameters(m_parameters);
+      NGX_CALL(NVSDK_NGX_VULKAN_DestroyParameters(m_parameters));
       m_parameters = nullptr;
     }
   }
@@ -420,14 +616,14 @@ namespace dxvk
   {
     ScopedCpuProfileZone();
     if (m_feature) {
-      NVSDK_NGX_VULKAN_ReleaseFeature(m_feature);
+      NGX_CALL(NVSDK_NGX_VULKAN_ReleaseFeature(m_feature));
       m_feature = nullptr;
     }
   }
 
   NGXFeatureContext::NGXFeatureContext(DxvkDevice* device): m_device(device)
   {
-    NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&m_parameters);
+    NVSDK_NGX_Result result = NGX_CALL(NVSDK_NGX_VULKAN_GetCapabilityParameters(&m_parameters));
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("NVSDK_NGX_VULKAN_GetCapabilityParameters failed: ", resultToString(result)));
     }
@@ -440,7 +636,7 @@ namespace dxvk
     releaseNGXFeature();
   }
 
-  void NGXDLSSContext::initialize(Rc<DxvkContext> renderContext,
+  bool NGXDLSSContext::initialize(Rc<DxvkContext> renderContext,
                                   uint32_t maxRenderSize[2],
                                   uint32_t displayOutSize[2],
                                   bool isContentHDR,
@@ -485,41 +681,46 @@ namespace dxvk
     // Release video memory when DLSS is disabled.
     m_parameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
 
-    NVSDK_NGX_Result result = NGX_VULKAN_CREATE_DLSS_EXT1(m_device->handle(), vkCommandBuffer, CreationNodeMask, VisibilityNodeMask, &m_featureDLSS, m_parameters, &createParams);
+    NVSDK_NGX_Result result = NGX_CALL(NGX_VULKAN_CREATE_DLSS_EXT1(
+      m_device->handle(), vkCommandBuffer, CreationNodeMask, VisibilityNodeMask, &m_featureDLSS, m_parameters, &createParams));
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::warn(str::format("Failed to create DLSS feature: ", resultToString(result)));
-      return;
+      releaseNGXFeature();
+      return false;
     }
+
+    return true;
   }
 
   void NGXDLSSContext::releaseNGXFeature() {
     if (m_featureDLSS) {
-      NVSDK_NGX_VULKAN_ReleaseFeature(m_featureDLSS);
+      NGX_CALL(NVSDK_NGX_VULKAN_ReleaseFeature(m_featureDLSS));
       m_featureDLSS = nullptr;
     }
   }
 
-  NGXDLSSContext::OptimalSettings NGXDLSSContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const
+  bool NGXDLSSContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, OptimalSettings& outSettings) const
   {
     ScopedCpuProfileZone();
     OptimalSettings settings;
     // Note: Deprecated, should not be used but still must be passed into the query function.
     float dummySharpness;
 
-    NVSDK_NGX_Result result = NGX_DLSS_GET_OPTIMAL_SETTINGS(m_parameters,
+    NVSDK_NGX_Result result = NGX_CALL(NGX_DLSS_GET_OPTIMAL_SETTINGS(m_parameters,
       displaySize[0], displaySize[1], perfQuality,
       &settings.optimalRenderSize[0], &settings.optimalRenderSize[1],
       &settings.maxRenderSize[0], &settings.maxRenderSize[1],
       &settings.minRenderSize[0], &settings.minRenderSize[1],
-      &dummySharpness);
+      &dummySharpness));
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("Querying optimal settings failed: ", resultToString(result)));
-      return settings;
+      return false;
     }
 
-    return settings;
+    outSettings = settings;
+    return true;
   }
 
   bool NGXDLSSContext::evaluateDLSS(
@@ -569,7 +770,7 @@ namespace dxvk
     evalParams.InRenderSubrectDimensions = { inWidth, inHeight };
 
     NVSDK_NGX_Result result;
-    result = NGX_VULKAN_EVALUATE_DLSS_EXT(vkCommandbuffer, m_featureDLSS, m_parameters, &evalParams);
+    result = NGX_CALL(NGX_VULKAN_EVALUATE_DLSS_EXT(vkCommandbuffer, m_featureDLSS, m_parameters, &evalParams));
 
     if (NVSDK_NGX_FAILED(result)) {
       success = false;
@@ -585,7 +786,7 @@ namespace dxvk
     releaseNGXFeature();
   }
 
-  void NGXRayReconstructionContext::initialize(Rc<DxvkContext> renderContext,
+  bool NGXRayReconstructionContext::initialize(Rc<DxvkContext> renderContext,
                                   uint32_t maxRenderSize[2],
                                   uint32_t displayOutSize[2],
                                   bool isContentHDR,
@@ -615,16 +816,6 @@ namespace dxvk
     createFlags |= autoExposure ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0;
     createFlags |= sharpening ? NVSDK_NGX_DLSS_Feature_Flags_DoSharpening : 0;
 
-    NVSDK_NGX_DLSS_Create_Params createParams = {};
-
-    createParams.Feature.InWidth = maxRenderSize[0];
-    createParams.Feature.InHeight = maxRenderSize[1];
-    createParams.Feature.InTargetWidth = displayOutSize[0];
-    createParams.Feature.InTargetHeight = displayOutSize[1];
-    createParams.Feature.InPerfQualityValue = perfQuality;
-    createParams.InFeatureCreateFlags = createFlags;
-    createParams.InFeatureCreateFlags &= ~NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
-
     VkCommandBuffer vkCommandBuffer = renderContext->getCommandList()->getCmdBuffer(dxvk::DxvkCmdBuffer::ExecBuffer);
 
     NVSDK_NGX_DLSSD_Create_Params dlssdCreateParams = {};
@@ -646,47 +837,51 @@ namespace dxvk
     // Release video memory when DLSS-RR is disabled.
     m_parameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
 
-    NVSDK_NGX_Result result = NGX_VULKAN_CREATE_DLSSD_EXT1(m_device->handle(),
-                                                           vkCommandBuffer,
-                                                           CreationNodeMask,
-                                                           VisibilityNodeMask,
-                                                           &m_featureRayReconstruction,
-                                                           m_parameters,
-                                                           &dlssdCreateParams);
+    NVSDK_NGX_Result result = NGX_CALL(NGX_VULKAN_CREATE_DLSSD_EXT1(m_device->handle(),
+      vkCommandBuffer,
+      CreationNodeMask,
+      VisibilityNodeMask,
+      &m_featureRayReconstruction,
+      m_parameters,
+      &dlssdCreateParams));
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("Failed to create DLSS-RR feature: ", resultToString(result)));
-      return;
+      releaseNGXFeature();
+      return false;
     }
+
+    return true;
   }
 
   void NGXRayReconstructionContext::releaseNGXFeature() {
     if (m_featureRayReconstruction) {
-      NVSDK_NGX_VULKAN_ReleaseFeature(m_featureRayReconstruction);
+      NGX_CALL(NVSDK_NGX_VULKAN_ReleaseFeature(m_featureRayReconstruction));
       m_featureRayReconstruction = nullptr;
     }
   }
 
 
-  NGXRayReconstructionContext::QuerySettings NGXRayReconstructionContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const {
+  bool NGXRayReconstructionContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, QuerySettings& outSettings) const {
     ScopedCpuProfileZone();
     QuerySettings settings;
     // Note: Deprecated, should not be used but still must be passed into the query function.
     float dummySharpness;
 
-    NVSDK_NGX_Result result = NGX_DLSSD_GET_OPTIMAL_SETTINGS(m_parameters,
+    NVSDK_NGX_Result result = NGX_CALL(NGX_DLSSD_GET_OPTIMAL_SETTINGS(m_parameters,
       displaySize[0], displaySize[1], perfQuality,
       &settings.optimalRenderSize[0], &settings.optimalRenderSize[1],
       &settings.maxRenderSize[0], &settings.maxRenderSize[1],
       &settings.minRenderSize[0], &settings.minRenderSize[1],
-      &dummySharpness);
+      &dummySharpness));
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("Querying optimal settings failed: ", resultToString(result)));
-      return settings;
+      return false;
     }
 
-    return settings;
+    outSettings = settings;
+    return true;
   }
 
   bool NGXRayReconstructionContext::evaluateRayReconstruction(
@@ -714,35 +909,14 @@ namespace dxvk
     NVSDK_NGX_Resource_VK resolvedColorResource = TextureToResourceVK(buffers.pResolvedColor, true);
     NVSDK_NGX_Resource_VK motionVectorsResource = TextureToResourceVK(buffers.pMotionVectors, false);
     NVSDK_NGX_Resource_VK depthResource = TextureToResourceVK(buffers.pDepth, false);
-    NVSDK_NGX_Resource_VK exposureResource = TextureToResourceVK(buffers.pExposure, false);
-    NVSDK_NGX_Resource_VK biasCurrentColorMaskResource = TextureToResourceVK(buffers.pBiasCurrentColorMask, false);
     NVSDK_NGX_Resource_VK hitDistanceResource = TextureToResourceVK(buffers.pHitDistance, false);
 
-    NVSDK_NGX_VK_DLSS_Eval_Params evalParams = {};
-    evalParams.Feature.pInColor = &unresolvedColorResource;
-    evalParams.Feature.pInOutput = &resolvedColorResource;
-    evalParams.pInDepth = &depthResource;
-    // xxxnsubtil: the DLSS indicator reads the exposure texture even when DLSS autoexposure is on
-    evalParams.pInExposureTexture = &exposureResource;
-    evalParams.pInMotionVectors = &motionVectorsResource;
-    evalParams.pInBiasCurrentColorMask = settings.antiGhost ? &biasCurrentColorMaskResource : nullptr;
-    evalParams.InJitterOffsetX = settings.jitterOffset[0];
-    evalParams.InJitterOffsetY = settings.jitterOffset[1];
-    // Note: Sharpness parameter is deprecated and is not read by newer versions of DLSS, so setting it to 0 is fine here.
-    evalParams.Feature.InSharpness = 0.0f;
-    evalParams.InPreExposure = settings.preExposure;
-    evalParams.InReset = settings.resetAccumulation ? 1 : 0;
-    evalParams.InMVScaleX = settings.motionVectorScale[0];
-    evalParams.InMVScaleY = settings.motionVectorScale[1];
-    evalParams.InRenderSubrectDimensions = { inWidth, inHeight };
-
-    NVSDK_NGX_Result result;
     NVSDK_NGX_Resource_VK diffuseAlbedoResource = TextureToResourceVK(buffers.pDiffuseAlbedo, false);
     NVSDK_NGX_Resource_VK specularAlbedoResource = TextureToResourceVK(buffers.pSpecularAlbedo, false);
-    NVSDK_NGX_Resource_VK positionResource = TextureToResourceVK(buffers.pPosition, false);
     NVSDK_NGX_Resource_VK normalsResource = TextureToResourceVK(buffers.pNormals, false);
     NVSDK_NGX_Resource_VK roughnessResource = TextureToResourceVK(buffers.pRoughness, false);
     NVSDK_NGX_Resource_VK disocclusionMask = TextureToResourceVK(buffers.pDisocclusionMask, false);
+    NVSDK_NGX_Resource_VK colorBeforeTransparencyResource = TextureToResourceVK(buffers.pColorBeforeTransparency, false);
 
     NVSDK_NGX_VK_DLSSD_Eval_Params evalParams_DLDN = {};
     evalParams_DLDN.pInDiffuseAlbedo = &diffuseAlbedoResource;
@@ -768,8 +942,10 @@ namespace dxvk
     evalParams_DLDN.pInViewToClipMatrix = (float*) m_viewToProjectionMatrix.data;
     evalParams_DLDN.pInSpecularHitDistance = buffers.pHitDistance ? &hitDistanceResource : nullptr;
     evalParams_DLDN.pInDisocclusionMask = &disocclusionMask;
+    evalParams_DLDN.pInColorBeforeTransparency = buffers.pColorBeforeTransparency ? &colorBeforeTransparencyResource : nullptr;
 
-    result = NGX_VULKAN_EVALUATE_DLSSD_EXT(vkCommandbuffer, m_featureRayReconstruction, m_parameters, &evalParams_DLDN);
+    NVSDK_NGX_Result result = NGX_CALL(
+      NGX_VULKAN_EVALUATE_DLSSD_EXT(vkCommandbuffer, m_featureRayReconstruction, m_parameters, &evalParams_DLDN));
 
     if (NVSDK_NGX_FAILED(result)) {
       success = false;
@@ -785,32 +961,39 @@ namespace dxvk
     releaseNGXFeature();
   }
 
-  void NGXDLFGContext::initialize(Rc<DxvkContext> renderContext,
+  bool NGXDLFGContext::initialize(Rc<DxvkContext> renderContext,
                                   VkCommandBuffer commandList,
                                   uint32_t displayOutSize[2],
-                                  VkFormat outputFormat) {
+                                  VkFormat outputFormat,
+                                  bool litePreset) {
+    if (m_parameters == nullptr || commandList == VK_NULL_HANDLE) {
+      Logger::err("Cannot create DLFG without NGX parameters and a command buffer.");
+      return false;
+    }
+
     NVSDK_NGX_DLSSG_Create_Params createParams = { };
     createParams.Width = displayOutSize[0];
     createParams.Height = displayOutSize[1];
     createParams.NativeBackbufferFormat = outputFormat;
 
-    NVSDK_NGX_Result result = NGX_VK_CREATE_DLSSG(commandList,
-                                                  1, // InCreationNodeMask
-                                                  1, // InVisibilityNodeMask,
-                                                  &m_feature,
-                                                  m_parameters,
-                                                  &createParams);
+    NVSDK_NGX_Result result = ngxCall([&] {
+      // The bundled FG headers predate this NGX parameter.
+      m_parameters->Set("DLSSG.LiteCandidateBlendingEnabled", static_cast<unsigned int>(litePreset));
+      return NGX_VK_CREATE_DLSSG(commandList,
+        1, // InCreationNodeMask
+        1, // InVisibilityNodeMask
+        &m_feature,
+        m_parameters,
+        &createParams);
+    });
 
-    if (NVSDK_NGX_FAILED(result)) {
+    if (NVSDK_NGX_FAILED(result) || m_feature == nullptr) {
       Logger::err(str::format("Failed to create DLFG feature: ", resultToString(result)));
-      return;
+      releaseNGXFeature();
+      return false;
     }
 
-    VkCommandPoolCreateInfo poolInfo;
-    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolInfo.pNext = nullptr;
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    poolInfo.queueFamilyIndex = m_device->queues().__DLFG_QUEUE.queueFamily;
+    return true;
   }
 
   void toNGX(float (&ret)[4][4], const Matrix4& mat) {
@@ -880,7 +1063,12 @@ namespace dxvk
                                                           uint32_t interpolatedFrameCount,
                                                           bool resetHistory) {
     ScopedCpuProfileZone();
-    
+
+    if (m_feature == nullptr || m_parameters == nullptr || clientCommandList == VK_NULL_HANDLE
+        || interpolatedOutput == nullptr || compositedColorBuffer == nullptr || motionVectors == nullptr || depth == nullptr) {
+      return EvaluateResult::Failure;
+    }
+
     auto ngxColorBuffer = ViewToResourceVK(compositedColorBuffer, true);
     auto ngxMVec = ViewToResourceVK(motionVectors, false);
     auto ngxDepth = ViewToResourceVK(depth, false);
@@ -893,13 +1081,13 @@ namespace dxvk
     evalParams.pOutputInterpFrame = &ngxOutput;
 
     const Matrix4& viewToProjection = camera.getViewToProjection();
-    const Matrix4& viewToWorld = camera.getViewToWorld();
     const Matrix4& projectionToView = camera.getProjectionToView();
-    const Matrix4& prevWorldToView = camera.getPreviousWorldToView();
-    const Matrix4& prevViewToProjection = camera.getPreviousViewToProjection();
 
-    const Matrix4 clipToPrevClip = prevViewToProjection * prevWorldToView * viewToWorld * projectionToView;
-    const Matrix4 prevClipToClip = inverse(clipToPrevClip);
+    // Formed in double, and displaced by the ray origins as the motion vectors are, before the conversion to fp32.
+    const Matrix4d clipToPrevClipDouble =
+      camera.getPreviousViewToProjection() * camera.getViewToPreviousView() * camera.getProjectionToView();
+    const Matrix4 clipToPrevClip { clipToPrevClipDouble };
+    const Matrix4 prevClipToClip { inverse(clipToPrevClipDouble) };
 
     NVSDK_NGX_DLSSG_Opt_Eval_Params consts = {};
     toNGX(consts.cameraViewToClip, viewToProjection);
@@ -930,26 +1118,154 @@ namespace dxvk
     consts.motionVectorsInvalidValue = 0.0; // xxxnsubtil: is this correct?
     consts.motionVectorsDilated = false;
 
-#ifdef _M_X64
     // The x64 SDK helper sources these values from consts, overriding direct parameter writes.
     consts.multiFrameCount = interpolatedFrameCount;
     consts.multiFrameIndex = interpolatedFrameIndex + 1;
-#else
-    // The older ARM64 SDK requires setting these parameters directly.
-    m_parameters->Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, interpolatedFrameCount);
-    m_parameters->Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, interpolatedFrameIndex + 1);
-#endif
-
-    m_parameters->Set(NVSDK_NGX_DLSSG_Parameter_CmdQueue, m_device->queues().__DLFG_QUEUE.queueHandle);
-    m_parameters->Set(NVSDK_NGX_DLSSG_Parameter_EnableInterp, 1);
-    m_parameters->Set(NVSDK_NGX_DLSSG_Parameter_IsRecording, 1);
 
     NVSDK_NGX_Result result;
-    result = NGX_VK_EVALUATE_DLSSG(clientCommandList, m_feature, m_parameters, &evalParams, &consts);
+    result = NGX_CALL(NGX_VK_EVALUATE_DLSSG(clientCommandList, m_feature, m_parameters, &evalParams, &consts));
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("NGX_VK_EVALUATE_DLSSG failed: ", resultToString(result)));
+      return EvaluateResult::Failure;
     }
     
     return EvaluateResult::Success;
   }
+
+
+  // Neural Rendering
+  NGXNeuralRenderingContext::NGXNeuralRenderingContext(DxvkDevice* device)
+    : NGXFeatureContext(device) { }
+
+  NGXNeuralRenderingContext::~NGXNeuralRenderingContext() {
+    releaseNGXFeature();
+  }
+
+  void NGXNeuralRenderingContext::initialize(Rc<DxvkContext> renderContext, const uint32_t displaySize[2], bool queryVramAllocation) {
+    if (m_neuralRenderingFeature) {
+      renderContext->getDevice()->waitForIdle();
+    }
+    releaseNGXFeature();
+
+    NVSDK_NGX_DLSSNR_Create_Params createParams = {};
+    createParams.Width = displaySize[0];
+    createParams.Height = displaySize[1];
+
+    // Preset B selects the lightweight network independently of the appearance model.
+    NVSDK_NGX_Parameter_SetI(
+      m_parameters,
+      NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset,
+      NVSDK_NGX_DLSSNR_Hint_Render_Preset_B);
+
+    const VkCommandBuffer vkCommandBuffer = renderContext->getCommandList()->getCmdBuffer(dxvk::DxvkCmdBuffer::ExecBuffer);
+    const NVSDK_NGX_Result result = NGX_CALL(NGX_VULKAN_CREATE_DLSSNR_EXT1(
+      m_device->handle(), vkCommandBuffer, 1, 1, &m_neuralRenderingFeature, m_parameters, &createParams));
+
+    if (NVSDK_NGX_FAILED(result)) {
+      Logger::err(str::format("Failed to create DLSS-NR feature: ", resultToString(result)));
+      releaseNGXFeature();
+      return;
+    }
+
+    if (queryVramAllocation) {
+      unsigned long long vramAllocationBytes = 0;
+      const NVSDK_NGX_Result statsResult = NGX_CALL(queryDlssNeuralRenderingVramAllocation(m_parameters, &vramAllocationBytes));
+      if (NVSDK_NGX_FAILED(statsResult)) {
+        Logger::warn(str::format("Failed to query DLSS-NR VRAM allocation: ", resultToString(statsResult)));
+      } else {
+        m_vramAllocationBytes = vramAllocationBytes;
+        m_hasVramAllocation = true;
+      }
+    }
+
+    m_initialized = true;
+  }
+
+  bool NGXNeuralRenderingContext::evaluateNeuralRendering(
+    Rc<DxvkContext> renderContext, const NGXNeuralRenderingBuffers& buffers, const NGXNeuralRenderingSettings& settings) const {
+    if (!isNeuralRenderingInitialized()) {
+      return false;
+    }
+    ScopedCpuProfileZone();
+
+    const uint32_t width = buffers.pInColor->image->info().extent.width;
+    const uint32_t height = buffers.pInColor->image->info().extent.height;
+    const uint32_t outputWidth = buffers.pOutColor->image->info().extent.width;
+    const uint32_t outputHeight = buffers.pOutColor->image->info().extent.height;
+    const uint32_t mvWidth = buffers.pMotionVectors->image->info().extent.width;
+    const uint32_t mvHeight = buffers.pMotionVectors->image->info().extent.height;
+    const uint32_t depthWidth = buffers.pDepth->image->info().extent.width;
+    const uint32_t depthHeight = buffers.pDepth->image->info().extent.height;
+    const uint32_t controlMaskWidth = buffers.pControlMask->image->info().extent.width;
+    const uint32_t controlMaskHeight = buffers.pControlMask->image->info().extent.height;
+
+    const VkCommandBuffer vkCommandbuffer = renderContext->getCommandList()->getCmdBuffer(DxvkCmdBuffer::ExecBuffer);
+
+    NVSDK_NGX_Resource_VK inColorResource = TextureToResourceVK(buffers.pInColor, false);
+    NVSDK_NGX_Resource_VK outColorResource = TextureToResourceVK(buffers.pOutColor, true);
+    NVSDK_NGX_Resource_VK motionVectorsResource = TextureToResourceVK(buffers.pMotionVectors, false);
+    NVSDK_NGX_Resource_VK depthResource = TextureToResourceVK(buffers.pDepth, false);
+    NVSDK_NGX_Resource_VK controlMaskResource = TextureToResourceVK(buffers.pControlMask, false);
+
+    NVSDK_NGX_VK_DLSSNR_Eval_Params neuralRenderingEvalParams = {};
+    neuralRenderingEvalParams.pInColor = &inColorResource;
+    neuralRenderingEvalParams.pInOutput = &outColorResource;
+    neuralRenderingEvalParams.pInMVec = &motionVectorsResource;
+    neuralRenderingEvalParams.pInDepth = &depthResource;
+    neuralRenderingEvalParams.pInControlMask = &controlMaskResource;
+    neuralRenderingEvalParams.InReset = settings.resetAccumulation ? 1 : 0;
+    neuralRenderingEvalParams.InDepthInverted = 0;
+    neuralRenderingEvalParams.InEnabled = 1;
+    neuralRenderingEvalParams.InIntensity = settings.intensity;
+    neuralRenderingEvalParams.InLocalToneStrength = settings.toneStrength;
+    neuralRenderingEvalParams.InLocalStructureStrength = settings.structuralStrength;
+    neuralRenderingEvalParams.InMaskBlendMode = settings.useAutoMask
+      ? NVSDK_NGX_DLSSNR_Mask_Blend_Mode_Min
+      : NVSDK_NGX_DLSSNR_Mask_Blend_Mode_None;
+    neuralRenderingEvalParams.InStyle = settings.model;
+    neuralRenderingEvalParams.InUseAutoMask = settings.useAutoMask ? 1 : 0;
+    neuralRenderingEvalParams.InSkinStructureStrength = settings.skinStructureStrength;
+    neuralRenderingEvalParams.InMVecScaleX = settings.motionVectorScale[0];
+    neuralRenderingEvalParams.InMVecScaleY = settings.motionVectorScale[1];
+    neuralRenderingEvalParams.InColorSubrectBase = { 0, 0 };
+    neuralRenderingEvalParams.InColorSubrectSize = { width, height };
+    neuralRenderingEvalParams.InOutputSubrectBase = { 0, 0 };
+    neuralRenderingEvalParams.InOutputSubrectSize = { outputWidth, outputHeight };
+    neuralRenderingEvalParams.InMVecSubrectBase = { 0, 0 };
+    neuralRenderingEvalParams.InMVecSubrectSize = { mvWidth, mvHeight };
+    neuralRenderingEvalParams.InDepthSubrectBase = { 0, 0 };
+    neuralRenderingEvalParams.InDepthSubrectSize = { depthWidth, depthHeight };
+    neuralRenderingEvalParams.InControlMaskSubrectBase = { 0, 0 };
+    neuralRenderingEvalParams.InControlMaskSubrectSize = { controlMaskWidth, controlMaskHeight };
+
+    NVSDK_NGX_Parameter_SetF(m_parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, settings.jitterOffset[0]);
+    NVSDK_NGX_Parameter_SetF(m_parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, settings.jitterOffset[1]);
+
+    const NVSDK_NGX_Result result = NGX_CALL(
+      NGX_VULKAN_EVALUATE_DLSSNR_EXT(vkCommandbuffer, m_neuralRenderingFeature, m_parameters, &neuralRenderingEvalParams));
+    if (NVSDK_NGX_FAILED(result)) {
+      Logger::err(str::format("DLSS-NR evaluation failed: ", resultToString(result)));
+      return false;
+    }
+
+    return true;
+  }
+
+  void NGXNeuralRenderingContext::releaseNGXFeature() {
+    m_initialized = false;
+    m_hasVramAllocation = false;
+    m_vramAllocationBytes = 0;
+
+    if (m_neuralRenderingFeature) {
+      NGX_CALL(NVSDK_NGX_VULKAN_ReleaseFeature(m_neuralRenderingFeature));
+      m_neuralRenderingFeature = nullptr;
+    }
+  }
+
 } // namespace dxvk
+
+int remixinternal_GetDlssNeuralRenderingStatus() {
+  return s_dlssNeuralRenderingStatus.load(std::memory_order_acquire);
+}
+
+#undef NGX_CALL

@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2022-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -34,14 +34,14 @@ static const uint8_t translucentLobeTypeSpecularTransmission = uint8_t(1u);
 
 struct MemoryPolymorphicSurfaceMaterial
 {
-  // NV-DXVK: grown from 64 to 80 bytes (5 × uvec4) to carry the TF2
-  // viewmodel screen-space scrolling overlay block on opaque materials
-  // (data[4] = matrix + translate + mask texture index). Other material
-  // types leave data[4] zero-initialised. The 80-byte size matches
+  // NV-DXVK: grown from 64 to 96 bytes (6 × uvec4) to carry the TF2 aux
+  // textures and the TF2 viewmodel screen-space scrolling overlay block on
+  // opaque materials next to upstream's DLSS control mask. Other material
+  // types leave the tail zero-initialised. The 96-byte size matches
   // kSurfaceMaterialGPUSize.
 
   // Note: Keeping these as uint4 ensures 16 byte memory alignment, which is important for aligned vector loading.
-  uvec4 data[5];
+  uvec4 data[6];
 
   bool isOpaque()
   {
@@ -104,7 +104,10 @@ struct OpaqueSurfaceMaterial
   // into albedo in opaque_surface_material_interaction.slangh.
   uint16_t ambientOcclusionTextureIndex;
 
-  // 28-31 — TF2 aux textures. Sampled at the same UV as albedo in the
+  // 28-29
+  uint dlssControlMask;
+
+  // 30-33 — TF2 aux textures. Sampled at the same UV as albedo in the
   // interaction shader and composited via material-appropriate operations:
   //   lightmap  + lightmap2 → additive irradiance (baked static GI)
   //   detail    → multiplicative fine-scale albedo variation
@@ -114,24 +117,25 @@ struct OpaqueSurfaceMaterial
   uint16_t detailTextureIndex;
   uint16_t cloudMaskTextureIndex;
 
-  // 32-39 — TF2 viewmodel "screen-space scrolling overlay" emissive block.
+  // 34-41 — TF2 viewmodel "screen-space scrolling overlay" emissive block.
   // Only consulted when OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_
   // EMISSIVE is set in `flags`. The 2x2 matrix + translate transform a
   // SV_Position-derived (screen) UV into the emissive texture's atlas UV;
   // mask texture (if valid) is sampled at mesh UV and multiplied in.
-  // Storage: 6 packed-half floats + 1 uint16 + 1 uint16 hair-card word = 16 bytes.
+  // Storage: 6 packed-half floats + 1 uint16 + 1 uint16 flags2 word = 16 bytes.
   f16vec2 screenSpaceEmissiveMatRow0;
   f16vec2 screenSpaceEmissiveMatRow1;
   f16vec2 screenSpaceEmissiveTranslate;
   uint16_t screenSpaceEmissiveMaskTextureIndex;
-  // Dedicated hair-card state. The 16-bit flags word is full in this fork,
-  // so upstream's hair-card bit uses the trailing word without changing the
-  // 80-byte ABI.
-  uint16_t isHairCard;
+  // Bitmask of OPAQUE_SURFACE_MATERIAL_FLAG2_* bits. The 16-bit flags word is
+  // full in this fork, so upstream's later flags use this word. The visibility
+  // check keeps it (see opaqueSurfaceMaterialCreate).
+  uint16_t flags2;
 
   // Todo: Legacy blend state info here in the future (Actually this should go on a Legacy Material, or some sort of non-PBR Legacy Surface)
 
-  // 80-byte struct — must match kSurfaceMaterialGPUSize.
+  // 42-47 — padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 96 bytes = kSurfaceMaterialGPUSize)
+  uint16_t data[6];
 
   bool hasValidDisplacement() {
     return flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_DISPLACEMENT;
@@ -154,9 +158,9 @@ struct TranslucentSurfaceMaterial
   float16_t emissiveIntensity;
   float16_t refractiveIndex;
 
-  // 12-13: Source surface material index (21 bits).  Placed here (byte offset 24)
+  // 12-13: Source material-table index (21 bits).  Placed here (byte offset 24)
   // so the uint32_t is naturally 4-byte aligned — avoids Slang inserting padding
-  // that would break reinterpret<> from the 64-byte MemoryPolymorphicSurfaceMaterial.
+  // that would break reinterpret<> from the 96-byte MemoryPolymorphicSurfaceMaterial.
   uint32_t sourceSurfaceMaterialIndex;
 
   // 14-16
@@ -165,8 +169,8 @@ struct TranslucentSurfaceMaterial
   // 17
   uint16_t samplerFeedbackStamp;
 
-  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 80 bytes)
-  uint16_t data[22];
+  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 96 bytes)
+  uint16_t data[30];
 };
 
 struct RayPortalSurfaceMaterial
@@ -183,8 +187,8 @@ struct RayPortalSurfaceMaterial
   uint16_t samplerIndex;
   uint16_t samplerIndex2;
 
-  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 80 bytes)
-  uint16_t data[32];
+  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 96 bytes)
+  uint16_t data[40];
 
 };
 
@@ -203,8 +207,8 @@ struct SubsurfaceMaterial
 
   float16_t maxSampleRadius;
 
-  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 80 bytes)
-  uint16_t data[27];
+  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial = 96 bytes)
+  uint16_t data[35];
 };
 
 struct SubsurfaceMaterialInteraction
@@ -231,6 +235,7 @@ struct OpaqueSurfaceMaterialInteraction
   SubsurfaceMaterialInteraction subsurfaceMaterialInteraction;
   // Note: A value of 0 in the thin film thickness indicates the thin film is disabled.
   float thinFilmThickness;
+  uint32_t dlssControlMask;
   uint8_t flags;
 };
 
@@ -282,6 +287,10 @@ struct TranslucentSurfaceMaterialInteraction
   uint8_t flags;
 
   bool isAnimatedWater;
+
+  // Distance along the view ray from the flat hit to the parallax hit of the water simulation, positive behind the flat hit.
+  // Only set where the material is created from a hit (0 when decoded).
+  float waterSimRayOffset;
 };
 
 struct RayPortalSurfaceMaterialInteraction
@@ -327,6 +336,7 @@ struct PolymorphicSurfaceMaterialInteraction
 
   uint32_t i32data0;
   uint32_t i32data1;
+  uint32_t dlssControlMask;
 
   uint8_t bdata0;
   uint8_t bdata1;

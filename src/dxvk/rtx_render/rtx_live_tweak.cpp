@@ -401,10 +401,10 @@ namespace dxvk {
 
       // The global option map is keyed by hash, so build a name lookup. This
       // runs only on a reload, not per frame.
-      const auto& options = RtxOptionImpl::getGlobalOptionMap();
+      const auto options = RtxOptionImpl::getGlobalOptionMap();
       std::unordered_map<std::string, RtxOptionImpl*> byName;
-      byName.reserve(options.size());
-      for (const auto& [hash, option] : options) {
+      byName.reserve(options->size());
+      for (const auto& [hash, option] : *options) {
         if (option != nullptr) {
           byName.emplace(option->getFullName(), option);
         }

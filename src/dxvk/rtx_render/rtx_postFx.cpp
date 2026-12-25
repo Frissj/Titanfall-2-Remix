@@ -152,7 +152,7 @@ namespace dxvk {
         BEGIN_PARAMETER()
         TEXTURE2D(POST_FX_HIGHLIGHT_INPUT)
         RW_TEXTURE2D(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT)
-        TEXTURE2D(POST_FX_HIGHLIGHT_PRIMARY_CONE_RADIUS_INPUT)
+        TEXTURE2D(POST_FX_HIGHLIGHT_PRIMARY_LINEAR_VIEW_Z_INPUT)
         RW_TEXTURE2D(POST_FX_HIGHLIGHT_OUTPUT)
         STRUCTURED_BUFFER(POST_FX_HIGHLIGHT_VALUES)
         END_PARAMETER()
@@ -172,7 +172,10 @@ namespace dxvk {
 
   void DxvkPostFx::showImguiSettings()
   {
-    RemixGui::Checkbox("Post Effect Enabled", &enableObject());
+    RemixGui::Checkbox("Motion / Lens Effects Enabled", &enableObject());
+    RemixGui::SliderFloat("Color Inversion", &inversionAmountObject(), 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    RemixGui::Combo("Color Inversion Mode", &inversionModeObject(), "Invert\0Threshold Invert\0");
+    RemixGui::SliderFloat("Color Inversion Threshold", &inversionThresholdObject(), 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
     if (enable())
     {
       RemixGui::Checkbox("Motion Blur Enabled", &enableMotionBlurObject());
@@ -247,20 +250,20 @@ namespace dxvk {
     ScopedGpuProfileZone(ctx, "PostFx Motion Blur");
 
     dispatchMotionBlurPrefilterPass(ctx,
-                                    rtOutput.m_primarySurfaceFlags,
-                                    rtOutput.m_primarySurfaceFlagsIntermediateTexture1.resource(Resources::AccessType::Write),
+                                    rtOutput.m_downscaled.primarySurfaceFlags,
+                                    rtOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture1.resource(Resources::AccessType::Write),
                                     false);
 
     dispatchMotionBlurPrefilterPass(ctx,
-                                    rtOutput.m_primarySurfaceFlagsIntermediateTexture1.resource(Resources::AccessType::Read),
-                                    rtOutput.m_primarySurfaceFlagsIntermediateTexture2.resource(Resources::AccessType::Write),
+                                    rtOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture1.resource(Resources::AccessType::Read),
+                                    rtOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture2.resource(Resources::AccessType::Write),
                                     true);
 
     ctx->pushConstants(0, sizeof(postFxArgs), &postFxArgs);
 
-    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SCREEN_SPACE_MOTION_INPUT, rtOutput.m_primaryScreenSpaceMotionVector.view, nullptr);
-    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SURFACE_FLAGS_INPUT, rtOutput.m_primarySurfaceFlagsIntermediateTexture2.view(Resources::AccessType::Read), nullptr);
-    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SCREEN_SPACE_MOTION_INPUT, rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view, nullptr);
+    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SURFACE_FLAGS_INPUT, rtOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture2.view(Resources::AccessType::Read), nullptr);
+    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_BLUE_NOISE_TEXTURE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_INPUT, motionBlurInputTexture.view, nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_OUTPUT, motionBlurOutputTexture.view, nullptr);
@@ -404,7 +407,7 @@ namespace dxvk {
     const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D& imageSize = inOutColorTexture.image->info().extent;
     const VkExtent3D& layerSize = particles.layer->imageInfo().extent;
-    const VkExtent3D& viewZSize = rtOutput.m_primaryLinearViewZ.image->info().extent;
+    const VkExtent3D& viewZSize = rtOutput.m_downscaled.primaryLinearViewZ.image->info().extent;
 
     PostFxGameParticlesArgs args = {};
     args.imageSize    = { imageSize.width, imageSize.height };
@@ -419,7 +422,7 @@ namespace dxvk {
     ctx->pushConstants(0, sizeof(args), &args);
 
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_LAYER_INPUT, particles.layer, nullptr);
-    ctx->bindResourceView(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT, particles.sceneDepth, nullptr);
 
@@ -486,9 +489,9 @@ namespace dxvk {
     const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     ctx->pushConstants(0, sizeof(args), &args);
-    ctx->bindResourceView(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
-    ctx->bindResourceView(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
+    ctx->bindResourceView(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT, rtOutput.m_downscaled.sharedFlags.view, nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxEngineFogShader::getShader());
 
     const VkExtent3D workgroups = util::computeBlockCount(inOutColorTexture.image->info().extent, VkExtent3D { POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1 });
@@ -517,7 +520,7 @@ namespace dxvk {
     const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;
     const VkExtent3D& hazeSize = haze.uv->imageInfo().extent;
-    const VkExtent3D& viewZSize = rtOutput.m_primaryLinearViewZ.image->info().extent;
+    const VkExtent3D& viewZSize = rtOutput.m_downscaled.primaryLinearViewZ.image->info().extent;
     const VkExtent3D workgroups = util::computeBlockCount(inputSize, VkExtent3D { POST_FX_TILE_SIZE , POST_FX_TILE_SIZE, 1 } );
 
     PostFxHeatHazeArgs args = {};
@@ -536,8 +539,8 @@ namespace dxvk {
     ctx->bindResourceView(POST_FX_HEAT_HAZE_UV_INPUT, haze.uv, nullptr);
     ctx->bindResourceView(POST_FX_HEAT_HAZE_TINT_INPUT, haze.tint, nullptr);
     ctx->bindResourceView(POST_FX_HEAT_HAZE_DEPTH_INPUT, haze.depth, nullptr);
-    ctx->bindResourceView(POST_FX_HEAT_HAZE_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
-    ctx->bindResourceView(POST_FX_HEAT_HAZE_OUTPUT, rtOutput.m_postFxIntermediateTexture.view, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_OUTPUT, rtOutput.m_postFxIntermediateTexture.view(Resources::AccessType::Write), nullptr);
 
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxHeatHazeShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
@@ -546,7 +549,7 @@ namespace dxvk {
       inOutColorTexture.image,
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image,
+      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
       inputSize);
@@ -596,20 +599,22 @@ namespace dxvk {
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
+    const Resources::Resource& postFxIntermediateTexture =
+      rtOutput.m_postFxIntermediateTexture.resource(Resources::AccessType::Write);
     dispatchMotionBlurInternal(
       ctx,
       nearestSampler, linearSampler,
       postFxArgs,
       workgroups,
       rtOutput,
-      inOutColorTexture, rtOutput.m_postFxIntermediateTexture);
+      inOutColorTexture, postFxIntermediateTexture);
 
     // Copy the blurred result back into the final output so downstream passes can read it.
     ctx->copyImage(
       inOutColorTexture.image,
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image,
+      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
       inputSize);
@@ -650,8 +655,10 @@ namespace dxvk {
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
+    const Resources::Resource& postFxIntermediateTexture =
+      rtOutput.m_postFxIntermediateTexture.resource(Resources::AccessType::Write);
     dispatchPostLensEffects(ctx, linearSampler, postFxArgs, workgroups,
-                            inOutColorTexture, rtOutput.m_postFxIntermediateTexture);
+                            inOutColorTexture, postFxIntermediateTexture);
 
     // The lens-effect shader uses a Sampler2D input and an RWTexture2D output. To keep the
     // input/output decoupled (and avoid sampling-while-writing hazards) we write into the
@@ -660,7 +667,7 @@ namespace dxvk {
       inOutColorTexture.image,
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image,
+      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       { 0, 0, 0 },
       inputSize);
@@ -699,7 +706,7 @@ namespace dxvk {
     const std::optional<Vector2i>& pixelToHighlight,
     HighlightColor color) {
     static_assert(sizeof(ObjectPickingValue) == sizeof(objectPickingValuesToHighlight[0]));
-    if (!rtOutput.m_primaryObjectPicking.isValid()) {
+    if (!rtOutput.m_downscaled.primaryObjectPicking.isValid()) {
       return;
     }
     if (objectPickingValuesToHighlight.empty() && !pixelToHighlight) {
@@ -707,7 +714,7 @@ namespace dxvk {
     }
     ScopedGpuProfileZone(ctx, "PostFx Highlight");
 
-    const Resources::Resource& inOutColorTexture = rtOutput.m_compositeOutput.resource(Resources::AccessType::ReadWrite);
+    const Resources::Resource& inOutColorTexture = rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;
 
     const auto workgroups = util::computeBlockCount(inputSize, VkExtent3D { POST_FX_TILE_SIZE , POST_FX_TILE_SIZE, 1 });
@@ -765,15 +772,17 @@ namespace dxvk {
         color == HighlightColor::FromVariable ? packColor(g_customHighlightColor[0], g_customHighlightColor[1], g_customHighlightColor[2]) :
         packColor(255, 255, 255);
       args.valuesToHighlightCountPow = valuesToHighlightCountPow;
+      args.missLinearViewZ = rtOutput.m_raytraceArgs.primaryDirectMissLinearViewZ;
     }
 
     ctx->pushConstants(0, sizeof(args), &args);
 
-    const Resources::Resource* lastOutput = &rtOutput.m_postFxIntermediateTexture;
+    const Resources::Resource* lastOutput =
+      &rtOutput.m_postFxIntermediateTexture.resource(Resources::AccessType::Write);
 
     ctx->bindResourceView(POST_FX_HIGHLIGHT_INPUT, inOutColorTexture.view, nullptr);
-    ctx->bindResourceView(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT, rtOutput.m_primaryObjectPicking.view, nullptr);
-    ctx->bindResourceView(POST_FX_HIGHLIGHT_PRIMARY_CONE_RADIUS_INPUT, rtOutput.m_primaryConeRadius.view, nullptr);
+    ctx->bindResourceView(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT, rtOutput.m_downscaled.primaryObjectPicking.view, nullptr);
+    ctx->bindResourceView(POST_FX_HIGHLIGHT_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_HIGHLIGHT_OUTPUT, lastOutput->view, nullptr);
     ctx->bindResourceBuffer(POST_FX_HIGHLIGHT_VALUES, DxvkBufferSlice(m_highlightingValues, 0, m_highlightingValues->info().size));
 
@@ -786,7 +795,7 @@ namespace dxvk {
         inOutColorTexture.image,
         { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         { 0, 0, 0 },
-        rtOutput.m_postFxIntermediateTexture.image,
+        rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
         { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         { 0, 0, 0 },
         inputSize);

@@ -489,7 +489,16 @@ namespace interleaver {
     return n0 * w0 + n1 * w1 + n2 * w2;
   }
 
-  void interleave(const uint32_t idx, WriteBuffer(float) dst, ReadBuffer(float) srcPosition, ReadBuffer(float) srcNormal, ReadBuffer(float) srcTexcoord, ReadBuffer(uint32_t) srcColor0, ReadBuffer(float) srcBoneMatrix, ReadBuffer(uint32_t) srcBoneIndex, ReadBuffer(uint32_t) srcBoneWeight, ReadBuffer(float) srcTexcoord1, ReadBuffer(uint32_t) srcVguiTexcoord3, ReadBuffer(float) srcVguiGlyphDims, ReadBuffer(uint32_t) srcBoneBase, const InterleaveGeometryArgs cb) {
+  uint2 convertTexcoordBounds(uint32_t format, ReadBuffer(uint32_t) input, uint32_t index) {
+    switch (format) {
+    case SupportedVkFormats::VK_FORMAT_R16G16B16A16_SFLOAT:
+      // Passthrough two packed half2 words: [minU, minV] and [maxU, maxV].
+      return uint2(input[index], input[index + 1]);
+    }
+    return uint2(0, 0);
+  }
+
+  void interleave(const uint32_t idx, WriteBuffer(float) dst, ReadBuffer(float) srcPosition, ReadBuffer(float) srcNormal, ReadBuffer(float) srcTexcoord, ReadBuffer(uint32_t) srcColor0, ReadBuffer(float) srcBoneMatrix, ReadBuffer(uint32_t) srcBoneIndex, ReadBuffer(uint32_t) srcBoneWeight, ReadBuffer(float) srcTexcoord1, ReadBuffer(uint32_t) srcVguiTexcoord3, ReadBuffer(float) srcVguiGlyphDims, ReadBuffer(uint32_t) srcBoneBase, ReadBuffer(uint32_t) srcTexcoordBounds, const InterleaveGeometryArgs cb) {
     const uint32_t srcVertexIndex = idx + cb.minVertexIndex;
 
     uint32_t writeOffset = 0;
@@ -738,6 +747,14 @@ namespace interleaver {
         dst[idx * cb.outputStride + writeOffset++] = asfloat(i2);
         dst[idx * cb.outputStride + writeOffset++] = asfloat(i3);
       }
+    }
+
+    if (cb.texcoordBoundsStrideFormat != 0u) {
+      const uint32_t texcoordBoundsStride = cb.texcoordBoundsStrideFormat & 0xFFFFu;
+      const uint32_t texcoordBoundsFormat = cb.texcoordBoundsStrideFormat >> 16u;
+      uint2 texcoordBounds = convertTexcoordBounds(texcoordBoundsFormat, srcTexcoordBounds, srcVertexIndex * texcoordBoundsStride + cb.texcoordBoundsOffset);
+      dst[idx * cb.outputStride + writeOffset++] = asfloat(texcoordBounds.x);
+      dst[idx * cb.outputStride + writeOffset++] = asfloat(texcoordBounds.y);
     }
   }
 }

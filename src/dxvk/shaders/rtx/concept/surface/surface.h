@@ -188,8 +188,8 @@ struct Surface
     set { data2.w = newValue ? packedFlagSet(data2.w, 1 << 30) : packedFlagUnset(data2.w, 1 << 30); }
   }
 
-  // Drawn by the game's 3D skybox camera, which has a fog of its own. RtSurface::isSkyCamera.
-  property bool isSkyCamera
+  // Sludge floating on water (rtx.sludgeTextures), see water_sim_sludge.slangh.
+  property bool isSludge
   {
     get { return packedFlagGet(data2.w, 1u << 31); }
     set { data2.w = newValue ? packedFlagSet(data2.w, 1u << 31) : packedFlagUnset(data2.w, 1u << 31); }
@@ -279,15 +279,6 @@ struct Surface
       data11 = asuint(newValue[0]);
       data12 = asuint(newValue[1]);
     }
-  }
-  // NOTE: eyeball right/up vectors are aliased with a texture transform
-  property vec3 eyeBasisU
-  {
-    get { return asfloat(data11.xyz); }
-  }
-  property vec3 eyeBasisV
-  {
-    get { return asfloat(data12.xyz); }
   }
 
   // Buffers
@@ -394,6 +385,13 @@ struct Surface
     set { data0b.w = newValue; }
   }
 
+  // Lives in data13.z here, as this fork fills data0b.z.
+  property bool hasParticleObjectPickingValues
+  {
+    get { return packedFlagGet(data13.z, 1 << 27); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 27) : packedFlagUnset(data13.z, 1 << 27); }
+  }
+
   property uint positionOffset
   {
     get { return data1.x; }
@@ -441,6 +439,30 @@ struct Surface
   {
     get { return (uint8_t) (data2.y >> 24) & 0xFF; }
     set { data2.y = (data2.y & 0x00FFFFFF) | (uint32_t(newValue & 0xFF) << 24); }
+  }
+
+  property uint texcoordBoundsOffset
+  {
+    get { return data15.x; }
+    set { data15.x = newValue; }
+  }
+
+  property uint16_t texcoordBoundsBufferIndex
+  {
+    get { return uint16_t(data15.y); }
+    set { data15.y = uint32_t(newValue); }
+  }
+
+  property uint8_t texcoordBoundsStride
+  {
+    get { return uint8_t(data15.z & 0xFF); }
+    set { data15.z = (data15.z & ~0xFFu) | uint32_t(newValue); }
+  }
+
+  // Index into the eyes buffer. Only meaningful when isEye.
+  property uint eyeDataIndex
+  {
+    get { return data15.z >> eyeDataIndexShift; }
   }
 
   property uint firstIndex
@@ -550,14 +572,49 @@ struct Surface
   //       at BLAS-build time.
   property uint8_t texcoordEncoding
   {
-    get { return uint8_t((data13.z >> 19) & 0x3); }
-    set { data13.z = (data13.z & ~(0x3 << 19)) | (uint32_t(newValue & 0x3) << 19); }
+    get { return uint8_t((data13.z >> 24) & 0x3); }
+    set { data13.z = (data13.z & ~(0x3 << 24)) | (uint32_t(newValue & 0x3) << 24); }
+  }
+
+  // Drawn by the game's 3D skybox camera, which has a fog of its own. RtSurface::isSkyCamera.
+  property bool isSkyCamera
+  {
+    get { return packedFlagGet(data13.z, 1 << 26); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 26) : packedFlagUnset(data13.z, 1 << 26); }
   }
 
   property bool isEye
   {
     get { return packedFlagGet(data13.z, 1 << 14); }
     set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 14) : packedFlagUnset(data13.z, 1 << 14); }
+  }
+
+  property bool isRaytracedRenderTargetScreenSpace
+  {
+    get { return packedFlagGet(data13.z, 1 << 15); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 15) : packedFlagUnset(data13.z, 1 << 15); }
+  }
+
+  // Set on surfaces converted by rtx.enableAlphaBlendDissolve, see calculateAlphaBlendDissolve.
+  property uint8_t alphaBlendDissolve
+  {
+    get { return uint8_t((data13.z >> alphaBlendDissolveShift) & alphaBlendDissolveMask); }
+    set { data13.z = (data13.z & ~(alphaBlendDissolveMask << alphaBlendDissolveShift)) | (uint32_t(newValue & alphaBlendDissolveMask) << alphaBlendDissolveShift); }
+  }
+
+  // Set on view-model instances, which the view-model perspective correction shrinks around the camera
+  // (see cb.viewModelDistanceScale).
+  property bool isViewModel
+  {
+    get { return packedFlagGet(data13.z, 1 << 22); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 22) : packedFlagUnset(data13.z, 1 << 22); }
+  }
+
+  // Note: Indicates a blend whose destination factor is one, unlike premultiplied alpha, which shares its emissive blend type.
+  property bool isAdditiveBlend
+  {
+    get { return packedFlagGet(data13.z, 1 << 23); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 23) : packedFlagUnset(data13.z, 1 << 23); }
   }
 
   property uint tFactor
@@ -582,30 +639,44 @@ struct Surface
 
   property uint objectPickingValue
   {
-    get { return data2.x; }
+    // A particle batch has no single owner without a primitive index.
+    get { return hasParticleObjectPickingValues ? 0 : data2.x; }
     set { data2.x = newValue; }
   }
 
-  property vec3 eyeOrigin
+  // Generated particles use the picking word for their buffer index and triangle count.
+  property uint16_t particlePickingBufferIndex
   {
-    get { return asfloat(data15.xyz); }
+    get { return uint16_t(data2.x); }
   }
 
-  // NV-DXVK: TF2 worldspace VGUI extras — element index (in float-units) of
-  // the first VGUI per-vertex float in the interleaved buffer. Written by
-  // RtSurface::writeGPUData into data15.w (which was previously a zero pad
-  // sitting after eyeOrigin.xyz). The VGUI evaluator reads
-  // (vguiOffset+0..3) as TC1.zw + TC2.xy and (vguiOffset+4..7) as
-  // asfloat-packed int4 glyph/style/image indices.
-  property uint vguiOffset
+  property uint16_t particlePickingPrimitivesPerParticle
+  {
+    get { return uint16_t(data2.x >> 16); }
+  }
+
+  // Index into the surfaceMaterials table.
+  property uint surfaceMaterialIndex
   {
     get { return data15.w; }
     set { data15.w = newValue; }
   }
 
+  // NV-DXVK: TF2 worldspace VGUI extras — element index (in float-units) of
+  // the first VGUI per-vertex float in the interleaved buffer. Written by
+  // RtSurface::writeGPUData into data14.x when isVgui, which aliases
+  // clipPlane.x: a VGUI surface has no clip plane. The VGUI evaluator reads
+  // (vguiOffset+0..3) as TC1.zw + TC2.xy and (vguiOffset+4..7) as
+  // asfloat-packed int4 glyph/style/image indices.
+  property uint vguiOffset
+  {
+    get { return data14.x; }
+    set { data14.x = newValue; }
+  }
+
   // NV-DXVK: bindless storage-buffer indices for the 3 VGUI structured
-  // buffers. Aliased with eyeOrigin.xy — VGUI surfaces never have eye
-  // params (different shader paths), so the aliasing is safe. data15.x
+  // buffers. Aliased with texcoordBoundsOffset and texcoordBoundsBufferIndex,
+  // so a reader of the texcoord bounds must check isVgui first. data15.x
   // carries (font in low 16 bits, img in high 16 bits); data15.y carries
   // (styles in low 16 bits, reserved high). Used by the slang VGUI
   // evaluator to read glyph metrics, image atlas regions, and style
@@ -654,9 +725,11 @@ struct SurfaceInteraction : MinimalSurfaceInteraction
   // NV-DXVK [EngineCutoutNormal]: the triangle's own viewer-facing normal, set only when
   // geometryNormal is an authored one that says nothing about the triangle's plane.
   vec3 cutoutFacingNormal = 0.f;
+  // Raw AOVs retain the triangle normal before normal bending.
+  vec3 triangleNormal = 0.f;
+
 #ifdef GBUFFER_FEATURE_DEBUG_VIEW
 #if GBUFFER_FEATURE_DEBUG_VIEW
-  vec3 debugTriangleNormal = 0.f;
   vec3 debugInterpolatedVertexNormal = 0.f;
 #endif
 #endif
@@ -691,10 +764,16 @@ struct SurfaceInteraction : MinimalSurfaceInteraction
   // secondary UV deltas (M = B * A^-1).
   vec2 vguiSecondaryQuadPosGradX = 0..xx;
   vec2 vguiSecondaryQuadPosGradY = 0..xx;
+  vec4 textureCoordinateBounds = 0..xxxx;
   vec2 textureGradientX = 0..xx;
   vec2 textureGradientY = 0..xx;
   vec3 rawTangent = 0.f;
   vec3 rawBitangent = 0.f;
+  float rawTangentScale = 0.f;
+  // Populated only for render-target motion, before material/POM tangent adjustments.
+  vec3 previousTextureDpDu = 0.f;
+  vec3 previousTextureDpDv = 0.f;
+  bool previousTextureBasisValid = false;
   vec4 vertexColor = 0.0f;
   float triangleArea = 0.f;
   // NV-DXVK: debug — gradient-pipeline path code, written by
@@ -720,6 +799,9 @@ struct SurfaceInteraction : MinimalSurfaceInteraction
   float dbgMaxClipW = 0.0f;
   vec3  dbgHitWorld = vec3(0.0f);
 #endif
+  // Distance along the view ray from the hit to the displaced surface (POM, or simulated water in the primary G-buffer pass).
+  // Positive where it lies behind the mesh, 0 without one.
+  float pomRayDistance = 0.f;
 };
 
 struct GBufferMemoryMinimalSurfaceInteraction

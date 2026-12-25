@@ -35,6 +35,8 @@
 #include <sstream>
 #include <string>
 #include <filesystem>
+#include <atomic>
+#include <thread>
 
 namespace dxvk {
   // Logger needed by some shared code used in this Unit Test.
@@ -167,6 +169,12 @@ namespace rtx_option_test {
     RTX_OPTION_ARGS("rtx.test", int32_t, testIntEnvAndFlags, 99, "Test int with env and NoSave flag",
       args.environment = "RTX_TEST_INT_ENV_FLAGS",
       args.flags = RtxOptionFlags::NoSave);
+
+    // Options for RtxOptionInvalidationScope tests. Untagged at declaration so any flags
+    // observed on getFlags() can only have come from scope auto-tagging.
+    RTX_OPTION("rtx.test", int32_t, testScopeRead, 1, "Test int read inside an invalidation scope");
+    RTX_OPTION("rtx.test", int32_t, testScopeUnread, 1, "Test int never read, to verify tagging requires an actual read");
+    RTX_OPTION("rtx.test", fast_unordered_set, testScopeHashSet, {}, "Test hash set for containsHash() tagging");
     
     // Enum option (treated as int)
     enum class TestEnum { ValueA = 0, ValueB = 1, ValueC = 2 };
@@ -332,6 +340,10 @@ namespace rtx_option_test {
   // ============================================================================
   
   void initializeTestEnvironment() {
+    constexpr const char* kKey = "rtx.test.testIntNoSave";
+    TEST_ASSERT(RtxOptionManager::setValueFromString(kKey, "1") == DynamicOptionResult::Success,
+                "A NoSave write should succeed before the layers exist");
+
     // Initialize system layers just like the real runtime does
     // This creates all the standard layers (Derived, Environment, Quality, User, etc.)
     // and makes RtxOptionLayerTarget work correctly for onChange callbacks
@@ -339,6 +351,8 @@ namespace rtx_option_test {
     
     // Set the initialized flag so options can be accessed
     RtxOptionImpl::setInitialized(true);
+    TEST_ASSERT(RtxOptionManager::setValueFromString(kKey, "2") == DynamicOptionResult::Success,
+                "A second NoSave write should succeed during startup");
     
     // Mark all options with callbacks as dirty so they get invoked during startup
     // This mimics what happens during real application initialization
@@ -346,6 +360,8 @@ namespace rtx_option_test {
     
     // Apply pending values to resolve defaults and invoke callbacks
     RtxOptionManager::applyPendingValues(nullptr, true);
+    TEST_ASSERT(TestOptions::testIntNoSave() == 2, "The first update should apply startup writes in order");
+    TestOptions::testIntNoSave.clearImmediately(RtxOptionLayer::getDerivedLayer());
   }
   
   // ============================================================================
@@ -1767,6 +1783,86 @@ namespace rtx_option_test {
   }
 
   // ============================================================================
+  // Test: Saving a layer keeps hand-authored NoSave values
+  // NoSave values typed into a layer's file must survive a save of that layer,
+  // while runtime edits to NoSave options must still never reach the file.
+  // ============================================================================
+
+  void test_saveKeepsHandAuthoredNoSaveValues() {
+    std::cout << "  Running test_saveKeepsHandAuthoredNoSaveValues..." << std::endl;
+
+    const std::string tempConfigPath = "test_rtx_option_nosave.conf";
+    {
+      std::ofstream file(tempConfigPath, std::ios::trunc);
+      file << "rtx.test.testIntNoSave = 7\n";
+      file << "rtx.test.testInt = 555\n";
+    }
+
+    RtxOptionLayer* fileLayer = RtxOptionManager::acquireLayer(
+      tempConfigPath, RtxOptionLayerKey{28000, "NoSaveFileTestLayer"}, 1.0f, 0.1f, false, nullptr);
+    TEST_ASSERT(fileLayer != nullptr, "Failed to create NoSave file test layer");
+    RtxOptionManager::applyPendingValues(nullptr, false);
+
+    RtxOptionImpl& noSaveOption = TestOptions::testIntNoSaveObject();
+    TEST_ASSERT(noSaveOption.hasValueInLayer(fileLayer), "Hand-authored NoSave value should be loaded into the file layer");
+    TEST_ASSERT(TestOptions::testIntNoSave() == 7, "Hand-authored NoSave value should be applied");
+
+    // Runtime edits are routed to the Derived layer, so the file layer keeps its value.
+    const RtxOptionLayer* derivedLayer = RtxOptionLayer::getDerivedLayer();
+    TEST_ASSERT(derivedLayer != nullptr, "Derived layer should exist");
+    TestOptions::testIntNoSave.setDeferred(9, fileLayer);
+    TestOptions::testInt.setDeferred(556, fileLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    TEST_ASSERT(noSaveOption.hasValueInLayer(derivedLayer), "Runtime NoSave edit should go to the Derived layer");
+    TEST_ASSERT(noSaveOption.getGenericValue(fileLayer)->i == 7, "Runtime NoSave edit should not change the file layer");
+
+    TEST_ASSERT(fileLayer->save(), "Saving the file layer should succeed");
+    Config savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.findOption("rtx.test.testIntNoSave"), "Save should keep the hand-authored NoSave line");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7,
+                "Save should keep the hand-authored NoSave value, not the runtime value");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testInt", 0) == 556, "Save should write the regular option's layer value");
+    fileLayer->onLayerValueChanged();
+    TEST_ASSERT(!fileLayer->hasUnsavedChanges(), "Layer should have no unsaved changes after saving");
+
+    // The value must survive a reload from disk and a second save.
+    TEST_ASSERT(fileLayer->reload(), "Reloading the file layer should succeed");
+    TEST_ASSERT(noSaveOption.hasValueInLayer(fileLayer), "NoSave value should be read back after reload");
+    TEST_ASSERT(fileLayer->save(), "Second save should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7, "Second save should keep the NoSave value");
+
+    // A migration can move runtime values into a file layer even when the options have NoSave.
+    TestOptions::testIntEnvAndFlags.setDeferred(12);
+    noSaveOption.moveLayerValue(derivedLayer, fileLayer);
+    TestOptions::testIntEnvAndFlagsObject().moveLayerValue(derivedLayer, fileLayer);
+    TEST_ASSERT(noSaveOption.getGenericValue(fileLayer)->i == 9, "Migration should replace the file layer value");
+    TEST_ASSERT(TestOptions::testIntEnvAndFlagsObject().hasValueInLayer(fileLayer), "Migration should add the second NoSave value");
+    TEST_ASSERT(fileLayer->save(), "Save after migration should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7, "Save should keep the original NoSave value");
+    TEST_ASSERT(!savedConfig.findOption("rtx.test.testIntEnvAndFlags"), "Save should omit a new NoSave value");
+
+    // A NoSave value that was removed from the layer stays removed on save.
+    noSaveOption.disableLayerValue(fileLayer);
+    TEST_ASSERT(fileLayer->save(), "Save after removal should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(!savedConfig.findOption("rtx.test.testIntNoSave"), "Removed NoSave value should not be saved");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testInt", 0) == 556, "Regular value should still be saved");
+
+    // Clean up.
+    noSaveOption.disableLayerValue(derivedLayer);
+    RtxOptionManager::releaseLayer(fileLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    std::filesystem::remove(tempConfigPath);
+
+    TEST_ASSERT(TestOptions::testIntNoSave() == 42, "testIntNoSave should return to default (42) after cleanup");
+    verifyOptionsAtDefaults();
+
+    std::cout << "    PASSED" << std::endl;
+  }
+
+  // ============================================================================
   // Test: HashSetLayer Direct Operations
   // Tests HashSetLayer class operations directly
   // ============================================================================
@@ -1916,7 +2012,110 @@ namespace rtx_option_test {
     
     // Verify options returned to defaults
     verifyOptionsAtDefaults();
-    
+
+    std::cout << "    PASSED" << std::endl;
+  }
+
+  // ============================================================================
+  // Test: RtxOptionInvalidationScope
+  // Tests that options read inside RTX_OPTION_INVALIDATION_SCOPE are auto-tagged,
+  // that untouched options are not, that nested scopes merge (not replace) the
+  // enclosing scope's flags, and that every value-reading accessor participates.
+  // ============================================================================
+
+  void test_invalidationScope() {
+    std::cout << "  Running test_invalidationScope..." << std::endl;
+
+    // Bits distinct from real RtxOptionFlags values, so this test can't accidentally
+    // trip NoSave/NoReset/UserSetting-driven behavior elsewhere.
+    constexpr uint32_t kTestFlagA = 0x1000;
+    constexpr uint32_t kTestFlagB = 0x2000;
+
+    // -------------------------------------------------------------------------
+    // Test: no active scope means no tagging
+    // -------------------------------------------------------------------------
+    TEST_ASSERT(TestOptions::testScopeReadObject().getFlags() == 0,
+                "testScopeRead should have no flags before any scope reads it");
+    TestOptions::testScopeRead();
+    TEST_ASSERT(TestOptions::testScopeReadObject().getFlags() == 0,
+                "Reading an option with no active scope should not tag it");
+
+    // -------------------------------------------------------------------------
+    // Test: reading inside a scope tags the option with the scope's flags
+    // -------------------------------------------------------------------------
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagA);
+      TestOptions::testScopeRead();
+    }
+    TEST_ASSERT((TestOptions::testScopeReadObject().getFlags() & kTestFlagA) != 0,
+                "Reading inside a scope should tag the option with the scope's flags");
+
+    // -------------------------------------------------------------------------
+    // Test: an option that is never read inside the scope is not tagged
+    // -------------------------------------------------------------------------
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagA);
+      // testScopeUnread deliberately not read here.
+    }
+    TEST_ASSERT(TestOptions::testScopeUnreadObject().getFlags() == 0,
+                "An option not read inside a scope should not be tagged, even while the scope is active");
+
+    // -------------------------------------------------------------------------
+    // Test: nested scopes merge flags rather than replacing them
+    // -------------------------------------------------------------------------
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagA);
+      {
+        RTX_OPTION_INVALIDATION_SCOPE(kTestFlagB);
+        // Read while both the outer (A) and inner (B) scopes are active.
+        TestOptions::testScopeUnread();
+      }
+    }
+    TEST_ASSERT((TestOptions::testScopeUnreadObject().getFlags() & kTestFlagA) != 0 &&
+                (TestOptions::testScopeUnreadObject().getFlags() & kTestFlagB) != 0,
+                "A read inside a nested scope should be tagged with both the outer and inner scope's flags");
+
+    // -------------------------------------------------------------------------
+    // Test: scope flags are restored (not just cleared) when a nested scope exits
+    // -------------------------------------------------------------------------
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagA);
+      TEST_ASSERT(RtxOptionInvalidationScope::getRequiredFlags() == kTestFlagA,
+                  "Scope should report only its own flags with nothing nested inside it");
+      {
+        RTX_OPTION_INVALIDATION_SCOPE(kTestFlagB);
+        TEST_ASSERT(RtxOptionInvalidationScope::getRequiredFlags() == (kTestFlagA | kTestFlagB),
+                    "Nested scope should report the merged flags while active");
+      }
+      TEST_ASSERT(RtxOptionInvalidationScope::getRequiredFlags() == kTestFlagA,
+                  "Outer scope's flags should be restored (not left merged) after the inner scope exits");
+    }
+    TEST_ASSERT(RtxOptionInvalidationScope::getRequiredFlags() == 0,
+                "No scope should be active after the outermost scope exits");
+
+    // -------------------------------------------------------------------------
+    // Test: getValueNoLock() also tags (bypasses getValue(), but is the same read)
+    // -------------------------------------------------------------------------
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagB);
+      std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
+      TestOptions::testScopeRead.getValueNoLock();
+    }
+    TEST_ASSERT((TestOptions::testScopeReadObject().getFlags() & kTestFlagB) != 0,
+                "getValueNoLock() should tag the option the same way getValue() does");
+
+    // -------------------------------------------------------------------------
+    // Test: containsHash() also tags
+    // -------------------------------------------------------------------------
+    TEST_ASSERT(TestOptions::testScopeHashSetObject().getFlags() == 0,
+                "testScopeHashSet should have no flags before being read inside a scope");
+    {
+      RTX_OPTION_INVALIDATION_SCOPE(kTestFlagA);
+      TestOptions::testScopeHashSet.containsHash(12345);
+    }
+    TEST_ASSERT((TestOptions::testScopeHashSetObject().getFlags() & kTestFlagA) != 0,
+                "containsHash() should tag the option the same way getValue() does");
+
     std::cout << "    PASSED" << std::endl;
   }
 
@@ -2239,7 +2438,62 @@ namespace rtx_option_test {
     
     // Verify options returned to defaults after test layer release
     verifyOptionsAtDefaults();
-    
+
+    std::cout << "    PASSED" << std::endl;
+  }
+
+  // ============================================================================
+  // Test: Concurrent Reads During Resolution
+  // Getters copy trivially copyable values without the mutex while another thread resolves them.
+  // A copy must be one of the resolved values, never a mix of two.
+  // ============================================================================
+
+  void test_concurrentReadsDuringResolution() {
+    std::cout << "  Running test_concurrentReadsDuringResolution..." << std::endl;
+
+    Config emptyConfig;
+    const RtxOptionLayer* testLayer = RtxOptionManager::acquireLayer("",
+      RtxOptionLayerKey{19500, "ConcurrentReadLayer"}, 1.0f, 0.1f, false, &emptyConfig);
+    TEST_ASSERT(testLayer != nullptr, "Failed to create test layer");
+
+    const Vector3 vectorA(1.0f, 2.0f, 3.0f);
+    const Vector3 vectorB(-10.0f, -20.0f, -30.0f);
+    std::atomic<bool> writerDone = false;
+
+    // The writer alternates whole values, through immediate sets and deferred resolution.
+    std::thread writer([&]() {
+      for (uint32_t i = 0; i < 20000; ++i) {
+        const Vector3& vector = (i & 1) ? vectorB : vectorA;
+        const int32_t number = 100 + int32_t(i & 1);
+        if (i & 2) {
+          TestOptions::testVector3.setDeferred(vector, testLayer);
+          TestOptions::testInt.setDeferred(number, testLayer);
+          RtxOptionManager::applyPendingValues(nullptr, false);
+        } else {
+          TestOptions::testVector3.setImmediately(vector, testLayer);
+          TestOptions::testInt.setImmediately(number, testLayer);
+        }
+      }
+      writerDone = true;
+    });
+
+    uint64_t mixedReads = 0;
+    while (!writerDone) {
+      const Vector3 vector = TestOptions::testVector3();
+      const int32_t number = TestOptions::testInt();
+      if ((vector != vectorA && vector != vectorB) || (number != 100 && number != 101)) {
+        ++mixedReads;
+      }
+    }
+    writer.join();
+
+    TEST_ASSERT(mixedReads == 0, "Getters returned " << mixedReads << " values that were never resolved");
+
+    // Clean up
+    RtxOptionManager::releaseLayer(testLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    verifyOptionsAtDefaults();
+
     std::cout << "    PASSED" << std::endl;
   }
 
@@ -2247,7 +2501,7 @@ namespace rtx_option_test {
   // Test: Dynamic Min/Max Setting
   // Tests setMinValue and setMaxValue methods
   // ============================================================================
-  
+
   void test_dynamicMinMax() {
     std::cout << "  Running test_dynamicMinMax..." << std::endl;
     
@@ -2868,18 +3122,21 @@ namespace rtx_option_test {
     // Blending tests
     test_floatBlending();
     test_vectorBlending();
+    test_concurrentReadsDuringResolution();
     test_blendThreshold();
     test_blendStrengthRequest();
     test_blendThresholdRequest();
     
     // Flag tests
     test_optionFlags();
+    test_invalidationScope();
     test_isDefault();
     test_resetToDefault();
     
     // Serialization tests
     test_configSerialization();
     test_configFileIO();
+    test_saveKeepsHandAuthoredNoSaveValues();
     test_configParsing();
     test_configScalarToVectorPromotion();
     

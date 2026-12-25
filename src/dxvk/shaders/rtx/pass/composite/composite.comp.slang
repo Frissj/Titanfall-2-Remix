@@ -19,6 +19,7 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include "rtx/concept/surface_material/surface_material.h"
 #include "rtx/pass/composite/composite_bindings.slangh"
 
 #include "rtx/pass/composite/composite_args.h"
@@ -30,25 +31,21 @@
 #include "rtx/utility/color.slangh"
 #include "rtx/utility/froxel.slangh"
 #include "rtx/utility/brdf.slangh"
+#include "rtx/concept/surface_material/translucent_surface_material.slangh"
 #include "rtx/utility/demodulate_helpers.slangh"
 #include "rtx/utility/debug_view_helpers.slangh"
 #include "rtx/concept/camera/camera.slangh"
 #include "rtx/concept/surface/alpha_blend_surface.slangh"
 #include "rtx/utility/geometry_flags.slangh"
+#include "rtx/pass/post_fx/post_fx_motion_blur_geometry_flags.slangh"
 
 #include "rtx/algorithm/volume_composite_helpers.slangh"
 #include "rtx/algorithm/accumulate.slangh"
+#include "rtx/algorithm/view_distance.slangh"
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
 
-float3 sampleDomeLightTexture(Sampler2D<float3> DomeLight, float3 worldDirection, float4x4 worldToDomeLightTransform)
-{
-  float3 domeSampleDirection = mul(worldToDomeLightTransform, float4(worldDirection, 0.0f)).xyz;
-  float2 sampleUV = cartesianDirectionToLatLongSphere(domeSampleDirection);
-  return DomeLight.SampleLevel(sampleUV, 0).xyz;
-}
-
-void preCompositeDebugView(uint2 pixelCoordinate)
+void preCompositeDebugView(uint2 pixelCoordinate, uint2 compactedCoordinate, bool pixelIsActive)
 {
   // Debug views that need to run before the active early-out so they cover every pixel.
   switch(cb.debugViewIdx)
@@ -58,23 +55,45 @@ void preCompositeDebugView(uint2 pixelCoordinate)
     break;
   case DEBUG_VIEW_DENOISED_PRIMARY_INDIRECT_DIFFUSE_RADIANCE:
   case DEBUG_VIEW_DENOISED_PRIMARY_INDIRECT_DIFFUSE_HIT_T:
-    if (cb.enableSeparatedDenoisers)
+    // Inactive pixels have no compacted radiance and keep the cleared value.
+    if (cb.enableSeparatedDenoisers && pixelIsActive)
     {
-      storeInDebugView(pixelCoordinate, PrimaryIndirectDiffuseRadianceHitDistance[pixelCoordinate]);
+      storeInDebugView(pixelCoordinate, PrimaryIndirectDiffuseRadianceHitDistance[compactedCoordinate]);
     }
     break;
   case DEBUG_VIEW_DENOISED_PRIMARY_INDIRECT_SPECULAR_RADIANCE:
   case DEBUG_VIEW_DENOISED_PRIMARY_INDIRECT_SPECULAR_HIT_T:
-    if (cb.enableSeparatedDenoisers)
+    if (cb.enableSeparatedDenoisers && pixelIsActive)
     {
-      storeInDebugView(pixelCoordinate, PrimaryIndirectSpecularRadianceHitDistance[pixelCoordinate]);
+      storeInDebugView(pixelCoordinate, PrimaryIndirectSpecularRadianceHitDistance[compactedCoordinate]);
     }
     break;
 
   case DEBUG_VIEW_SPARSE_RENDERING_ACTIVE_PIXELS_OUTPUT_SCALE:
   {
     const float rate = SparseRenderingPixelSamplingRate[pixelCoordinate];
-    storeInDebugView(pixelCoordinate, rate > 0.f ? 1.0 / rate : 0.f);
+    storeInDebugView(pixelCoordinate, rate > 0.f ? calculateRadianceScaleFromSamplingRate(rate, cb.sparseRenderingArgs) : 0.f);
+    break;
+  }
+
+  // Shows the rate relative to its 5x5 neighborhood's average, halved, so mid grey is an even density and white is twice it.
+  case DEBUG_VIEW_SPARSE_RENDERING_RATE_CONTRAST:
+  {
+    const int2 maxPixel = int2(cb.camera.resolution) - 1;
+    float rateSum = 0.0f;
+    [unroll]
+    for (int y = -2; y <= 2; ++y)
+    {
+      [unroll]
+      for (int x = -2; x <= 2; ++x)
+      {
+        rateSum += SparseRenderingPixelSamplingRate[clamp(int2(pixelCoordinate) + int2(x, y), int2(0, 0), maxPixel)];
+      }
+    }
+
+    const float averageRate = rateSum / 25.0f;
+    const float rate = SparseRenderingPixelSamplingRate[pixelCoordinate];
+    storeInDebugView(pixelCoordinate, averageRate > 0.0f ? 0.5f * rate / averageRate : 0.0f);
     break;
   }
 
@@ -167,7 +186,7 @@ void postCompositeDebugView(
 // Loads the secondary (PSR) radiance contribution. RR consumes the raw combined signal directly;
 // other upscalers retain the NRD unpack and remodulation path.
 vec3 loadSecondaryRadiance(
-  uint2 pixelCoordinate,
+  uint2 compactedCoordinate,
   GeometryFlags geometryFlags,
   vec3 secondaryAlbedo,
   vec3 secondarySpecularAlbedo,
@@ -178,8 +197,8 @@ vec3 loadSecondaryRadiance(
     return vec3(0);
   }
 
-  vec3 secondaryCombinedDiffuseRadiance = SecondaryCombinedDiffuseRadianceHitDistance[pixelCoordinate].xyz;
-  vec3 secondaryCombinedSpecularRadiance = SecondaryCombinedSpecularRadianceHitDistance[pixelCoordinate].xyz;
+  vec3 secondaryCombinedDiffuseRadiance = SecondaryCombinedDiffuseRadianceHitDistance[compactedCoordinate].xyz;
+  vec3 secondaryCombinedSpecularRadiance = SecondaryCombinedSpecularRadianceHitDistance[compactedCoordinate].xyz;
 
   if (!cb.compositeSecondaryCombinedDiffuse)
   {
@@ -206,6 +225,7 @@ vec3 loadSecondaryRadiance(
 // Caller must gate this on pixelIsActive — the radiance inputs are only valid on active pixels.
 vec3 loadPrimaryRadiance(
   uint2 pixelCoordinate,
+  uvec2 compactedCoordinate,
   vec3 primaryAlbedo,
   vec3 primarySpecularAlbedo,
   vec3 primaryAttenuation,
@@ -213,8 +233,8 @@ vec3 loadPrimaryRadiance(
   bool primaryMiss)
 {
   // In combined-denoiser mode the indirect radiance is combined in the direct buffer.
-  vec3 primaryDirectDiffuseRadiance = PrimaryDirectDiffuseRadianceHitDistance[pixelCoordinate].xyz;
-  vec3 primaryDirectSpecularRadiance = PrimaryDirectSpecularRadianceHitDistance[pixelCoordinate].xyz;
+  vec3 primaryDirectDiffuseRadiance = PrimaryDirectDiffuseRadianceHitDistance[compactedCoordinate].xyz;
+  vec3 primaryDirectSpecularRadiance = PrimaryDirectSpecularRadianceHitDistance[compactedCoordinate].xyz;
 
   unpackDenoiserRadiance(primaryDirectDiffuseRadiance, cb.primaryDirectDenoiser);
   unpackDenoiserRadiance(primaryDirectSpecularRadiance, cb.primaryDirectDenoiser);
@@ -231,8 +251,8 @@ vec3 loadPrimaryRadiance(
     }
     else
     {
-      primaryIndirectDiffuseRadiance = PrimaryIndirectDiffuseRadianceHitDistance[pixelCoordinate].xyz;
-      primaryIndirectSpecularRadiance = PrimaryIndirectSpecularRadianceHitDistance[pixelCoordinate].xyz;
+      primaryIndirectDiffuseRadiance = PrimaryIndirectDiffuseRadianceHitDistance[compactedCoordinate].xyz;
+      primaryIndirectSpecularRadiance = PrimaryIndirectSpecularRadianceHitDistance[compactedCoordinate].xyz;
 
       unpackDenoiserRadiance(primaryIndirectDiffuseRadiance, cb.primaryIndirectDenoiser);
       unpackDenoiserRadiance(primaryIndirectSpecularRadiance, cb.primaryIndirectDenoiser);
@@ -256,14 +276,23 @@ vec3 loadPrimaryRadiance(
     primaryIndirectSpecularRadiance = vec3(0);
   }
 
-  vec2 bsdfFactor = cb.enableRtxdi ? BSDFFactor[pixelCoordinate].xy : vec2(1);
-  vec2 bsdfFactor2 = cb.enableReSTIRGI ? BSDFFactor2[pixelCoordinate].xy : vec2(1);
+  vec2 bsdfFactor = vec2(1);
+  if (cb.enableRtxdi)
+  {
+    bsdfFactor = BSDFFactor[compactedCoordinate].xy;
+  }
+
+  vec2 bsdfFactor2 = vec2(1);
+  if (cb.enableReSTIRGI)
+  {
+    bsdfFactor2 = BSDFFactor2[pixelCoordinate].xy;
+  }
 
   if (cb.enhanceAlbedo && cb.enableReSTIRGI)
   {
     // Note: this is not a reachable path when Sparse Rendering is enabled (bsdfFactor2.x == 1.0f),
     // since only NRC path is supported. Otherwise, this would have to be done for inactive pixels as well.
-    PrimaryAlbedo[pixelCoordinate].xyz = primaryAlbedo * sqrt(bsdfFactor2.x);
+    PrimaryAlbedo[compactedCoordinate].xyz = primaryAlbedo * sqrt(bsdfFactor2.x);
   }
 
   vec3 primaryCombinedDiffuseRadiance;
@@ -305,6 +334,7 @@ vec3 loadPrimaryRadiance(
 
 void loadInputRadiance(
   uint2 pixelCoordinate,
+  uvec2 compactedCoordinate,
   GeometryFlags geometryFlags,
   bool pixelIsActive,
   vec3 primaryAlbedo,
@@ -319,12 +349,12 @@ void loadInputRadiance(
   out vec3 remodulatedTotalPrimaryRadiance,
   out vec3 remodulatedTotalSecondaryRadiance)
 {
+  // Shared radiance (emissive + pre-attenuated layers) is addressed by pixel in every mode.
   sharedRadiance = vec3(SharedRadianceRG[pixelCoordinate].xy, SharedRadianceB[pixelCoordinate]);
 
-  // Secondary always runs on PSR pixels (independent of active-pixel mask) so RR particle
-  // layer matches SR-off behavior.
+  // Inactive pixels take default flags with no secondary surface, so this returns zero there.
   remodulatedTotalSecondaryRadiance = loadSecondaryRadiance(
-    pixelCoordinate, geometryFlags,
+    compactedCoordinate, geometryFlags,
     secondaryAlbedo, secondarySpecularAlbedo, secondaryAttenuation);
 
   remodulatedTotalPrimaryRadiance = vec3(0);
@@ -332,9 +362,83 @@ void loadInputRadiance(
   {
     remodulatedTotalPrimaryRadiance = loadPrimaryRadiance(
       pixelCoordinate,
+      compactedCoordinate,
       primaryAlbedo, primarySpecularAlbedo, primaryAttenuation,
       perceptualRoughness, primaryMiss);
   }
+}
+
+vec3 integrateVolumetricTransmittance(
+  inout RNG randomState,
+  const VolumeArgs volumeArgs,
+  const float timeMS,
+  const bool primaryMiss,
+  const vec3 startPosition,
+  const float hitDistance,
+  const vec3 viewDir)
+{
+  if (!volumeArgs.enable)
+  {
+    return vec3(1.0f);
+  }
+
+  const VolumeDefinitionCamera camera = volumeArgs.cameras[froxelVolumeMain];
+  float maxPathDistance = primaryMiss
+    ? volumeArgs.froxelMaxDistance
+    : hitDistance - (volumeArgs.froxelMaxDistance / volumeArgs.froxelDepthSlices) * volumeArgs.depthOffset;
+  maxPathDistance = clamp(maxPathDistance, 0.0f, volumeArgs.froxelMaxDistance);
+
+  const vec3 targetPosition = startPosition + viewDir * maxPathDistance;
+  const vec3 startPositionTranslated = worldToTranslatedWorld(camera, startPosition);
+  const vec3 targetPositionTranslated = worldToTranslatedWorld(camera, targetPosition);
+  const vec3 targetVector = targetPositionTranslated - startPositionTranslated;
+  const uint numSteps = volumeArgs.froxelDepthSlices / 4;
+
+  vec3 previousTranslatedWorldPosition = startPositionTranslated;
+  vec3 accumulatedTransmittance = vec3(1.0f);
+
+  for (uint z = 0; z < numSteps; z++)
+  {
+    const float t = (float(z + 1) + getNextSampleBlueNoise(randomState)) / float(numSteps + 1);
+    const float nonlinearT = pow(t, volumeArgs.froxelDepthSliceDistributionExponent);
+    const vec3 currentTranslatedWorldPosition = startPositionTranslated + targetVector * nonlinearT;
+    const float stepSize = length(currentTranslatedWorldPosition - previousTranslatedWorldPosition);
+    const float density = sampleDensityField(
+      volumeArgs,
+      camera,
+      previousTranslatedWorldPosition,
+      currentTranslatedWorldPosition,
+      stepSize,
+      timeMS);
+
+    accumulatedTransmittance *= calcVolumetricAttenuation(
+      volumeArgs,
+      camera,
+      false,
+      stepSize,
+      previousTranslatedWorldPosition,
+      viewDir,
+      density);
+    previousTranslatedWorldPosition = currentTranslatedWorldPosition;
+  }
+
+  if (primaryMiss)
+  {
+    accumulatedTransmittance *= calcVolumetricAttenuation(
+      volumeArgs, camera, true, 0.0f, previousTranslatedWorldPosition, viewDir);
+  }
+  else if (hitDistance > volumeArgs.froxelMaxDistance)
+  {
+    accumulatedTransmittance *= calcVolumetricAttenuation(
+      volumeArgs,
+      camera,
+      false,
+      hitDistance - volumeArgs.froxelMaxDistance,
+      previousTranslatedWorldPosition,
+      viewDir);
+  }
+
+  return accumulatedTransmittance;
 }
 
 void applyVolumetricLighting(
@@ -350,6 +454,7 @@ void applyVolumetricLighting(
   vec3 sharedRadiance,
   out vec3 volumetricPreintegratedRadiance,
   out vec3 volumeAttenuation,
+  out vec3 controlMaskVolumeAttenuation,
   out vec3 alphaBlendOutput,
   out float backgroundAlpha,
   out vec3 radianceOutput)
@@ -361,6 +466,7 @@ void applyVolumetricLighting(
 
   volumetricPreintegratedRadiance = vec3(0);
   volumeAttenuation = vec3(1);
+  controlMaskVolumeAttenuation = vec3(1);
   alphaBlendOutput = vec3(0);
   backgroundAlpha = 1.0f;
 
@@ -382,6 +488,30 @@ void applyVolumetricLighting(
       randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
       cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, primaryMiss, cameraGetWorldPosition(cb.camera), viewDistance, primaryRayDirections.worldDirection,
       volumetricPreintegratedRadiance, volumeAttenuation);
+    controlMaskVolumeAttenuation = volumeAttenuation;
+  }
+  else
+  {
+    // The control mask remains dense when volumetric radiance integration uses sparse pixels.
+    // Dense sky composition also needs the transmittance at inactive misses, since the sky is attenuated by it.
+    const bool denseSky = primaryMiss && !cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition;
+    if (cb.enableDlssNrVolumetricControlMask || denseSky)
+    {
+      RNG transmittanceRandomState = randomState;
+      const vec3 transmittance = integrateVolumetricTransmittance(
+        transmittanceRandomState,
+        cb.volumeArgs,
+        cb.timeSinceStartMS,
+        primaryMiss,
+        cameraGetWorldPosition(cb.camera),
+        viewDistance,
+        primaryRayDirections.worldDirection);
+      controlMaskVolumeAttenuation = transmittance;
+      if (denseSky)
+      {
+        volumeAttenuation = transmittance;
+      }
+    }
   }
 
   // Stochastic alpha blend
@@ -390,7 +520,14 @@ void applyVolumetricLighting(
   {    
     AlphaBlendSurface surface = AlphaBlendSurface.createFromPacked(AlphaBlendGBuffer[pixelCoordinate], cb.alphaBlendSurfacePackMult);
     vec3 cameraPosition = cameraGetWorldPosition(cb.camera);
-    vec4 centerLight = AlphaBlendRadiance[pixelCoordinate];
+
+    // composite_alpha_blend only writes the radiance where the surface is valid.
+    vec4 centerLight = vec4(0.0f);
+    if (surface.isValid())
+    {
+      centerLight = AlphaBlendRadiance[pixelCoordinate];
+    }
+
     bool discardPixel = cb.stochasticAlphaBlendDiscardBlackPixel && all(centerLight.xyz == 0);
 
     if (!discardPixel && surface.isValid())
@@ -468,8 +605,8 @@ void applyVolumetricLighting(
       }
 
       // No sparse compensation scaling: alphaBlendOutput is already a dense per-pixel signal.
-      // composite_alpha_blend writes AlphaBlendRadiance at every pixel, sampling the denoised
-      // (dense) primary radiance buffers, so there are no sparse holes to compensate for.
+      // composite_alpha_blend writes AlphaBlendRadiance at every valid surface,
+      // and it undoes the sparse scale of the neighbor radiance it samples, so there are no sparse holes to compensate for.
       // Applying radianceScale here would over-count active pixels and amplify surfaces seen
       // through alpha-blended particles.
 
@@ -486,47 +623,50 @@ void applyVolumetricLighting(
   radianceOutput += remodulatedTotalSecondaryRadiance * volumeAttenuation;
 }
 
-void applySkyContribution(
+// Returns the sky radiance along the primary ray before attenuation
+vec3 calculateSkyRadiance(
   uint2 pixelCoordinate,
   CameraDirections primaryRayDirections,
   bool primaryMiss,
-  float radianceScale,
-  vec3 volumeAttenuation,
-  inout vec3 radianceOutput)
+  float radianceScale)
 {
-  if (!primaryMiss)
+  // A zero scale marks an inactive sparse miss, whose sky comes from ray reconstruction.
+  if (!primaryMiss || radianceScale == 0.f)
   {
-    return;
+    return vec3(0.0f);
   }
 
-  vec3 skyContribution;
-  if (cb.domeLightArgs.active)
+  vec3 skyRadiance;
+  if (cb.skyUseProbeForPrimaryRays)
   {
-    skyContribution = cb.domeLightArgs.radiance * sampleDomeLightTexture(SkyLight, primaryRayDirections.worldDirection, cb.domeLightArgs.worldToLightTransform) * volumeAttenuation;
+    skyRadiance = cb.skyBrightness * SkyProbe.SampleLevel(primaryRayDirections.worldDirection, 0);
   }
   else
   {
     vec2 screenUV = cameraPixelCoordinateToScreenUV(cb.camera, pixelCoordinate);
-    skyContribution = cb.skyBrightness * SkyLight.SampleLevel(screenUV, 0) * volumeAttenuation;
+    skyRadiance = cb.skyBrightness * SkyLight.SampleLevel(screenUV, 0);
   }
 
   if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off &&
       cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition)
   {
-    skyContribution *= radianceScale;
+    skyRadiance *= radianceScale;
   }
 
-  radianceOutput += skyContribution;
+  return skyRadiance;
 }
 
-void applyFog(
+// Returns the transmittance of the fog, and outputs the fog radiance blended in.
+float applyFog(
   float viewDistance,
   float radianceScale,
-  inout vec3 radianceOutput)
+  inout vec3 radianceOutput,
+  out vec3 fogRadiance)
 {
+  fogRadiance = vec3(0.0f);
   if (cb.volumeArgs.enable)
   {
-    return; // Volumetric fog is applied in volume integration
+    return 1.0f; // Volumetric fog is applied in volume integration
   }
 
   // Todo: Using view distance is a bit of a hack here, the primary emissive contribution will not be fully weighted correctly
@@ -540,24 +680,62 @@ void applyFog(
 
   // Blend fog over output
   radianceOutput = lerp(radianceOutput, fogColor.rgb, fogColor.a);
+  fogRadiance = fogColor.rgb * fogColor.a;
   
+  return 1.0f - fogColor.a;
+}
+
+// Sparse rendering scale for sky and fog in-scatter: 1 / rate at active sparse misses, 0 at inactive ones, otherwise 1.
+float calculateRadianceScale(uint2 pixelCoordinate, bool pixelIsActive, bool primaryMiss)
+{
+  // Hits blend fog at every pixel, so only sparse misses need a scale.
+  if (cb.sparseRenderingArgs.mode == SparseRenderingMode::Off ||
+      !primaryMiss ||
+      !cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition)
+  {
+    return 1.f;
+  }
+
+  if (!pixelIsActive)
+  {
+    // Inactive misses get no sky or fog in-scatter; active misses carry both at 1 / rate for ray reconstruction.
+    return 0.f;
+  }
+
+  return calculateRadianceScaleFromSamplingRate(SparseRenderingPixelSamplingRate[pixelCoordinate], cb.sparseRenderingArgs);
+}
+
+// Volumetric in-scatter is integrated at active pixels independently of sparse sky composition; full-rate volumetrics need no scale.
+float calculateVolumetricRadianceScale(uint2 pixelCoordinate, bool pixelIsActive, bool primaryMiss)
+{
+  const bool sparseVolumetrics = primaryMiss
+    ? bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
+    : bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
+  if (!pixelIsActive || cb.sparseRenderingArgs.mode == SparseRenderingMode::Off || !sparseVolumetrics)
+  {
+    return 1.f;
+  }
+
+  return calculateRadianceScaleFromSamplingRate(SparseRenderingPixelSamplingRate[pixelCoordinate], cb.sparseRenderingArgs);
 }
 
 vec4 compositeResult(
   uint2 pixelCoordinate,
+  uvec2 compactedCoordinate,
   bool pixelIsActive,
   GeometryFlags geometryFlags,
   float primaryLinearViewZ,
-  bool primaryMiss)
+  bool primaryMiss,
+  out float controlMaskTransmittance,
+  out float noiselessLuminance,
+  out vec3 colorBeforeTransparency)
 {
   RNG randomState = createRNG(pixelCoordinate, cb.frameIdx, 0);
 
   // Load GBuffer Information.
-  // PrimaryAttenuation and secondary GBuffer data are needed at every PSR pixel so the secondary
-  // composition path in loadInputRadiance produces correct results regardless of sparse active
-  // state. Primary GBuffer reads stay gated since
-  // loadPrimaryRadiance is skipped on sparse-inactive pixels.
-  const vec3 primaryAttenuation = r11g11b10ToColor(PrimaryAttenuation[pixelCoordinate]);
+  // Inactive pixels have no compacted slot.
+  // The primary reads are therefore gated on activity, and the default flags of inactive pixels skip the secondary reads.
+  vec3 primaryAttenuation = vec3(0);
   vec3 primaryAlbedo = vec3(0);
   vec3 primarySpecularAlbedo = vec3(0);
   float perceptualRoughness = 0.0f;
@@ -566,15 +744,20 @@ vec4 compositeResult(
   vec3 secondarySpecularAlbedo = vec3(0);
   if (geometryFlags.secondarySurfaceMask)
   {
-    secondaryAttenuation = r11g11b10ToColor(imageLoad(SecondaryAttenuation, pixelCoordinate));
-    secondaryAlbedo = SecondaryAlbedo[pixelCoordinate].xyz;
-    secondarySpecularAlbedo = SecondarySpecularAlbedo[pixelCoordinate].xyz;
+    // NV-DXVK start: Preserve emissive camera gain in composite.
+    secondaryAttenuation = unpackAttenuation(imageLoad(SecondaryAttenuation, ivec2(compactedCoordinate)));
+    // NV-DXVK end
+    secondaryAlbedo = SecondaryAlbedo[compactedCoordinate].xyz;
+    secondarySpecularAlbedo = SecondarySpecularAlbedo[compactedCoordinate].xyz;
   }
   if (pixelIsActive)
   {
-    primaryAlbedo = PrimaryAlbedo[pixelCoordinate].xyz;
-    primarySpecularAlbedo = PrimarySpecularAlbedo[pixelCoordinate].xyz;
-    perceptualRoughness = PrimaryVirtualWorldNormalPerceptualRoughness[pixelCoordinate].w;
+    // NV-DXVK start: Preserve emissive camera gain in composite.
+    primaryAttenuation = unpackAttenuation(PrimaryAttenuation[compactedCoordinate]);
+    // NV-DXVK end
+    primaryAlbedo = PrimaryAlbedo[compactedCoordinate].xyz;
+    primarySpecularAlbedo = PrimarySpecularAlbedo[compactedCoordinate].xyz;
+    perceptualRoughness = PrimaryVirtualWorldNormalPerceptualRoughness[compactedCoordinate].w;
   }
 
   // Reconstruct the primary ray direction and view hit distance for the current pixel
@@ -591,66 +774,155 @@ vec4 compositeResult(
 
   vec3 volumetricPreintegratedRadiance;
   vec3 volumeAttenuation;
+  vec3 controlMaskVolumeAttenuation;
   vec3 alphaBlendOutput;
   float backgroundAlpha;
   vec3 radianceOutput;
   vec3 sharedFinalOutput;
 
-  // Determine radiance scales for sparse rendering. Scaling only applies at active pixels;
-  // at inactive pixels the contributions that would be scaled (alpha blend, fog, sky) come from
-  // dense buffers and should not be amplified.
-  //   Note: if we reach this point for a primary ray miss when sparse primary ray misses are disabled
-  //   then do not scale up the result (i.e. keep radianceScale = 1).
-  const bool sparseScalingActive = pixelIsActive &&
-                                   cb.sparseRenderingArgs.mode != SparseRenderingMode::Off &&
-                                   (!primaryMiss || cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition);
-
-  float radianceScale = 1.f;
-  // Volumetric in-scatter is integrated at any active pixel (independent of primaryMiss / sky
-  // sparse-composition), so its compensation scale must be computed independently of sparseScalingActive.
-  // When sparse volumetrics is disabled for this pixel's primary classification, volumetrics run at every pixel and need no compensation.
-  float volumetricRadianceScale = 1.f;
-  if (sparseScalingActive)
-  {
-    // Sky, fog, and volumetrics compensate for inactive samples at the current sampling rate.
-    radianceScale = calculateRadianceScaleFromSamplingRate(SparseRenderingPixelSamplingRate[pixelCoordinate]);
-  }
-  const bool sparseVolumetricsForThisPixel = primaryMiss
-    ? bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
-    : bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
-  if (pixelIsActive &&
-      cb.sparseRenderingArgs.mode != SparseRenderingMode::Off &&
-      sparseVolumetricsForThisPixel)
-  {
-    volumetricRadianceScale = calculateRadianceScaleFromSamplingRate(SparseRenderingPixelSamplingRate[pixelCoordinate]);
-  }
+  const float radianceScale = calculateRadianceScale(pixelCoordinate, pixelIsActive, primaryMiss);
+  const float volumetricRadianceScale = calculateVolumetricRadianceScale(pixelCoordinate, pixelIsActive, primaryMiss);
 
   // Load Input Radiance
   loadInputRadiance(
-    pixelCoordinate, geometryFlags, pixelIsActive,
+    pixelCoordinate, compactedCoordinate, geometryFlags, pixelIsActive,
     primaryAlbedo, primarySpecularAlbedo, primaryAttenuation,
     secondaryAlbedo, secondarySpecularAlbedo, secondaryAttenuation,
     perceptualRoughness, primaryMiss,
     sharedRadiance,
     remodulatedTotalPrimaryRadiance, remodulatedTotalSecondaryRadiance);
 
+  // For RR's color before transparency guide the gbuffer stores the radiance at the first opaque surface
+  // Add the transparent layers' radiance and transmittance to the frame here (but keep the guide as is)
+  vec3 foregroundRadiance = vec3(0.0f);
+  vec3 foregroundAttenuation = vec3(1.0f);
+  vec3 backgroundLitRadiance = vec3(0.0f);
+  vec3 backgroundSharedRadiance = vec3(0.0f);
+  if (cb.writeColorBeforeTransparencyGuide)
+  {
+    foregroundRadiance = PrimaryForegroundRadiance[pixelCoordinate].rgb;
+    foregroundAttenuation = unpackAttenuation(PrimaryForegroundAttenuation[pixelCoordinate]);
+    backgroundLitRadiance = remodulatedTotalPrimaryRadiance + remodulatedTotalSecondaryRadiance;
+    backgroundSharedRadiance = sharedRadiance;
+
+    sharedRadiance = foregroundRadiance + sharedRadiance * foregroundAttenuation;
+    remodulatedTotalSecondaryRadiance *= foregroundAttenuation;
+    // Miss takes the clear color without attenuating it
+    if (!primaryMiss)
+    {
+      remodulatedTotalPrimaryRadiance *= foregroundAttenuation;
+    }
+  }
+
   // Calculate volumetric lighting
   applyVolumetricLighting(
     pixelCoordinate, randomState, primaryRayDirections, pixelIsActive, primaryMiss, viewDistance,
     radianceScale, volumetricRadianceScale, remodulatedTotalSecondaryRadiance, sharedRadiance,
-    volumetricPreintegratedRadiance, volumeAttenuation, alphaBlendOutput, backgroundAlpha,
-    radianceOutput);
+    volumetricPreintegratedRadiance, volumeAttenuation, controlMaskVolumeAttenuation,
+    alphaBlendOutput, backgroundAlpha, radianceOutput);
 
   // Calculate final combined radiance output
   // Note: The primary hit accumulated radiance value is not affected by the throughput (rather takes attenuation into account
   // while accumulating already), so it can be added in here without issue.
   radianceOutput += remodulatedTotalPrimaryRadiance * volumeAttenuation;
 
+  // Tracks the part of the radiance that comes from sampling, through the same affine steps as the radiance.
+  // The rest is what composite renders at every pixel whether or not it is active.
+  vec3 sampledRadiance = (remodulatedTotalPrimaryRadiance + remodulatedTotalSecondaryRadiance) * volumeAttenuation;
+  const bool sparseVolumetrics = primaryMiss
+    ? bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
+    : bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
+  if (sparseVolumetrics)
+  {
+    sampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
+  }
+
   // Note: Shared radiance should always be pre-attenuated so no need to factor that in here - it contains multiple layers of signal so each contribution must be attenuated inline.
   radianceOutput += sharedRadiance;
 
+  // The color before transparency guide for RR repeats this composition without the transparent layers in front of the first opaque surface
+  colorBeforeTransparency = vec3(0.0f);
+  if (cb.writeColorBeforeTransparencyGuide)
+  {
+    colorBeforeTransparency = volumetricPreintegratedRadiance * volumetricRadianceScale;
+    colorBeforeTransparency += backgroundLitRadiance * volumeAttenuation;
+    colorBeforeTransparency += backgroundSharedRadiance;
+  }
+
   // Add sky radiance
-  applySkyContribution(pixelCoordinate, primaryRayDirections, primaryMiss, radianceScale, volumeAttenuation, radianceOutput);
+  // Foreground particles transmit only part of the sky behind them.
+  const vec3 skyAttenuation = primaryMiss ? volumeAttenuation * unpackAttenuation(PrimarySkyAttenuation[pixelCoordinate]) : volumeAttenuation;
+  // Under sparse miss composition, the sky and the fog at a miss are sampled.
+  const bool isSparseMiss = primaryMiss && cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition;
+  const vec3 missSkyRadiance = calculateSkyRadiance(pixelCoordinate, primaryRayDirections, primaryMiss, radianceScale);
+  const vec3 skyContribution = missSkyRadiance * skyAttenuation;
+  radianceOutput += skyContribution;
+  // RR's guide sky keeps the camera medium's transmittance and leaves out the transparent layers in front
+  vec3 backgroundSkyAttenuation = vec3(1.0f);
+  if (cb.writeColorBeforeTransparencyGuide)
+  {
+    // Camera medium's transmittance is constant
+    if (cb.startInMediumMaterialIndex != SURFACE_INDEX_INVALID)
+    {
+      backgroundSkyAttenuation = translucentSurfaceMaterialEvalInfiniteVolumeTransmittance(translucentSurfaceMaterialCreate(surfaceMaterials[cb.startInMediumMaterialIndex]));
+    }
+    colorBeforeTransparency += missSkyRadiance * volumeAttenuation * backgroundSkyAttenuation;
+  }
+  if (isSparseMiss)
+  {
+    sampledRadiance += skyContribution;
+  }
+
+  // Blend distant primary surfaces into the sky, keeping the volumetric inscattering in front of them
+  // WARN: 'rtx.sparseRendering.enableSparsePrimaryRayMissComposition' ON makes the fade end shimmer against the sky
+  bool blendIntoSky = cb.viewDistanceArgs.distanceMode == viewDistanceModeCoherentNoiseSmoothPrimary && !primaryMiss;
+
+  // A PSR pixel that stores the miss view Z fades only when the view distance discarded the hit of its path.
+  // A PSR path that left the scene already holds its attenuated sky.
+  if (blendIntoSky && primaryLinearViewZ == cb.primaryDirectMissLinearViewZ)
+  {
+    blendIntoSky = packedFlagGet(PrimarySurfaceFlags[pixelCoordinate], kPrimarySurfaceFlagDiscardedPSRHit);
+  }
+
+  if (blendIntoSky)
+  {
+    const vec3 worldPosition = cameraGetWorldPosition(cb.camera) + primaryRayDirections.worldDirection * viewDistance;
+    const float fade = calcViewDistanceFade(cb.viewDistanceArgs, cb.isZUp, cb.camera, worldPosition);
+    if (fade > 0.0f)
+    {
+      // Only the distant surface fades. Particles in front of it keep their emission and transmission.
+      // PrimarySkyAttenuation holds the sky's transmission through the layers in front of the first surface, saved before PSR.
+      const vec3 foregroundTransmission = unpackAttenuation(PrimarySkyAttenuation[pixelCoordinate]);
+      vec3 skyRadiance = PrimaryForegroundRadiance[pixelCoordinate].rgb + volumetricPreintegratedRadiance * volumetricRadianceScale;
+      // The sky is attenuated as infinitely distant, as at primary misses.
+      const VolumeDefinitionCamera volumeCamera = cb.volumeArgs.cameras[froxelVolumeMain];
+      const vec3 skyVolumeAttenuation = volumeAttenuation * calcVolumetricAttenuation(
+        cb.volumeArgs, volumeCamera, true, 0.0f, worldToTranslatedWorld(volumeCamera, worldPosition), primaryRayDirections.worldDirection);
+      const vec3 fadeSkyRadiance = calculateSkyRadiance(pixelCoordinate, primaryRayDirections, true, radianceScale);
+      const vec3 fadedSkyContribution = fadeSkyRadiance * skyVolumeAttenuation * foregroundTransmission;
+      skyRadiance += fadedSkyContribution;
+      radianceOutput = lerp(radianceOutput, skyRadiance, fade);
+
+      if (cb.writeColorBeforeTransparencyGuide)
+      {
+        const vec3 skyRadianceBeforeTransparency = volumetricPreintegratedRadiance * volumetricRadianceScale +
+          fadeSkyRadiance * skyVolumeAttenuation * backgroundSkyAttenuation;
+        colorBeforeTransparency = lerp(colorBeforeTransparency, skyRadianceBeforeTransparency, fade);
+      }
+
+      // The sampled part fades toward the sky's own sampled part, as the misses above count it.
+      vec3 skySampledRadiance = vec3(0.0f);
+      if (sparseVolumetrics)
+      {
+        skySampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
+      }
+      if (cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition)
+      {
+        skySampledRadiance += fadedSkyContribution;
+      }
+      sampledRadiance = lerp(sampledRadiance, skySampledRadiance, fade);
+    }
+  }
 
   // NV-DXVK [AerialPerspective]: apply atmospheric haze BEFORE fog. This
   // catches the FULL aggregated radiance (direct + indirect + bounce +
@@ -702,42 +974,83 @@ vec4 compositeResult(
     }
 
     radianceOutput = radianceOutput * trgb + inscatter;
+    // As for the fog below: the haze itself is not sampled light, it only dims what is.
+    sampledRadiance *= trgb;
   }
 
 
   // Apply fog 
-  applyFog(viewDistance, radianceScale, radianceOutput);
+  vec3 fogRadiance;
+  const float fogTransmittance = applyFog(viewDistance, radianceScale, radianceOutput, fogRadiance);
+  sampledRadiance *= fogTransmittance;
+  if (isSparseMiss)
+  {
+    sampledRadiance += fogRadiance;
+  }
+  controlMaskTransmittance = calcBt709Luminance(saturate(controlMaskVolumeAttenuation));
+  controlMaskTransmittance *= fogTransmittance * backgroundAlpha;
+
+  // The alpha-blended foreground borrows its lighting from active neighbors, so it counts as sampled.
+  noiselessLuminance = calcBt709Luminance(max((radianceOutput - sampledRadiance) * backgroundAlpha, vec3(0.0f)));
+
+  if (cb.enableCoverageAov != 0) {
+    PrimaryCoverage[pixelCoordinate] = saturate(1.0f - PrimaryCoverage[pixelCoordinate] * backgroundAlpha);
+  }
 
   // Combine the alpha-blended foreground with the background before upscaling.
-  return vec4(radianceOutput * backgroundAlpha + alphaBlendOutput, 1.f);
+  const vec3 finalOutput = radianceOutput * backgroundAlpha + alphaBlendOutput;
+
+  if (cb.writeColorBeforeTransparencyGuide)
+  {
+    // RR reads any difference from the final output as a transparency so any samples without layers in front of the first opaque surface just get the final output value
+    const bool hasTransparency = any(foregroundRadiance != vec3(0.0f)) || any(foregroundAttenuation != vec3(1.0f)) || backgroundAlpha != 1.0f || any(alphaBlendOutput != vec3(0.0f));
+    colorBeforeTransparency = hasTransparency ? colorBeforeTransparency * fogTransmittance + fogRadiance : finalOutput;
+  }
+
+  return vec4(finalOutput, 1.f);
 }
 
 [shader("compute")]
 [numthreads(COMPOSITE_THREAD_GROUP_WIDTH, COMPOSITE_THREAD_GROUP_HEIGHT, 1)]
 void main(uint2 threadIndex : SV_DispatchThreadID, uint2 localIndex : SV_GroupThreadID)
 {
+  // Launched over the screen grid even with sparse rendering on,
+  // because inactive pixels are still composited and the debug views below need every pixel.
   if (any(threadIndex >= cb.camera.resolution))
   {
     return;
   }
 
-  preCompositeDebugView(threadIndex);
-
   uvec2 pixelCoordinate;
+  uvec2 compactedCoordinate;
   const bool pixelIsActive = loadPixelCoordinate(
-    threadIndex, ActiveLocalPixelCoords,
-    cb.camera.resolution, cb.sparseRenderingArgs, pixelCoordinate);
+    threadIndex, ActiveLocalPixelCoords, TileActiveCounts,
+    cb.camera.resolution, cb.sparseRenderingArgs,
+    pixelCoordinate, compactedCoordinate);
+
+  // Takes the resolved coordinates rather than the dispatch index, because the compaction table permutes pixels within each tile.
+  preCompositeDebugView(pixelCoordinate, compactedCoordinate, pixelIsActive);
 
   // Load GBuffer Information.
-  // Always loaded (even at inactive pixels) because compositeResult uses primaryLinearViewZ
-  // to compute viewDistance for fog and the alpha-blend volumetric path, and consults geometryFlags
-  // for secondarySurfaceMask / firstSampledLobeIsSpecular.
-  const GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
+  // Linear view Z is per pixel.
+  // SharedFlags is compacted, so inactive pixels take default flags,
+  // which have no PSR and no secondary surface and therefore also skip the secondary reads below.
+  GeometryFlags geometryFlags = geometryFlagsDecode(uint16_t(0));
+  if (pixelIsActive)
+  {
+    geometryFlags = geometryFlagsReadFromGBuffer(compactedCoordinate, SharedFlags);
+  }
   const float primaryLinearViewZ = PrimaryLinearViewZ[pixelCoordinate];
   // Note: Relying on the same sentinel value outputted to the linear view Z which NRD relies on, so this is safe (and lets us not have to read
   // in the cone radius texture which typically contains the flag we use to determine this).
-  const bool primaryMiss = primaryLinearViewZ == cb.primaryDirectMissLinearViewZ
-                           && !geometryFlags.performedAnyPSR();  // must not be PSR
+  bool primaryMiss = primaryLinearViewZ == cb.primaryDirectMissLinearViewZ
+                     && !geometryFlags.performedAnyPSR();  // must not be PSR
+
+  // Inactive pixels take default flags, so a PSR lobe that missed would pass the check above.
+  if (primaryMiss && !pixelIsActive && usesPrimaryRayMissFlag(cb.sparseRenderingArgs))
+  {
+    primaryMiss = packedFlagGet(PrimarySurfaceFlags[pixelCoordinate], kPrimarySurfaceFlagPrimaryRayMiss);
+  }
 
   // Written from composite (rather than the prepare RR pass) so the value is gated by sparse activity
   if (cb.writeRayReconstructionHitDistance)
@@ -746,12 +1059,35 @@ void main(uint2 threadIndex : SV_DispatchThreadID, uint2 localIndex : SV_GroupTh
     if (pixelIsActive && !primaryMiss &&
         (cb.enableReSTIRGI || geometryFlags.firstSampledLobeIsSpecular))
     {
-      hitDistance = PrimaryIndirectSpecularRadianceHitDistance[pixelCoordinate].a;
+      hitDistance = PrimaryIndirectSpecularRadianceHitDistance[compactedCoordinate].a;
     }
     RayReconstructionHitDistanceOutput[pixelCoordinate] = hitDistance;
   }
 
-  vec4 finalOutput = compositeResult(pixelCoordinate, pixelIsActive, geometryFlags, primaryLinearViewZ, primaryMiss);
+  float controlMaskTransmittance;
+  float noiselessLuminance;
+  vec3 colorBeforeTransparency;
+  vec4 finalOutput = compositeResult(
+    pixelCoordinate, compactedCoordinate, pixelIsActive, geometryFlags, primaryLinearViewZ, primaryMiss,
+    controlMaskTransmittance, noiselessLuminance, colorBeforeTransparency);
+
+  if (cb.writeColorBeforeTransparencyGuide)
+  {
+    ColorBeforeTransparencyOutput[pixelCoordinate] = vec4(colorBeforeTransparency, 1.0f);
+  }
+
+  if (cb.sparseRenderingArgs.importanceArgs.useNoiselessShare)
+  {
+    NoiselessLuminanceOutput[pixelCoordinate] = noiselessLuminance;
+  }
+
+  if (cb.enableDlssNrVolumetricControlMask)
+  {
+    // Fog and alpha-blended volumetrics carry no stable surface detail for DLSS-NR to enhance.
+    // Transmittance preserves the surface controls in clear regions and suppresses them as fog becomes opaque.
+    const vec4 surfaceControlMask = DlssNrControlMask[pixelCoordinate];
+    DlssNrControlMask[pixelCoordinate] = vec4(surfaceControlMask.rgb * controlMaskTransmittance, 1.f);
+  }
 
   finalOutput = accumulate(pixelCoordinate, finalOutput, cb.accumulationArgs, true, AccumulatedFinalOutput);
 

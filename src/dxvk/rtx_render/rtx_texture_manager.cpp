@@ -24,9 +24,11 @@
 #include "rtx_texture_manager.h"
 #include "../../util/thread.h"
 #include "../../util/rc/util_rc_ptr.h"
+#include "../../util/util_global_time.h"
 #include "dxvk_context.h"
 #include "dxvk_scoped_annotation.h"
 #include <chrono>
+#include "MathLib/MathLib.h" // _mm_prefetch on x64 and, through sse2neon, on ARM64
 
 #include "rtx_asset_data_manager.h"
 #include "rtx_bindless_resource_manager.h"
@@ -74,8 +76,8 @@ namespace dxvk {
   constexpr size_t Megabytes = 1024 * 1024;
 
   static size_t calcTextureMemoryBudget_Megabytes(DxvkDevice* device);
-  
-  // Returns current VRAM usage by material textures in bytes
+
+  // Bytes that material textures occupy in device-local heaps, for [Perf.TexBudget]
   static size_t calcCurrentTextureUsageBytes(DxvkDevice* device) {
     size_t usageBytes = 0;
     for (uint32_t i = 0; i < device->adapter()->memoryProperties().memoryHeapCount; i++) {
@@ -85,16 +87,6 @@ namespace dxvk {
       }
     }
     return usageBytes;
-  }
-  
-  // Returns texture memory budget in bytes
-  static size_t calcTextureMemoryBudgetBytes(DxvkDevice* device) {
-    return calcTextureMemoryBudget_Megabytes(device) * Megabytes;
-  }
-  
-  // Returns true if current texture VRAM usage exceeds budget
-  static bool isOverTextureBudget(DxvkDevice* device) {
-    return calcCurrentTextureUsageBytes(device) > calcTextureMemoryBudgetBytes(device);
   }
 
   static size_t stagingBufferSize_Bytes() {
@@ -122,6 +114,8 @@ namespace dxvk {
       uint16_t                    mip_begin;
       uint16_t                    mip_end;
       RtxStagingRing*             stagingbuf;
+      // A texture whose data could not be read is already marked failed, and is never copied.
+      bool                        failed = false;
     };
 
     // A range of mips to copy to the 'dstTexture'.
@@ -131,6 +125,9 @@ namespace dxvk {
       Rc<DxvkImageView>   rtxioDst;
       uint16_t            mip_begin;
       uint16_t            mip_end;
+      uint64_t            completionSyncpt;
+      // A failed load is never published, and only holds rtxioDst until its enqueued reads complete.
+      bool                failed;
     };
 
 
@@ -182,7 +179,8 @@ namespace dxvk {
       for (uint32_t level = mipLevels_begin; level < mipLevels_end; ++level) {
         const void* levelData = asset.data(0, level);
         if (levelData == nullptr) {
-          return {};
+          // Thrown so that the upload fails, instead of marking a texture that received no pixels as resident
+          throw DxvkError("Texture mip data is unavailable.");
         }
 
         const VkExtent3D levelExtent = util::computeMipLevelExtent(asset.info().extent, level);
@@ -213,9 +211,6 @@ namespace dxvk {
           pitchPerRow,
           pitchPerLayer);
         levelByteOffset += levelByteSize;
-
-
-        asset.evictCache(0, level);
 
         readyMips.push_back(ReadyToCopyMip{
           /* .srcBuffer = */ dstSlice,
@@ -248,14 +243,38 @@ namespace dxvk {
 
       auto ready = ReadyToCopy{
         /* .dstTexture = */ tex,
-        /* .mips       = */ dmaCopyDataToStaging(stagingDst,
-                                                 *tex->m_assetData,
-                                                 mip_begin,
-                                                 mip_end),
+        /* .mips       = */ {},
         /* .mip_begin  = */ mip_begin,
         /* .mip_end    = */ mip_end,
         /* .stagingbuf = */ (RtxStagingRing*)(std::is_same_v<Allocator, RtxStagingRing> ? (void*)&allocator : nullptr),
       };
+
+      // Only this texture fails, so that the textures queued behind it are still uploaded.
+      const auto failTexture = [&](const char* reason) {
+        tex->m_state = ManagedTexture::State::kFailed;
+
+        // Nothing will be submitted from the slice, so its temporary reference is released here.
+        if (ready.stagingbuf != nullptr) {
+          ready.stagingbuf->onSliceSubmitToCmd();
+        }
+        ready.failed = true;
+        Logger::err(str::format("Unable to read texture data: ", tex->m_assetData->info().filename, ". ", reason));
+      };
+
+      try {
+        ready.mips = dmaCopyDataToStaging(stagingDst, *tex->m_assetData, mip_begin, mip_end);
+      } catch (const DxvkError& e) {
+        failTexture(e.message().c_str());
+      } catch (const std::exception& e) {
+        failTexture(e.what());
+      }
+
+      // Evict all but the tail.
+      // This also runs for a failed texture, so the mips read before the failure are not kept.
+      for (uint32_t level = mip_begin;
+        level < std::clamp<uint32_t>(mip_end, 0, tex->m_assetData->info().tailStartLevel()); ++level) {
+        tex->m_assetData->evictCache(0, level);
+      }
 
       // Release asset source to keep the number of open file low
       tex->m_assetData->releaseSource();
@@ -427,18 +446,6 @@ namespace dxvk {
     }
 
 
-    template<typename T, typename Hasher, typename Predicate>
-    void erase_if(std::unordered_set<T, Hasher>& target, Predicate eraseIfTrue) {
-      for (auto first = target.begin(), last = target.end(); first != last;) {
-        if (eraseIfTrue(*first)) {
-          first = target.erase(first);
-        } else {
-          ++first;
-        }
-      }
-    }
-
-
     template<typename T, typename Predicate>
     void erase_ifv(std::vector<T>& target, Predicate eraseIfTrue) {
       auto it = std::remove_if(target.begin(), target.end(), eraseIfTrue);
@@ -465,6 +472,7 @@ namespace dxvk {
     explicit AsyncRunner(const Rc<DxvkDevice>& device)
       : m_ringbuf{ device, stagingBufferSize_Bytes() }
       , m_synchronousAlloc{ device, 4 * Megabytes }
+      , m_requiresShutdown{ false }
       , m_thread{ dxvk::thread{ [this] { this->asyncLoop(); } } }
     {
       m_thread.set_priority(ThreadPriority::Lowest);
@@ -472,9 +480,18 @@ namespace dxvk {
 
     ~AsyncRunner() {
       if (!m_requiresShutdown.load()) {
-        auto l = std::unique_lock{ m_texturesToProcess_mutex };
-        m_requiresShutdown.store(true);
-        m_texturesToProcess_cond.notify_one();
+        {
+          // Both worker waits re-check m_requiresShutdown under their own mutex, so the flag is
+          // published under both: a store made outside a wait mutex can land between a false
+          // predicate and the worker sleeping, and the notify would then be dropped. The
+          // ready-upload wait is otherwise only released by the render thread
+          // (submitTexturesToDeviceLocal), which no longer runs during teardown.
+          auto lProcess = std::unique_lock{ m_texturesToProcess_mutex };
+          auto lReady = std::unique_lock{ m_readyTextures_mutex };
+          m_requiresShutdown.store(true);
+        }
+        m_texturesToProcess_cond.notify_all();
+        m_readyTextures_cond.notify_all();
       }
       if (m_thread.joinable()) {
         m_thread.join();
@@ -529,8 +546,12 @@ namespace dxvk {
         tex->m_state = ManagedTexture::State::kVidMem;
         s_mtVidMem.fetch_add(1, std::memory_order_relaxed); // NV-DXVK [MatChurn]
       }
-      m_readyTextures.push_back(makeStagingForTextureAsset(m_synchronousAlloc, tex));
-      assert(m_readyTextures.back().dstTexture.ptr());
+      try {
+        m_readyTextures.push_back(makeStagingForTextureAsset(m_synchronousAlloc, tex));
+        assert(m_readyTextures.back().dstTexture.ptr());
+      } catch (...) {
+        tex->m_state = ManagedTexture::State::kFailed;
+      }
     }
   }
 
@@ -557,7 +578,8 @@ namespace dxvk {
           auto l = std::unique_lock{ m_texturesToProcess_mutex };
 
           m_texturesToProcess_cond.wait(l, [this]() {
-            return !m_texturesToProcess.empty(); // proceed if non-empty
+            // proceed if non-empty, or if teardown has been requested
+            return !m_texturesToProcess.empty() || m_requiresShutdown.load();
           });
 
           if (m_requiresShutdown.load()) {
@@ -577,11 +599,19 @@ namespace dxvk {
         // wait a bit, to not over-commit texture uploads in a single frame
         {
           auto l = std::unique_lock{ m_readyTextures_mutex };
-          m_readyTextures_cond.wait(l, [this]() { return m_readyTextures.size() < MAX_TEXTURE_UPLOADS_PER_FRAME; });
+          m_readyTextures_cond.wait(l, [this]() {
+            return m_readyTextures.size() < MAX_TEXTURE_UPLOADS_PER_FRAME || m_requiresShutdown.load();
+          });
+        }
+
+        // Released by teardown rather than by the render thread draining uploads: drop the
+        // item, nothing will ever consume it.
+        if (m_requiresShutdown.load()) {
+          break;
         }
 
         ReadyToCopy ready;
-        {
+        try {
           {
             // we need to lock, as 'makeStagingForTextureAsset' need to access 'ManagedTexture::m_assetData'
             // which may be modified by other threads (e.g. file hot reload)
@@ -594,6 +624,12 @@ namespace dxvk {
           }
 
           while (!ready.dstTexture.ptr()) {
+            // Ring memory is only recycled once submitted copies retire, which needs the
+            // render thread; during teardown that never happens, so bail out instead of
+            // spinning forever and wedging the join in ~AsyncRunner.
+            if (m_requiresShutdown.load()) {
+              return;
+            }
             // alloc failed, retry after wait
             this_thread::yield();
 
@@ -601,11 +637,15 @@ namespace dxvk {
             auto lockAssetInfo = std::unique_lock{ m_assetInfoMutex };
             ready = makeStagingForTextureAsset(m_ringbuf, itemToProcess);
           }
-        }
 
-        {
           auto l = std::unique_lock{ m_readyTextures_mutex };
           m_readyTextures.push_back(std::move(ready));
+        } catch (...) {
+          itemToProcess->m_state = ManagedTexture::State::kFailed;
+          if (ready.dstTexture.ptr() != nullptr && !ready.failed) {
+            // The slice was not queued, so its temporary reference is released here.
+            ready.stagingbuf->onSliceSubmitToCmd();
+          }
         }
       }
     } catch (const DxvkError& e) {
@@ -633,6 +673,7 @@ namespace dxvk {
     
     explicit AsyncRunner_RTXIO(const Rc<DxvkDevice>& device)
       : m_device{ device }
+      , m_requiresShutdown{ false }
       , m_thread{ dxvk::thread{ [this] { this->asyncLoop(); } } }
       , m_texturesToProcess_count{ 0 }
       , m_requiresSyncFlush{ false }
@@ -643,9 +684,13 @@ namespace dxvk {
 
     ~AsyncRunner_RTXIO() {
       if (!m_requiresShutdown.load()) {
-        auto l = std::unique_lock{ m_texturesToProcess_mutex };
-        m_requiresShutdown.store(true);
-        m_texturesToProcess_cond.notify_one();
+        {
+          // Published under the mutex of the worker's only wait, so the notify below cannot be
+          // dropped by a store that lands after the wait predicate was evaluated.
+          auto l = std::unique_lock{ m_texturesToProcess_mutex };
+          m_requiresShutdown.store(true);
+        }
+        m_texturesToProcess_cond.notify_all();
       }
       if (m_thread.joinable()) {
         m_thread.join();
@@ -697,7 +742,7 @@ namespace dxvk {
           {
             auto l = std::unique_lock{ m_texturesToProcess_mutex };
 
-            while (m_texturesToProcess.empty()) {
+            while (m_texturesToProcess.empty() && !m_requiresShutdown.load()) {
               m_texturesToProcess_cond.wait(l);
 
               l.unlock();
@@ -722,15 +767,23 @@ namespace dxvk {
                                            itemToProcess->imageCreateInfo(),
                                            mip_begin,
                                            mip_end);
-          loadTextureRtxIo(itemToProcess, rtxioDst, mip_begin, mip_end);
+          uint64_t completionSyncpt = 0;
+          const bool loaded = loadTextureRtxIo(itemToProcess, rtxioDst, mip_begin, mip_end, completionSyncpt);
+
+          if (!loaded) {
+            Logger::err(str::format("RTX IO failed to load texture: ", itemToProcess->m_assetData->info().filename));
+            itemToProcess->m_state = ManagedTexture::State::kFailed;
+          }
 
           {
             auto l = std::unique_lock{ m_waitingList_mutex };
             m_waitingList.push_back(ReadyToCopy_RTXIO{
-              /* .dstTexture = */ itemToProcess,
-              /* .rtxioDst   = */ rtxioDst,
-              /* .mip_begin  = */ mip_begin,
-              /* .mip_end    = */ mip_end,
+              /* .dstTexture       = */ itemToProcess,
+              /* .rtxioDst         = */ rtxioDst,
+              /* .mip_begin        = */ mip_begin,
+              /* .mip_end          = */ mip_end,
+              /* .completionSyncpt = */ completionSyncpt,
+              /* .failed           = */ !loaded,
             });
           }
         }
@@ -743,12 +796,13 @@ namespace dxvk {
 
     bool finalizeReadyRtxioTextures(DxvkContext* ctx) {
       auto l_canBeRemovedFromWaiting = [ctx](ReadyToCopy_RTXIO& ready) -> bool {
-        Rc<ManagedTexture>& tex = ready.dstTexture;
-        if (tex->m_state != ManagedTexture::State::kQueuedForUpload) {
-          return true;
-        }
-        if (!RtxIo::get().isComplete(tex->m_completionSyncpt)) {
+        // RTX IO writes rtxioDst until completionSyncpt, so the item keeps it referenced until then.
+        if (!RtxIo::get().isComplete(ready.completionSyncpt)) {
           return false;
+        }
+        Rc<ManagedTexture>& tex = ready.dstTexture;
+        if (ready.failed || tex->m_state != ManagedTexture::State::kQueuedForUpload) {
+          return true;
         }
         if (ctx) {
           if (ready.rtxioDst->image()->info().layout == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -774,6 +828,14 @@ namespace dxvk {
 
       {
         auto l = std::unique_lock{ m_waitingList_mutex };
+
+        // A later syncpoint bounds a read whose own syncpoint could not be queried,
+        // so the item is not kept waiting forever.
+        for (ReadyToCopy_RTXIO& ready : m_waitingList) {
+          if (ready.completionSyncpt == RtxIo::kUnknownSyncpt) {
+            ready.completionSyncpt = RtxIo::get().queryNextSyncpt();
+          }
+        }
 
         auto newend = std::remove_if(m_waitingList.begin(),
                                      m_waitingList.end(),
@@ -810,56 +872,148 @@ namespace dxvk {
   // AsyncRunner_RTXIO end
 
 
-  // For each ManagedTexture, keep the data returned by the sampler feedback.
-  // It smoothly accumulates the mipcount, trying to avoid spikes,
-  // so that it can be further used to request a texture load from a disk.
-  struct FeedbackAccum {
-    uint32_t  frame;          // Frame when 'mipcount' member was changed.
-    float     avgMipcount;    // A running average of all seen mipcount-s.
-                              // Used as a smooth fallback, when there's VRAM budget pressure.
-    uint8_t   mipcount;       // The max mipcount seen across frames.
-  };
-
   namespace {
-    float calcResolutionAndHistoryWeightForTexture(const FeedbackAccum& x, const uint32_t& curframe) {
-      uint32_t framediff = (curframe >= x.frame) ? curframe - x.frame : 0;
-      float fr_weight = 1.F / (1.F + framediff);
+    static_assert(SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 + 1 >= kTexStreamMaxMips, "each tracked mip has a level");
 
-      // need relative mip count? divide by asset_mipcount?
-      float mip_weight = float(std::min(x.mipcount, MAX_MIPS)) / float(MAX_MIPS);
+    // Note: The shader measures a sample in texels of a reference-size texture, not of the sampled one.
+    // The albedo's sample also serves its related textures of other sizes => each converts it to its own mips here.
 
-      assert(fr_weight >= 0 && fr_weight <= 1);
-      assert(mip_weight >= 0 && mip_weight <= 1);
+    // The feedback level of a texture's largest mip: log2 of the reference size minus log2 of its own
+    int calcFeedbackLevelOfLargestMip(const TexStreamTexture& record) {
+      const int extentLog2 = 31 - int(bit::lzcnt(record.maxExtent | 1u)); // rounded down
+      return SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 - extentLog2;
+    }
 
-      return (2.0f * mip_weight) + (1.0f * fr_weight);
+    // Samples per miplevel, and the need, from a stamp's sample sums per feedback level.
+    // Note: Level n is the n smallest mips: level 1 is the smallest mip, level mipLevels the largest (mip 0).
+    uint8_t describeSamples(TexStreamTexture& record, const uint32_t* levelSums) {
+      memset(record.samplesUsingLevel, 0, sizeof(record.samplesUsingLevel));
+
+      const int lastLevel = SAMPLER_FEEDBACK_LEVEL_COUNT - 1;
+      const uint32_t allSamples = levelSums[lastLevel]; // the sums add up from the finest level: the last has them all
+      if (allSamples == 0) {
+        return 0; // not sampled
+      }
+
+      const int largestMipLevel = calcFeedbackLevelOfLargestMip(record);
+      uint8_t sampledNeedMips = 0;
+      for (uint32_t level = 1; level <= record.mipLevels; level++) {
+        const int mip = record.mipLevels - level;                            // 0 = the largest mip
+        const int feedbackLevel = std::min(largestMipLevel + mip, lastLevel); // a smaller mip is a coarser level
+        const uint32_t samplesAtOrFiner = feedbackLevel >= 0 ? levelSums[feedbackLevel] : 0; // none past the reference
+        const uint32_t samples = level == 1 ? allSamples : samplesAtOrFiner; // the smallest mip serves all samples
+        record.samplesUsingLevel[level] = samples;
+        if (samples != 0) {
+          sampledNeedMips = uint8_t(level); // the need: the largest level with a sample
+        }
+      }
+      return sampledNeedMips;
+    }
+
+    // A texture's streaming priority: 0 = none, 1..255 keep its mips longer.
+    // There is no source yet: a priority list (USD) or a heuristic plugs in here.
+    uint8_t texturePriority(const ManagedTexture& /* texture */) {
+      return 0;
+    }
+
+    // A record for a new or reloaded asset: its size, its mip limits and the bytes of its mips.
+    // The rest is zero: a fresh policy state.
+    TexStreamTexture describeAsset(const ManagedTexture& texture) {
+      const AssetInfo& info = texture.m_assetData->info();
+      TexStreamTexture record = {};
+      {
+        record.asset = texture.m_assetData.ptr();
+        record.maxExtent = std::max(info.extent.width, info.extent.height);
+        record.mipLevels = uint8_t(std::min(info.mipLevels, kTexStreamMaxMips));
+        record.loaderMinMips = uint8_t(std::min<uint32_t>(texture.m_assetMininumLevelsToUpload, record.mipLevels));
+        record.priority = texturePriority(texture);
+
+        // Each step adds the next larger mip to the bytes of the smaller ones
+        for (uint32_t mips = 1; mips <= record.mipLevels; mips++) {
+          const uint32_t mipIndex = info.mipLevels - mips;
+          record.bytesForMips[mips] =
+            record.bytesForMips[mips - 1] + calcSizeForAsset(*texture.m_assetData, mipIndex, mipIndex + 1);
+        }
+      }
+      return record;
+    }
+
+    // The runtime's stored request if those mips are queued or uploaded, else 0: requestMips would not change them
+    uint8_t uploadedOrQueuedMips(const ManagedTexture& texture) {
+      const uint8_t storedMips = texture.m_requestedMips;
+      const ManagedTexture::State state = texture.m_state;
+      const bool queued = state == ManagedTexture::State::kQueuedForUpload;
+      const bool uploaded = state == ManagedTexture::State::kVidMem && texture.hasUploadedMips(storedMips, true);
+      return queued || uploaded ? storedMips : 0;
+    }
+
+    uint32_t residentMips(const ManagedTexture& texture) {
+      return texture.m_currentMipView.ptr() ? texture.m_currentMip_end - texture.m_currentMip_begin : 0;
+    }
+
+    // A record's inputs of this frame: its texture's state in the runtime, its sampled need and its samples per level
+    void describeFrame(TexStreamTexture& record, ManagedTexture& texture, const uint32_t* levelSums,
+                       bool feedbackEnabled, uint32_t frameId) {
+      // A pass without sampler feedback tracks its textures every frame it draws them
+      const bool inSceneNoFeedback = texture.m_lastUsedWithoutFeedbackFrame == frameId;
+      if (inSceneNoFeedback) {
+        feedbackEnabled = false;
+      }
+
+      record.managedTexture = &texture;
+      record.uploadedOrQueuedMips = uploadedOrQueuedMips(texture);
+      record.inScene = texture.m_refCount > 0 || inSceneNoFeedback;
+
+      const uint8_t sampledNeedMips = describeSamples(record, levelSums);
+
+      // Without sampler feedback, a texture in the scene needs all its mips: only the budget decides
+      if (feedbackEnabled) {
+        record.sampledNeedMips = sampledNeedMips;
+      } else {
+        record.sampledNeedMips = record.inScene ? record.mipLevels : 0;
+      }
+
+      record.residentMips = uint8_t(std::min<uint32_t>(residentMips(texture), record.mipLevels));
+      record.isLoading = texture.m_state == ManagedTexture::State::kQueuedForUpload;
+
+      // A texture can be made non-demotable after it was first seen.
+      // A failed load keeps its old view, and only a hot reload retries it: the policy leaves it alone.
+      record.canDemote = texture.m_canDemote && texture.m_state != ManagedTexture::State::kFailed;
+    }
+
+    // requestMips stores a request of at least 1 mip
+    bool requestNotUploadedOrQueued(const TexStreamTexture& record) {
+      const uint8_t newStoredMips = uint8_t(std::clamp<uint32_t>(record.requestedMips, 1, MAX_MIPS));
+      return record.asset && record.canDemote && record.uploadedOrQueuedMips != newStoredMips;
+    }
+
+    constexpr uint32_t kLowMemoryMaxResolution = 2048; // the cap on a low-memory GPU (rtx.lowMemoryGpu)
+    uint32_t resolutionCap() {
+      const uint32_t option = uint32_t(std::max(RtxOptions::TextureManager::maxResolution(), 0));
+      if (option == 0 && RtxOptions::lowMemoryGpu()) {
+        return kLowMemoryMaxResolution;
+      }
+      return option;
     }
   } // unnamed namespace
 
 
   constexpr VkDeviceSize MiBPerGiB = 1024;
-  // Remix needs at least two frames to completely evict the demoted textures.
-  // After a global texture demotion event, texture manager will delay future texture promotions
-  // by this number of frames to make sure the previously used memory is released and there
-  // will be no overcommit.
-  constexpr uint32_t kPromotionDelayFrames = 2;
 
   RtxTextureManager::RtxTextureManager(DxvkDevice* pDevice)
     : CommonDeviceObject(pDevice)
     , m_asyncThread{}
     , m_asyncThread_rtxio{}
   {
-    m_sf.m_related = new uint16_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX];
-    m_sf.m_noisyMipcount = new uint8_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
-    m_sf.m_accumulatedMipcount = new FeedbackAccum[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
-    m_sf.m_cachedAssetMipcount = new uint8_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
-    m_sf.m_cachedGpubuf = new uint32_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]; // NO zero-init
+    m_sf.m_related = std::make_unique<uint16_t[]>(SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX);
+    m_sf.m_levelSums = std::make_unique<uint32_t[]>(SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_LEVEL_COUNT);
 
     // SAMPLER_FEEDBACK_INVALID must be 0xFFFF (all-0xFF bytes) for memset to fill
     // each uint16_t slot with the correct sentinel value.
     static_assert(SAMPLER_FEEDBACK_INVALID == UINT16_MAX, "SAMPLER_FEEDBACK_INVALID must be 0xFFFF for memset fill to be correct");
-    memset(m_sf.m_related, 0xFF, SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX * sizeof(m_sf.m_related[0]));
+    memset(m_sf.m_related.get(), 0xFF, SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX * sizeof(m_sf.m_related[0]));
 
-    FileWatch::get().beginThread(this);
+    FileWatch::get().setTextureManager(this);
   }
 
   void RtxTextureManager::startAsync() {
@@ -870,16 +1024,14 @@ namespace dxvk {
     }
   }
 
-  RtxTextureManager::~RtxTextureManager() {
-    FileWatch::get().endThread(this);
+  void RtxTextureManager::onDestroy() {
+    FileWatch::get().clearTextureManager(this);
 
-    delete m_sf.m_cachedGpubuf;
-    delete m_sf.m_cachedAssetMipcount;
-    delete m_sf.m_accumulatedMipcount;
-    delete m_sf.m_noisyMipcount;
-    delete m_sf.m_related;
     delete m_asyncThread;
+    m_asyncThread = nullptr;
+
     delete m_asyncThread_rtxio;
+    m_asyncThread_rtxio = nullptr;
   }
 
   static ManagedTexture::State processManagedTextureState(ManagedTexture* tex) {
@@ -907,6 +1059,10 @@ namespace dxvk {
       // Texture is in the async thread processing queue, leave it
       return;
     }
+    // A failed texture keeps its previous view. Only a forced load (hot reload) retries it.
+    if (managedState == ManagedTexture::State::kFailed && !forceUnload) {
+      return;
+    }
     // If not forced, we can early-out if mip count is already satisfied
     if (!forceUnload) {
       if (managedState == ManagedTexture::State::kVidMem) {
@@ -923,7 +1079,7 @@ namespace dxvk {
 
     // NV-DXVK [MatChurn]: a (re)load is being scheduled. requestMips() clamps to
     // at least 1, so "requested == 1" is the demote-to-smallest-mip request that
-    // garbageCollection/manageBudgetWithPriority issue when a texture falls out
+    // updateStreaming issues when a texture falls out
     // of budget - the state in which its surfaces sample a 1x1 stand-in.
     s_mtQueued.fetch_add(1, std::memory_order_relaxed);
     if (texture->m_requestedMips <= 1) {
@@ -948,6 +1104,9 @@ namespace dxvk {
     if (m_asyncThread) {
       for (const ReadyToCopy& ready : m_asyncThread->retrieveReadyToUploadTextures()) {
         const Rc<ManagedTexture>& tex = ready.dstTexture;
+        if (ready.failed) {
+          continue;
+        }
 
         // NV-DXVK [MatChurn]: this assignment REPLACES the image view every
         // TextureRef for this asset resolves through, so from this frame on
@@ -978,7 +1137,7 @@ namespace dxvk {
     }
   }
 
-  void RtxTextureManager::addTexture(const TextureRef& inputTexture, uint16_t associatedFeedbackStamp, bool async, uint32_t& textureIndexOut) {
+  void RtxTextureManager::addTexture(const TextureRef& inputTexture, uint16_t associatedFeedbackStamp, bool withFeedback, uint32_t& textureIndexOut) {
     if (!inputTexture.isValid()) {
       return;
     }
@@ -1000,17 +1159,21 @@ namespace dxvk {
 
     tex->m_frameLastUsed = m_device->getCurrentFrameId();
 
-    if (!async || RtxOptions::TextureManager::neverDowngradeTextures()) {
+    if (RtxOptions::TextureManager::neverDowngradeTextures()) {
       tex->m_canDemote = false;
       tex->requestMips(MAX_MIPS);
       scheduleTextureLoad(tex, false);
+      return;
+    }
+    if (!withFeedback) {
+      tex->m_lastUsedWithoutFeedbackFrame = m_device->getCurrentFrameId();
       return;
     }
     updateSamplerFeedback(tex, associatedFeedbackStamp);
   }
 
   void RtxTextureManager::updateSamplerFeedback(const Rc<ManagedTexture>& tex, uint16_t associatedFeedbackStamp) {
-    m_sf.associate(
+    m_sf.shareSampledNeed(
       RtxOptions::TextureManager::samplerFeedbackEnable() ? associatedFeedbackStamp : SAMPLER_FEEDBACK_INVALID,
       tex->m_samplerFeedbackStamp
     );
@@ -1086,23 +1249,15 @@ namespace dxvk {
     }
   }
 
-
   void RtxTextureManager::clear() {
     ScopedCpuProfileZone();
-
-    // Only demote textures when we're actually over budget.
-    // If we're under budget, there's no reason to demote - keep textures in VRAM
-    // so they're ready when the scene returns (e.g., after closing a menu).
-    if (isOverTextureBudget(m_device)) {
-      manageBudgetWithPriority();
-    }
 
     // Reset sampler feedback relationships so they are rebuilt from scratch by the next
     // dynamic frame rather than carrying over stale groupings from the old scene.
     // SAMPLER_FEEDBACK_INVALID must be 0xFFFF (all-0xFF bytes) for memset to fill
     // each uint16_t slot with the correct sentinel value.
     static_assert(SAMPLER_FEEDBACK_INVALID == UINT16_MAX, "SAMPLER_FEEDBACK_INVALID must be 0xFFFF for memset fill to be correct");
-    memset(m_sf.m_related, 0xFF, SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX * sizeof(m_sf.m_related[0]));
+    memset(m_sf.m_related.get(), 0xFF, SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * SAMPLER_FEEDBACK_RELATED_PER_TEX * sizeof(m_sf.m_related[0]));
 
     m_textureCache.clear();
     ++m_textureCacheGeneration;
@@ -1194,7 +1349,7 @@ namespace dxvk {
       }
 
       // replace information about the file
-      tex->m_assetData = newAssetData;
+      tex->setAssetData(newAssetData);
       tex->requestMips(0);
       constexpr bool forceUnload = true; // do not check current mip count
       scheduleTextureLoad(tex, false, forceUnload );
@@ -1204,31 +1359,37 @@ namespace dxvk {
   }
 
   void RtxTextureManager::prepareSamplerFeedback(DxvkContext* ctx) {
-    auto& res = ctx->getCommonObjects()->getResources().getRaytracingOutput();
+    if (!RtxOptions::TextureManager::samplerFeedbackEnable()) {
+      return; // the buffer is not read, so it is neither cleared nor seeded
+    }
+
+    auto& res = ctx->getCommonObjects()->getResources().getRaytracingOutput().m_downscaled;
 
     // reset device-local sampler feedback buffer
-    const auto bytesToClear = m_sf.m_idToTexture_count.load() * sizeof(uint32_t);
+    const auto bytesToClear = m_sf.m_idToTexture_count.load() * SAMPLER_FEEDBACK_LEVEL_COUNT * sizeof(uint32_t);
 
     // Note: Only clear the buffer when a non-zero clear size is requested (as Vulkan
     // does not allow for zero-sized clears).
     if (bytesToClear != 0) {
       ctx->clearBuffer(
-        res.m_samplerFeedbackDevice,
+        res.samplerFeedbackDevice,
         0, 
         bytesToClear,
-        UINT32_MAX  // to find min during the rendering
+        0  // to count the samples at each level during the rendering
       );
     }
   }
 
   void RtxTextureManager::copySamplerFeedbackToHost(DxvkContext* ctx) {
-    auto& res = ctx->getCommonObjects()->getResources().getRaytracingOutput();
+    auto& res = ctx->getCommonObjects()->getResources().getRaytracingOutput().m_downscaled;
 
     const auto frameid = m_device->getCurrentFrameId();
 
-    const auto curframe = frameid % std::size(res.m_samplerFeedbackReadback);
-    const auto prevframe = (frameid + (std::size(res.m_samplerFeedbackReadback) - 1)) % std::size(res.m_samplerFeedbackReadback);
-    const auto bytesToCopy = m_sf.m_idToTexture_count.load() * sizeof(uint32_t);
+    const auto curframe = frameid % std::size(res.samplerFeedbackReadback);
+    const auto prevframe = (frameid + (std::size(res.samplerFeedbackReadback) - 1)) % std::size(res.samplerFeedbackReadback);
+    const auto bytesToCopy = m_sf.m_idToTexture_count.load() * SAMPLER_FEEDBACK_LEVEL_COUNT * sizeof(uint32_t);
+    // The previous slot holds the previous frame's feedback only if that frame copied it (a menu frame copies nothing)
+    const bool feedbackCopied = RtxOptions::TextureManager::samplerFeedbackEnable() && m_feedbackReadFrame == frameid;
 
     // Note: Only copy the buffer when a non-zero copy size is requested (as Vulkan
     // does not allow for zero-sized copies).
@@ -1236,278 +1397,242 @@ namespace dxvk {
     // description in rtx_options.h. This copy is the only thing in that stage's
     // span that touches the GPU at all, so gating it empties the stage.
     //
-    // The gate is deliberately narrow: garbageCollection below still runs. It is
+    // The gate is deliberately narrow: updateStreaming below still runs. It is
     // CPU-only (it queues work to the async texture thread; the actual uploads
     // happen later in submitTexturesToDeviceLocal, outside this span), so it
     // contributes nothing to the GPU timestamp interval being measured, and
     // leaving it running keeps [Perf.TexBudget] reporting during the A/B instead
-    // of costing a second run. It reads the previous frame's ring slot, which
-    // simply goes stale while the copy is gated off.
-    if (bytesToCopy != 0 && !RtxOptions::TextureManager::skipSamplerFeedbackReadback()) {
+    // of costing a second run. It sees no feedback while the copy is gated off
+    // (feedbackCopied above), so textures in the scene simply keep their mips.
+    if (bytesToCopy != 0 && RtxOptions::TextureManager::samplerFeedbackEnable()
+        && !RtxOptions::TextureManager::skipSamplerFeedbackReadback()) {
       ctx->copyBuffer(
-        res.m_samplerFeedbackReadback[curframe],
+        res.samplerFeedbackReadback[curframe],
         0,
-        res.m_samplerFeedbackDevice,
+        res.samplerFeedbackDevice,
         0,
         bytesToCopy);
+      m_feedbackReadFrame = frameid + 1;
     }
 
-    {
-      const uint32_t* gpuAccessedMips_safeToReadOnHost =
-        (const uint32_t*)res.m_samplerFeedbackReadback[prevframe]->mapPtr(0); // approximately...
-
-      garbageCollection(gpuAccessedMips_safeToReadOnHost);
-    }
+    const uint32_t* feedbackBuffer = (const uint32_t*)res.samplerFeedbackReadback[prevframe]->mapPtr(0);
+    updateStreaming(feedbackCopied ? feedbackBuffer : nullptr);
   }
 
-  bool SamplerFeedback::associate(uint16_t stampWithList, uint16_t stampToAdd) {
-    assert(stampToAdd != SAMPLER_FEEDBACK_INVALID);
-    if (stampWithList == SAMPLER_FEEDBACK_INVALID) {
+  bool SamplerFeedback::shareSampledNeed(uint16_t sampledStamp, uint16_t relatedStamp) {
+    assert(relatedStamp != SAMPLER_FEEDBACK_INVALID);
+    if (sampledStamp == SAMPLER_FEEDBACK_INVALID) {
       return false;
     }
-    // no need to add to itself
-    if (stampWithList == stampToAdd) {
+    if (sampledStamp == relatedStamp) {
       return true;
     }
-    uint16_t* listOfRelatedStamps = &m_related[ptrdiff_t{ stampWithList } * SAMPLER_FEEDBACK_RELATED_PER_TEX];
+    uint16_t* relatedStamps = &m_related[ptrdiff_t{ sampledStamp } * SAMPLER_FEEDBACK_RELATED_PER_TEX];
     for (uint8_t i = 0; i < SAMPLER_FEEDBACK_RELATED_PER_TEX; i++) {
-      // if entry exists
-      if (listOfRelatedStamps[i] == stampToAdd) {
+      if (relatedStamps[i] == relatedStamp) {
         return true;
       }
-      // add, if not
-      if (listOfRelatedStamps[i] == SAMPLER_FEEDBACK_INVALID) {
-        listOfRelatedStamps[i] = stampToAdd;
+      if (relatedStamps[i] == SAMPLER_FEEDBACK_INVALID) {
+        relatedStamps[i] = relatedStamp;
         return true;
       }
     }
     return false;
   }
 
-  uint32_t SamplerFeedback::fetchNoisyMipCounts(const uint32_t* src_gpubuf) {
+  uint32_t SamplerFeedback::decodeLevelSums(const uint32_t* feedbackBuffer) {
     uint32_t textureCount;
     {
-      auto ls = std::unique_lock{ m_idToTexture_mutex };
+      auto lock = std::unique_lock{ m_idToTexture_mutex };
 
       textureCount = uint32_t(m_idToTexture.size());
       if (textureCount == 0) {
         return 0;
       }
-
-      // optimize access to asset's mipcount, to avoid pointer chase via ManagedTexture,
-      // improves cache efficiency
-      if (m_cachedAssetMipcount_length != textureCount) {
-        memset(m_cachedAssetMipcount, 0, textureCount * sizeof(m_cachedAssetMipcount[0]));
-        m_cachedAssetMipcount_length = uint32_t(textureCount);
-        for (uint32_t stamp = 0; stamp < textureCount; stamp++) {
-          const Rc<ManagedTexture>& tex = m_idToTexture[stamp];
-          assert(stamp == tex->m_samplerFeedbackStamp);
-          if (tex.ptr()) {
-            m_cachedAssetMipcount[stamp] = uint8_t(std::min(tex->m_assetData->info().mipLevels, uint32_t(MAX_MIPS)));
-          }
-        }
-      }
     }
 
-    // Shadow memory to reduce random access via DMA
-    memcpy(m_cachedGpubuf, src_gpubuf, textureCount * sizeof(uint32_t));
-
-    // Reset to zero to find a max value for each texture in 'src_gpubuf'
-    memset(m_noisyMipcount, 0, textureCount * sizeof(m_noisyMipcount[0]));
-    for (uint32_t stamp = 0; stamp < textureCount; stamp++) {
-      uint8_t newMipCount;
-      {
-        const uint32_t assetMipCount = m_cachedAssetMipcount[stamp];
-
-        const uint32_t mipAccessed = std::min(m_cachedGpubuf[stamp], assetMipCount);
-        newMipCount = uint8_t(assetMipCount - mipAccessed);
-      }
-      m_noisyMipcount[stamp] = std::max(m_noisyMipcount[stamp], newMipCount);
+    memset(m_levelSums.get(), 0, textureCount * SAMPLER_FEEDBACK_LEVEL_COUNT * sizeof(m_levelSums[0]));
+    // No feedback buffer (sampler feedback off, or no copy in the previous frame): no samples
+    if (feedbackBuffer == nullptr) {
+      return textureCount;
     }
+    // Merge sums into a stamp: per feedback level, the larger sum wins
+    auto mergeLevelSums = [&](uint32_t stamp, const uint32_t* levelSums) {
+      uint32_t* merged = &m_levelSums[stamp * SAMPLER_FEEDBACK_LEVEL_COUNT];
+      for (uint32_t level = 0; level < SAMPLER_FEEDBACK_LEVEL_COUNT; level++) {
+        merged[level] = std::max(merged[level], levelSums[level]);
+      }
+    };
 
-    // A single stamp can be associated with many other stamps (SAMPLER_FEEDBACK_RELATED_PER_TEX).
-    // (Because sampler feedback is decided on an albedo texture,
-    // so expand the mip count of albedo onto roughness, emissive and other textures)
+    // A sampled stamp's need also goes to its related stamps, at most SAMPLER_FEEDBACK_RELATED_PER_TEX.
+    // Sampler feedback is taken on an albedo texture, and its roughness, emissive and other textures need as much.
     for (uint32_t stamp = 0; stamp < textureCount; stamp++) {
-      uint16_t* listOfRelatedStamps = &m_related[stamp * SAMPLER_FEEDBACK_RELATED_PER_TEX];
-      if (listOfRelatedStamps[0] == SAMPLER_FEEDBACK_INVALID) {
+      uint16_t* relatedStamps = &m_related[stamp * SAMPLER_FEEDBACK_RELATED_PER_TEX];
+
+      // Sums of its samples from the finest feedback level: each sum counts the samples at its level or finer
+      const uint32_t* levelSamples = &feedbackBuffer[size_t(stamp) * SAMPLER_FEEDBACK_LEVEL_COUNT];
+      uint32_t levelSums[SAMPLER_FEEDBACK_LEVEL_COUNT] = {};
+      uint32_t sampleSum = 0;
+      for (uint32_t level = 0; level < SAMPLER_FEEDBACK_LEVEL_COUNT; level++) {
+        sampleSum += levelSamples[level];
+        levelSums[level] = sampleSum;
+      }
+      if (sampleSum == 0) {
         continue;
       }
-      const auto newMipCount = m_noisyMipcount[stamp];
+      mergeLevelSums(stamp, levelSums);
 
+      // The related stamps get this stamp's own sums, not those it got from others: not transitive
       for (uint8_t i = 0; i < SAMPLER_FEEDBACK_RELATED_PER_TEX; i++) {
-        uint16_t stampOfRelated = listOfRelatedStamps[i];
-        if (stampOfRelated == SAMPLER_FEEDBACK_INVALID) {
-          break; // end of list
+        uint16_t relatedStamp = relatedStamps[i];
+        if (relatedStamp == SAMPLER_FEEDBACK_INVALID) {
+          break;
         }
-        m_noisyMipcount[stampOfRelated] = std::max(m_noisyMipcount[stampOfRelated], newMipCount);
+        mergeLevelSums(relatedStamp, levelSums);
       }
     }
 
     return textureCount;
   }
 
-#define FRAMES_TO_DETAIN 60
+  static void loadCacheLinesAhead(const std::vector<Rc<ManagedTexture>>& textures, uint32_t stamp, uint32_t textureCount) {
+    constexpr uint32_t kCacheAheadStamps = 8; // the gather is bound by CPU cache misses into scattered textures
+    const uint32_t aheadStamp = stamp + kCacheAheadStamps;
+    if (aheadStamp >= textureCount) {
+      return;
+    }
 
-  void SamplerFeedback::accumulateMipCounts(uint32_t len, uint32_t curframe, bool canReset) {
-    for (uint32_t stamp = 0; stamp < len; stamp++) {
-      FeedbackAccum& accum = m_accumulatedMipcount[stamp];
-
-      const auto new_mipcount = m_noisyMipcount[stamp];
-
-      if (new_mipcount != 0) {
-        if (new_mipcount >= accum.mipcount) {
-          accum.frame = curframe;
-          accum.mipcount = new_mipcount;
-        }
-      }
-
-      accum.avgMipcount = (float(new_mipcount) + accum.avgMipcount) * 0.5f;
-
-      if (canReset) {
-        assert(curframe >= accum.frame);
-        if (curframe - accum.frame > FRAMES_TO_DETAIN) {
-          accum.frame = curframe;
-          accum.mipcount = (uint8_t)std::clamp(accum.avgMipcount, 0.f, float(MAX_MIPS));
-        }
-      }
+    static_assert(sizeof(ManagedTexture) <= 2 * CACHE_LINE_SIZE, "the gather reads a ManagedTexture from its first two cache lines");
+    if (const char* bytes = reinterpret_cast<const char*>(textures[aheadStamp].ptr())) {
+      _mm_prefetch(bytes, _MM_HINT_T0);
+      _mm_prefetch(bytes + 64, _MM_HINT_T0);
     }
   }
 
-  void RtxTextureManager::garbageCollection(const uint32_t* gpuAccessedMips) {
+  void RtxTextureManager::updateStreaming(const uint32_t* feedbackBuffer) {
     ScopedCpuProfileZone();
 
-    const auto curframe = m_device->getCurrentFrameId();
-    const auto numFramesToKeepMaterialTextures = RtxOptions::numFramesToKeepMaterialTextures();
+    const uint32_t textureCount = m_sf.decodeLevelSums(feedbackBuffer);
 
-    uint32_t sfTextureCount = m_sf.fetchNoisyMipCounts(gpuAccessedMips);
-    m_sf.accumulateMipCounts(sfTextureCount, curframe, m_wasTextureBudgetPressure);
-    m_wasTextureBudgetPressure = false;
+    // Turning sampler feedback on or off starts the policy's records over: one mode's needs do not carry into the other
+    const bool feedbackEnabled = RtxOptions::TextureManager::samplerFeedbackEnable();
+    if (feedbackEnabled != m_streamingWithFeedback) {
+      m_streamingWithFeedback = feedbackEnabled;
+      m_streaming.m_texturesByStamp.clear();
+    }
 
+    const uint32_t frameId = m_device->getCurrentFrameId();
     
-    static auto prioritylist = std::vector<ManagedTexture*>{};
-    static auto checkonlyframes = std::vector<ManagedTexture*>{};
+    m_streaming.m_texturesByStamp.resize(textureCount);
     {
-      prioritylist.clear();
-      checkonlyframes.clear();
-      auto ls = std::unique_lock{ m_sf.m_idToTexture_mutex };
-      for (const auto& tex : m_sf.m_idToTexture) {
-        assert(tex != nullptr);
-        if (tex != nullptr && tex->m_canDemote) {
-          if (tex->m_refCount > 0 && tex->m_samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID) {
-            prioritylist.push_back(tex.ptr());
-          } else {
-            checkonlyframes.push_back(tex.ptr());
-          }
+      auto lock = std::unique_lock{ m_sf.m_idToTexture_mutex };
+      for (uint32_t stamp = 0; stamp < textureCount; stamp++) {
+        loadCacheLinesAhead(m_sf.m_idToTexture, stamp, textureCount);
+        ManagedTexture* texture = m_sf.m_idToTexture[stamp].ptr();
+        const AssetData* asset = texture ? texture->m_assetData.ptr() : nullptr;
+        TexStreamTexture& record = m_streaming.m_texturesByStamp[stamp];
+        // A new or reloaded asset starts a fresh record
+        if (record.asset != asset) {
+          record = asset ? describeAsset(*texture) : TexStreamTexture {};
+        }
+        if (asset) {
+          describeFrame(record, *texture, &m_sf.m_levelSums[stamp * SAMPLER_FEEDBACK_LEVEL_COUNT],
+                        feedbackEnabled, frameId);
         }
       }
     }
 
+    const uint64_t textureBudgetBytes = calcTextureMemoryBudget_Megabytes(m_device) * Megabytes;
+    // The policy counts its windows in the global time: it follows a fixed or frozen frame time when one is set
+    m_streaming.update(textureBudgetBytes, resolutionCap(), GlobalTime::get().absoluteTimeSeconds());
 
-    // Non-SF textures (sky, terrain, etc.): keep at full mips while active in the scene,
-    // evict once the scene clears (m_refCount > 0 reset in clear()).
-    for (ManagedTexture* tex : checkonlyframes) {
-      assert(tex && tex->m_canDemote);
-      // Upstream keeps a texture resident for as long as a live instance
-      // references it (m_refCount, maintained by SceneManager's surface
-      // material retain/release). The age window is kept as a second reason to
-      // hold mips so a texture drawn this frame is never demoted before its
-      // owning instance has registered the retain.
-      const bool referenced = tex->m_refCount > 0;
-      const bool recentlyUsed = (tex->m_frameLastUsed != UINT32_MAX)
-                                && (curframe - tex->m_frameLastUsed <= numFramesToKeepMaterialTextures);
-      const bool keep = referenced || recentlyUsed;
-
-      // NV-DXVK [TexDemote] reason=age. THE TRANSITION, NOT THE STATE.
-      //
-      // This runs every pass, so logging whenever `keep` is false would print
-      // the same already-demoted texture forever. What is wanted is the frame a
-      // texture actually LOSES its mips, because that is the frame an object
-      // turns untextured on screen.
-      //
-      // WHY THIS SITE MATTERS. m_frameLastUsed is stamped in exactly one place
-      // -- addTexture, on the draw path -- so the age window alone demoted a
-      // texture purely for not having been DRAWN recently, which made held
-      // (resident but undrawn) instances turn untextured. The refcount above now
-      // covers those; this log fires only when neither reason holds. reason=
-      // separates this from the budget-driven demote.
-      if (!keep && tex->m_requestedMips.load() > 0) {
-        Logger::warn(str::format(
-          "[TexDemote] f=", curframe,
-          " reason=age",
-          " key=0x", std::hex, static_cast<uint64_t>(tex->m_uniqueKey), std::dec,
-          " lastUsed=", tex->m_frameLastUsed,
-          " age=", (tex->m_frameLastUsed == UINT32_MAX
-                    ? 0u : (curframe - tex->m_frameLastUsed)),
-          " window=", numFramesToKeepMaterialTextures,
-          " hadMips=", static_cast<uint32_t>(tex->m_requestedMips.load())));
-      }
-
-      tex->requestMips(keep ? MAX_MIPS : 0);
-      scheduleTextureLoad(tex, true);
-    }
-
-    
-    // For sampler-feedback textures, make a list, so that the low priority textures are at the end.
-    // If full list doesn't fit into the budget, demote the low priority ones.
+    // NV-DXVK: the policy above decides what to cut to fit the budget. This fork overrides it for
+    // every texture that is still wanted, and lets it decide only for the rest.
     {
-      auto l_sort = [curframe, this](const ManagedTexture* a, const ManagedTexture* b) {
-        assert(a && b);
-        float weightA = calcResolutionAndHistoryWeightForTexture(m_sf.m_accumulatedMipcount[a->m_samplerFeedbackStamp], curframe);
-        float weightB = calcResolutionAndHistoryWeightForTexture(m_sf.m_accumulatedMipcount[b->m_samplerFeedbackStamp], curframe);
+      const auto numFramesToKeepMaterialTextures = RtxOptions::numFramesToKeepMaterialTextures();
+      size_t   usedBytes = 0;
+      uint32_t sampledCount = 0;    // kept at full mips, with a sample last frame ([Perf.TexBudget] prio=)
+      uint32_t unsampledCount = 0;  // the other demotable ones (checkonly=)
 
-        if (std::abs(weightA - weightB) < 0.00001f) {
-          return (a->m_samplerFeedbackStamp < b->m_samplerFeedbackStamp); // stable fallback, if too similar
+      for (TexStreamTexture& record : m_streaming.m_texturesByStamp) {
+        if (record.asset == nullptr || !record.canDemote) {
+          continue;
         }
-        return weightA > weightB;
-      };
-      std::sort(prioritylist.begin(), prioritylist.end(), l_sort);
-    }
-    {
-      const size_t budgetBytes = calcTextureMemoryBudgetBytes(m_device);
-      size_t       usedBytes   = 0;
-      for (ManagedTexture* tex : prioritylist) {
-        assert(tex && tex->m_canDemote && tex->m_samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID);
-        // NV-DXVK: BSP-wall-flatness investigation. Forcing every texture
-        // to its full mip pyramid regardless of sampler-feedback priority
-        // or memory budget. Demoted textures (only the smallest mip
-        // resident) are why Remix's bindless reports 256²×9 mips for a
-        // BSP wall albedo while Nsight on the underlying D3D11 resource
-        // shows 512²×10 — the top mip got streamed out and our RT path
-        // sampled the placeholder, guaranteeing flat walls regardless of
-        // gradient correctness. If memory pressure is a real concern,
-        // restore the demotion path with proper sampler-feedback tuning.
-        const uint32_t fullMipCount = tex->m_assetData->info().mipLevels;
-        size_t byteSize = calcSizeForAsset(*tex->m_assetData, 0u, fullMipCount);
-        usedBytes += byteSize;
-        tex->requestMips(fullMipCount);
-        scheduleTextureLoad(tex, true);
-      }
-      assert(usedBytes <= budgetBytes);
+        const ManagedTexture* tex = record.managedTexture;
 
-      // for debug report
-      g_streamedTextures_budgetBytes = budgetBytes;
-      g_streamedTextures_usedBytes   = usedBytes;
+        // Upstream keeps a texture resident for as long as a live instance
+        // references it (m_refCount, maintained by SceneManager's surface
+        // material retain/release). The age window is kept as a second reason to
+        // hold mips so a texture drawn this frame is never demoted before its
+        // owning instance has registered the retain.
+        const bool referenced = record.inScene;
+        const bool recentlyUsed = (tex->m_frameLastUsed != UINT32_MAX)
+                                  && (frameId - tex->m_frameLastUsed <= numFramesToKeepMaterialTextures);
+        const bool keep = referenced || recentlyUsed;
+
+        if (keep) {
+          // NV-DXVK: BSP-wall-flatness investigation. Forcing every texture
+          // to its full mip pyramid regardless of sampler-feedback priority
+          // or memory budget. Demoted textures (only the smallest mip
+          // resident) are why Remix's bindless reports 256²×9 mips for a
+          // BSP wall albedo while Nsight on the underlying D3D11 resource
+          // shows 512²×10 — the top mip got streamed out and our RT path
+          // sampled the placeholder, guaranteeing flat walls regardless of
+          // gradient correctness. If memory pressure is a real concern,
+          // remove this override: the policy then demotes by sampled need.
+          record.requestedMips = record.mipLevels;
+          usedBytes += record.bytesForMips[record.mipLevels];
+        }
+        ++(keep && record.sampledNeedMips != 0 ? sampledCount : unsampledCount);
+
+        // NV-DXVK [TexDemote]. THE TRANSITION, NOT THE STATE.
+        //
+        // This runs every pass, so logging whenever `keep` is false would print
+        // the same already-demoted texture forever. What is wanted is the frame a
+        // texture actually LOSES its mips, because that is the frame an object
+        // turns untextured on screen.
+        //
+        // WHY THIS SITE MATTERS. m_frameLastUsed is stamped in exactly one place
+        // -- addTexture, on the draw path -- so the age window alone demoted a
+        // texture purely for not having been DRAWN recently, which made held
+        // (resident but undrawn) instances turn untextured. The refcount above now
+        // covers those; reason=age is a cut where neither reason holds.
+        //
+        // reason=budget is the OTHER way a texture loses its mips, and it wants the
+        // opposite response: it is a cut of a texture that is still wanted, because
+        // VRAM is over budget, so no amount of keeping an object's frame stamp fresh
+        // would prevent it. An untextured object caused by budget pressure is not a
+        // residency bug at all. It cannot fire while the override above is in place.
+        if (record.uploadedOrQueuedMips > 1 && record.requestedMips < record.uploadedOrQueuedMips
+            && record.requestedMips <= 1) {
+          Logger::warn(str::format(
+            "[TexDemote] f=", frameId,
+            " reason=", keep ? "budget" : "age",
+            " key=0x", std::hex, static_cast<uint64_t>(tex->m_uniqueKey), std::dec,
+            " lastUsed=", tex->m_frameLastUsed,
+            " age=", (tex->m_frameLastUsed == UINT32_MAX
+                      ? 0u : (frameId - tex->m_frameLastUsed)),
+            " window=", numFramesToKeepMaterialTextures,
+            " hadMips=", static_cast<uint32_t>(record.uploadedOrQueuedMips),
+            " freedBytes=", record.bytesForMips[std::min(record.uploadedOrQueuedMips, record.mipLevels)]
+                              - record.bytesForMips[std::min(record.requestedMips, record.mipLevels)]));
+        }
+      }
 
       // NV-DXVK [perf]: raw texture-budget readout for the forced-full-mip loop
-      // above. The assert on the line above is the only thing that ever checked
-      // demand against budget, and NDEBUG compiles it out -- so in the Release
-      // build this loop can overcommit VRAM silently and nothing reports it.
+      // above. It can overcommit VRAM, and nothing else would report that.
       //
-      // 'demand' is what this loop just requested (every priority texture at its
+      // 'demand' is what this loop just requested (every wanted texture at its
       // full pyramid, budget ignored); 'resident' is what material textures
-      // actually occupy in device-local heaps right now. resident > budget is
-      // the state that makes manageBudgetWithPriority demote textures that this
-      // loop re-requests in full on the very next frame -- a streaming
-      // oscillation that costs upload bandwidth every frame without ever
-      // converging. demand > budget predicts that state before it happens.
+      // actually occupy in device-local heaps right now. demand > budget
+      // predicts resident > budget before it happens.
       //
       // fid%10==5 matches the other [Perf.*] splits so the lines read together.
-      if (curframe % 10 == 5) {
+      if (frameId % 10 == 5) {
         const size_t residentBytes = calcCurrentTextureUsageBytes(m_device);
 
         // sfCount is m_idToTexture_count, which is what copySamplerFeedbackToHost
-        // multiplies by 4 to get bytesToCopy -- and the copy is guarded by
+        // turns into bytesToCopy -- and the copy is guarded by
         // 'bytesToCopy != 0'. It is logged here because prio/checkonly CANNOT
         // stand in for it: both of those are filtered by m_canDemote, so
         // prio=0 checkonly=0 is equally consistent with an empty list (copy
@@ -1517,72 +1642,26 @@ namespace dxvk {
         const uint32_t sfCount = m_sf.m_idToTexture_count.load();
 
         Logger::warn(str::format(
-          "[Perf.TexBudget] frame=", curframe,
-          " sfCount=", sfCount, " copyBytes=", sfCount * sizeof(uint32_t),
-          " prio=", prioritylist.size(), " checkonly=", checkonlyframes.size(),
-          " | budgetMB=", budgetBytes / Megabytes,
+          "[Perf.TexBudget] frame=", frameId,
+          " sfCount=", sfCount, " copyBytes=", sfCount * SAMPLER_FEEDBACK_LEVEL_COUNT * sizeof(uint32_t),
+          " prio=", sampledCount, " checkonly=", unsampledCount,
+          " | budgetMB=", textureBudgetBytes / Megabytes,
           " demandMB=", usedBytes / Megabytes,
           " residentMB=", residentBytes / Megabytes,
-          " | demandOver=", (usedBytes > budgetBytes ? 1 : 0),
-          " residentOver=", (residentBytes > budgetBytes ? 1 : 0)));
+          " | demandOver=", (usedBytes > textureBudgetBytes ? 1 : 0),
+          " residentOver=", (residentBytes > textureBudgetBytes ? 1 : 0)));
       }
     }
-  }
 
-  void RtxTextureManager::manageBudgetWithPriority() {
-    ScopedCpuProfileZone();
-    
-    const size_t budgetBytes = calcTextureMemoryBudgetBytes(m_device);
-    size_t currentUsage = calcCurrentTextureUsageBytes(m_device);
-    
-    if (currentUsage <= budgetBytes) {
-      return;  // Already under budget
-    }
-    
-    auto demoteTexture = [&](ManagedTexture* tex) {
-      const uint32_t allmipcount = tex->m_assetData->info().mipLevels;
-      const uint32_t currentMips = tex->m_requestedMips.load();
-      
-      if (currentMips > 0) {
-        const size_t oldSize = calcSizeForAsset(*tex->m_assetData, allmipcount - currentMips, allmipcount);
-        // NV-DXVK [TexDemote] reason=budget. The OTHER way a texture loses its
-        // mips, and it wants the opposite response from reason=age: this one
-        // fires because VRAM is over budget, so no amount of keeping an object's
-        // frame stamp fresh would prevent it. Distinguishing the two is the
-        // whole point of logging both -- an untextured object caused by budget
-        // pressure is not a residency bug at all.
-        Logger::warn(str::format(
-          "[TexDemote] f=", m_device->getCurrentFrameId(),
-          " reason=budget",
-          " key=0x", std::hex, static_cast<uint64_t>(tex->m_uniqueKey), std::dec,
-          " lastUsed=", tex->m_frameLastUsed,
-          " hadMips=", currentMips,
-          " freedBytes=", static_cast<uint64_t>(oldSize)));
-        tex->requestMips(0);
-        scheduleTextureLoad(tex, false);
-        currentUsage -= oldSize;
-        m_wasTextureBudgetPressure = true;
-      }
-    };
-    
-    // Demote active scene textures (m_refCount > 0) to free budget.
-    // Skip newly loaded textures (m_refCount > 0 == false) since they haven't been
-    // registered yet and are needed for the incoming scene.
-    {
-      auto ls = std::unique_lock{ m_sf.m_idToTexture_mutex };
-      for (const auto& tex : m_sf.m_idToTexture) {
-        if (currentUsage <= budgetBytes) {
-          break;
-        }
-        if (tex != nullptr && tex->m_canDemote && tex->m_refCount > 0) {
-          demoteTexture(tex.ptr());
-        }
+    for (const TexStreamTexture& record : m_streaming.m_texturesByStamp) {
+      if (requestNotUploadedOrQueued(record)) {
+        record.managedTexture->requestMips(record.requestedMips);
+        scheduleTextureLoad(record.managedTexture, true);
       }
     }
     
-    // Update debug stats
-    g_streamedTextures_budgetBytes = budgetBytes;
-    g_streamedTextures_usedBytes = currentUsage;
+    g_streamedTextures_budgetBytes = m_streaming.m_frameBudgetBytes;
+    g_streamedTextures_usedBytes   = m_streaming.m_vramDuringLoadsBytes;
   }
 
   XXH64_hash_t RtxTextureManager::getUniqueKey() {
@@ -1636,6 +1715,12 @@ namespace dxvk {
     return false;
   }
 
+  bool RtxTextureManager::isFormatSupported(const DxvkAdapter& adapter, VkFormat format) {
+    const VkFormatProperties properties = adapter.formatProperties(format);
+    return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
+           (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+  }
+
   Rc<ManagedTexture> RtxTextureManager::preloadTextureAsset(const Rc<AssetData>& assetData,
                                                             ColorSpace colorSpace,
                                                             bool forceLoad) {
@@ -1658,10 +1743,7 @@ namespace dxvk {
     }
 
     {
-      VkFormatProperties properties = m_device->adapter()->formatProperties(assetData->info().format);
-
-      if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
-          !(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
+      if (!isFormatSupported(*m_device->adapter(), assetData->info().format)) {
         std::ostringstream formatStr;
         formatStr << assetData->info().format;
 
@@ -1688,6 +1770,10 @@ namespace dxvk {
       scheduleTextureLoad(texture, false);
     }
 
+    if (texture->m_state == ManagedTexture::State::kFailed) {
+      return {};
+    }
+
     {
       auto ls = std::unique_lock{ m_sf.m_idToTexture_mutex };
 
@@ -1709,6 +1795,21 @@ namespace dxvk {
     }
   }
 
+  // Texture budget limit for a GPU memory size.
+  // The rest is for other applications, Remix's other resources at up to 4K output, and a margin.
+  static size_t calcTextureMemoryLimit_Megabytes(VkDeviceSize gpuMemoryMib) {
+    // A row covers GPUs up to its size, plus 512 MiB for sizes between the rows.
+    constexpr struct { VkDeviceSize gpuMemoryGib; size_t limitMib; } Limits[] = {
+      { 6, 512 }, { 8, 1024 }, { 10, 2048 }, { 12, 3072 }, { 16, 4096 }, { 24, 6144 },
+    };
+    for (const auto& limit : Limits) {
+      if (gpuMemoryMib <= limit.gpuMemoryGib * MiBPerGiB + 512) {
+        return limit.limitMib;
+      }
+    }
+    return size_t(gpuMemoryMib / 4);
+  }
+
   static size_t calcTextureMemoryBudget_Megabytes(DxvkDevice* device) {
     constexpr int MinBudgetMib = 32;
 
@@ -1719,6 +1820,7 @@ namespace dxvk {
 
     // How much VRAM is free to use
     VkDeviceSize availableMemorySizeMib = 0;
+    VkDeviceSize gpuMemoryMib = 0; // the largest device-local heap: a BAR heap is smaller
     const VkPhysicalDeviceMemoryProperties memory = device->adapter()->memoryProperties();
     const DxvkAdapterMemoryInfo memHeapInfo = device->adapter()->getMemoryHeapInfo();
     for (uint32_t i = 0; i < memory.memoryHeapCount; i++) {
@@ -1726,6 +1828,7 @@ namespace dxvk {
       if (!isDeviceLocal) {
         continue;
       }
+      gpuMemoryMib = std::max(gpuMemoryMib, memory.memoryHeaps[i].size >> 20);
 
       VkDeviceSize remixFreeMemMib =
         (device->getMemoryStats(i).totalAllocated() >> 20) -
@@ -1764,6 +1867,10 @@ namespace dxvk {
 
 
     float percentage = std::clamp(RtxOptions::TextureManager::budgetPercentageOfAvailableVram(), 0, 100) / 100.f;
-    return std::max(size_t(wholeTextureBudgetMib * percentage), size_t(MinBudgetMib));
+    size_t budgetMib = size_t(wholeTextureBudgetMib * percentage);
+    if (RtxOptions::TextureManager::limitBudgetByGpuMemory()) {
+      budgetMib = std::min(budgetMib, calcTextureMemoryLimit_Megabytes(gpuMemoryMib));
+    }
+    return std::max(budgetMib, size_t(MinBudgetMib));
   }
 }

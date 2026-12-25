@@ -21,7 +21,9 @@
 */
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -96,6 +98,21 @@ struct SpatialKeyHint {
 
   bool isUsable() const { return hash != 0 && matrix != nullptr; }
 };
+
+// Selects how much of an instance RtInstance::asJson writes.
+// Each level includes the members of the levels below it.
+enum class InstanceDetailLevel : uint32_t {
+  // Identifies the instance: its ids, original hashes, replacement, and whether it is hidden or traced.
+  Summary = 0,
+  // Adds what a consumer outside the renderer can act on, such as transforms, geometry and cameras.
+  Standard,
+  // Adds the renderer's own bookkeeping, such as TLAS instance fields and bindless slots.
+  Full,
+
+  Count
+};
+
+struct AssetReplacer;
 
 // RtInstance defines a SceneObjects placement/parameterization within the current scene.
 class RtInstance {
@@ -226,6 +243,10 @@ public:
   void markAsUnlinkedFromBlasEntryForGarbageCollection() const;
   void markAsInsideFrustum() const;
   void markAsOutsideFrustum() const;
+  // Records that AccelManager submitted billboards of this instance to the ray-traced scene this frame.
+  // Rays can then hit the instance even when its geometric mask is 0.
+  // setFrameLastUpdated clears it on the next frame.
+  void markTracedThroughBillboards() const { m_isTracedThroughBillboards = true; }
   // Returns true if a new camera type was registered
   bool registerCamera(CameraType::Enum cameraType, uint32_t frameIndex);
   bool isCameraRegistered(CameraType::Enum cameraType) const;
@@ -303,6 +324,19 @@ public:
   void setPreviousSurfaceIndex(uint32_t surfaceIndex) {
     m_previousSurfaceIndex = surfaceIndex;
   }
+  // Reassign ONLY the previous-frame temporal state (motion-vector previous transform and
+  // previous surface index) without disturbing the current transform, geometry, or BLAS.
+  void reassignPreviousFrameState(const Matrix4& prevObjectToWorld, uint32_t previousSurfaceIndex) {
+    surface.prevObjectToWorld = prevObjectToWorld;
+    m_previousSurfaceIndex = previousSurfaceIndex;
+    // A corrected (non-identity) previous transform means the instance is actually moving,
+    // so ensure motion vectors are computed. This only ever relaxes isStatic (never forces
+    // static), so it cannot suppress needed motion vectors.
+    if (memcmp(surface.prevObjectToWorld.data, surface.objectToWorld.data, sizeof(Matrix4)) != 0 && m_materialType != MaterialDataType::RayPortal) {
+      // Ray portals are deliberately forced static by updateInstance() regardless of motion
+      surface.isStatic = false;
+    }
+  }
   uint32_t getPreviousSurfaceIndex() const {
     return m_previousSurfaceIndex;
   }
@@ -366,7 +400,13 @@ uint32_t getFirstBillboardIndex() const { return m_firstBillboard; }
   // mutable accessor above. Same member, no mutation.
   const PrimInstanceOwner& getPrimInstanceOwner() const { return m_primInstanceOwner; }
   
-  void printDebugInfo() const;
+  // Returns whether the instance is in the ray-traced scene, so primary rays can hit it.
+  bool isTraced() const;
+  // Returns the instance as a JSON object, which printDebugInfo and the visible-set dump share.
+  // Leaves out the replacement members when pReplacer is null.
+  std::string asJson(InstanceDetailLevel detail, AssetReplacer* pReplacer, int indentLevel) const;
+  // Prints the instance at a detail level, then the BLAS, draw call and surface the instance uses.
+  void printDebugInfo(AssetReplacer* pReplacer = nullptr, InstanceDetailLevel detail = InstanceDetailLevel::Standard) const;
 
 private:
 
@@ -504,6 +544,7 @@ private:
   bool m_isAnimated = false;
 
   mutable bool m_isMarkedForGC = false;
+  mutable bool m_isTracedThroughBillboards = false;
 
   bool m_isHidden = false;
   bool m_isPlayerModel = false;
@@ -518,6 +559,13 @@ private:
   BlasEntry* m_linkedBlas = nullptr;
   XXH64_hash_t m_materialHash = kEmptyHash;
   XXH64_hash_t m_materialDataHash = kEmptyHash;
+
+  // These hold the original mesh hash, replacement index and mesh replacements drawn for renderer-created clones,
+  // which have no ReplacementInstance.
+  XXH64_hash_t m_originalMeshHash = kEmptyHash;
+  uint32_t m_originalReplacementIndex = ReplacementInstance::kInvalidReplacementIndex;
+  std::shared_ptr<const ReplacementBucket> m_originalMeshReplacements;
+
   XXH64_hash_t m_texcoordHash = kEmptyHash;
   XXH64_hash_t m_indexHash = kEmptyHash;
   // NV-DXVK [perf] handoff v5 sec 4c: ONE digest covering every input that BOTH
@@ -802,6 +850,12 @@ public:
   // Creates view model instances and their virtual counterparts
   void createViewModelInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
 
+  const std::array<Matrix3, 2>& getEyeShadingToWorld() const { return m_eyeShadingToWorld; }
+  const std::array<Matrix3, 2>& getEyeWorldToShading() const { return m_eyeWorldToShading; }
+  float getViewModelDistanceScale() const { return m_viewModelDistanceScale; }
+  const Matrix3& getViewModelToWorld() const { return m_viewModelToWorld; }
+  const Matrix3& getWorldToViewModel() const { return m_worldToViewModel; }
+
   void createPlayerModelVirtualInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
 
   void findPortalForVirtualInstances(const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
@@ -872,6 +926,8 @@ public:
     std::vector<RtInstance*>& out_instances);
 
 private:
+  friend struct InstanceManagerTestAccess;
+
   // NV-DXVK [fanout split]: the per-prop overrides that turn one element of a
   // fanout batch into an ordinary, independently-identified scene object. When a
   // FanoutSplit* is non-null every place that would otherwise read the draw
@@ -1185,6 +1241,15 @@ private:
   uint64_t m_sceneGeneration = 0;
   std::vector<RtInstance*> m_viewModelCandidates;
   uint32_t m_viewModelCandidatesFrameId = kInvalidFrameIndex;
+  // Shared per-frame corrective transforms for viewmodel and portal cases
+  std::array<Matrix3, 2> m_eyeShadingToWorld;
+  std::array<Matrix3, 2> m_eyeWorldToShading;
+  bool m_hasViewModelEyeCorrection = false;
+  // Mean linear scale of this frame's view-model perspective correction (1 without one).
+  float m_viewModelDistanceScale = 1.0f;
+  // The linear part of this frame's view-model perspective correction and its inverse (identity without one).
+  Matrix3 m_viewModelToWorld;
+  Matrix3 m_worldToViewModel;
   std::vector<RtInstance*> m_playerModelInstances;
   uint32_t m_playerModelInstancesFrameId = kInvalidFrameIndex;
   std::vector<IntersectionBillboard> m_billboards;
@@ -1213,6 +1278,10 @@ private:
   // dying instance.  Called from garbageCollection() before the instance
   // is deleted to prevent dangling pointers.
   void erasePersistentMapEntries(RtInstance* dying);
+
+  // Removes a dying instance from the per-frame candidate lists.
+  // GC runs after draw calls register candidates and before the lists are consumed.
+  void eraseFrameListEntries(RtInstance* dying);
 
 #ifndef NDEBUG
   std::deque<void*> m_destroyedInstanceQuarantine;
@@ -1298,6 +1367,11 @@ private:
     uint32_t texcoordBufferIndex = kSurfaceInvalidBufferIndex;
     uint32_t texcoordOffset = 0;
     uint32_t texcoordStride = 0;
+    uint32_t texcoordBoundsBufferIndex = kSurfaceInvalidBufferIndex;
+    uint32_t texcoordBoundsOffset = 0;
+    uint32_t texcoordBoundsStride = 0;
+    uint16_t particlePickingBufferIndex = uint16_t(kSurfaceInvalidBufferIndex);
+    uint16_t particlePickingPrimitivesPerParticle = 0;
     uint32_t indexBufferIndex = kSurfaceInvalidBufferIndex;
     uint32_t indexStride = 0;
     RtSurface::TexcoordEncoding texcoordEncoding = RtSurface::TexcoordEncoding::Float;
@@ -1311,6 +1385,13 @@ private:
 
   struct DrawScopedState {
     RtSurface::AlphaState alphaState {};
+    // How rtx.enableAlphaBlendDissolve converts this draw; an input to alphaState.
+    AlphaBlendDissolve alphaBlendDissolve = AlphaBlendDissolve::None;
+    // The render material's texture scale/offset/rotation composed onto the
+    // captured mapping, and its scroll speed. Read by the fast path as well, so
+    // both paths write the same transform.
+    Matrix4 textureTransform;
+    Vector2 textureScrollSpeed = Vector2(0.f);
     // Digest of every draw-scoped instance-state key input, or kEmptyHash when
     // keyEligible is false.
     XXH64_hash_t stateKey = kEmptyHash;
@@ -1376,7 +1457,8 @@ private:
 
   void removeInstance(RtInstance* instance);
 
-  static RtSurface::AlphaState calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData);
+  static RtSurface::AlphaState calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData,
+                                                   AlphaBlendDissolve alphaBlendDissolve);
 
   // Modifies an instance given active developer options. Returns true if the instance was modified
   bool applyDeveloperOptions(RtInstance& currentInstance, const DrawCallState& drawCall);

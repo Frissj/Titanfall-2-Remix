@@ -48,6 +48,14 @@ struct LightRange {
   uint32_t count;
 };
 
+// GPU layout of a single light identity table entry. Matches StructuredBuffer<uint2>
+// lightIdentities in the shaders: .x = runtime-stable light identity,
+// .y = current light-buffer index.
+struct LightIdentityGpuEntry {
+  uint32_t identity;
+  uint32_t index;
+};
+
 struct LightManager : public CommonDeviceObject {
 public:
   enum class FallbackLightMode : int {
@@ -76,8 +84,9 @@ public:
   const Rc<DxvkBuffer> getLightBuffer() const { return m_lightBuffer; }
   const Rc<DxvkBuffer> getPreviousLightBuffer() const { return m_previousLightBuffer.ptr() ? m_previousLightBuffer : m_lightBuffer; }
   const Rc<DxvkBuffer> getLightMappingBuffer() const { return m_lightMappingBuffer; }
+  const Rc<DxvkBuffer> getLightIdentityBuffer() const { return m_lightIdentityBuffer; }
+  bool isLightIdentityTableBuilt() const { return !m_lightIdentityData.empty(); }
   const uint32_t getActiveCount() const { return m_currentActiveLightCount; }
-  const DomeLightArgs& getDomeLightArgs();
 
   void clear();
   void clearFromUIThread();
@@ -101,6 +110,7 @@ public:
   void addExternalDomeLight(remixapi_LightHandle handle, const DomeLight& domeLight);
   void removeExternalLight(remixapi_LightHandle handle);
   void addExternalLightInstance(remixapi_LightHandle enabledLight);
+  const DomeLight* getExternalDomeLight(remixapi_LightHandle handle) const;
 
   // NV-DXVK [EngineSun]: set (or clear) the atmosphere-sun-as-RTXDI-Distant-light for this
   // frame. propagationDir is the direction the light travels (sun -> scene; i.e. -towardSun),
@@ -162,6 +172,8 @@ private:
   // order to be deterministic in tests.
   std::unordered_map<uint64_t, RtLight> m_externallyTrackedLights;
   uint64_t m_nextExternallyTrackedLightId = 0;
+  uint64_t m_nextLightIdentity = 1;
+  bool m_sparseRenderingEnabledLastUpdate = false;
   // Note: A fallback light tracked seperately and handled specially to not be mixed up with
   // lights provided from the application.
   std::optional<RtLight> m_fallbackLight{};
@@ -173,14 +185,15 @@ private:
   // from rtx_context after the atmosphere args are computed; injected like m_fallbackLight.
   std::optional<RtLight> m_engineSunLight{};
   std::unordered_map<remixapi_LightHandle, RtLight> m_externalLights;
+  // Keeps lights removed since the last light buffer update, so a light created again keeps its RTXDI history.
+  std::unordered_map<remixapi_LightHandle, RtLight> m_removedExternalLights;
   std::unordered_map<remixapi_LightHandle, DomeLight> m_externalDomeLights;
   std::unordered_set<remixapi_LightHandle> m_externalActiveLightList;
-  remixapi_LightHandle m_externalActiveDomeLight = nullptr;
-  DomeLightArgs m_gpuDomeLightArgs;
 
   Rc<DxvkBuffer> m_lightBuffer;
   Rc<DxvkBuffer> m_previousLightBuffer;
   Rc<DxvkBuffer> m_lightMappingBuffer;
+  Rc<DxvkBuffer> m_lightIdentityBuffer;
 
   uint32_t m_currentActiveLightCount = 0;
   std::array<LightRange, lightTypeCount> m_lightTypeRanges;
@@ -191,12 +204,11 @@ private:
   std::vector<RtLight*> m_linearizedLights{};
   std::vector<unsigned char> m_lightsGPUData{};
   std::vector<uint16_t> m_lightMappingData{};
+  std::vector<LightIdentityGpuEntry> m_lightIdentityData{};
 
   // Mutex to prevent the debugging UI from accessing the light data after it's been deleted.
   mutable std::mutex m_lightUIMutex;
   std::unique_lock<std::mutex> m_lightDebugUILock = std::unique_lock<std::mutex>(m_lightUIMutex, std::defer_lock);
-
-  bool getActiveDomeLight(DomeLight& lightOut);
 
   void garbageCollectionInternal();
 
@@ -205,6 +217,7 @@ private:
   //  Returns 0~1 if similar, higher is more similar
   static float isSimilar(const RtLight& a, const RtLight& b, float distanceThreshold);
   static void updateLight(const RtLight& in, RtLight& out);
+  uint32_t allocateLightIdentity();
 
   RTX_OPTION("rtx", bool, suppressLightKeeping, false, 
              "If true, Remix doesn't keep game's original light sources for many frames. "
@@ -231,6 +244,8 @@ private:
   }
   RTX_OPTION_ARGS("rtx", FallbackLightType, fallbackLightType, FallbackLightType::Distant, "The light type to use for the fallback light. Determines which other fallback light options are used.", args.onChangeCallback = &fallbackLightOnChange);
   RTX_OPTION_ARGS("rtx", Vector3, fallbackLightRadiance, Vector3(1.6f, 1.8f, 2.0f), "The radiance to use for the fallback light (used across all light types).", args.minValue = Vector3(0.0f, 0.0f, 0.0f), args.onChangeCallback = &fallbackLightOnChange);
+  RTX_OPTION_ARGS("rtx", float, fallbackLightVolumetricRadianceScale, 1.0f, "The volumetric radiance scale to use for the fallback light (used across all light types). Scales the fallback light's contribution to volumetric lighting only, leaving its surface lighting unchanged. Set to 0 to remove the fallback light from volumetric lighting entirely.",
+                  args.onChangeCallback = &fallbackLightOnChange, args.minValue = 0.0f, args.maxValue = FLOAT16_MAX);
   RTX_OPTION_ARGS("rtx", Vector3, fallbackLightDirection, Vector3(-0.2f, -1.0f, 0.4f), "The direction to use for the fallback light (used only for Distant light types)", args.onChangeCallback = &fallbackLightOnChange);
   RTX_OPTION_ARGS("rtx", float, fallbackLightAngle, 5.0f, "The angular size in degrees to use for the fallback light (used only for Distant light types). Should only be within the range [0, 180].",
                   args.onChangeCallback = &fallbackLightOnChange, args.minValue = 0.0f);

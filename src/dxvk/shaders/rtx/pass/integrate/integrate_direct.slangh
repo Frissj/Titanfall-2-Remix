@@ -42,9 +42,11 @@
 // Deserialize the Ray Interaction, Surface Interaction, and Surface Material Interaction
 void deserializeInteractions(
   ivec2 pixelCoordinate,
+  ivec2 compactedCoordinate,
   GeometryFlags geometryFlags,
   out MinimalRayInteraction minimalRayInteraction,
   out MinimalSurfaceInteraction minimalSurfaceInteraction,
+  out uint32_t packedGeometryTBN,
   out PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction)
 {
   // Re-derive the original primary ray direction
@@ -53,80 +55,71 @@ void deserializeInteractions(
   if (geometryFlags.primarySelectedIntegrationSurface)
   {
     minimalRayInteraction = minimalRayInteractionReadFromGBuffer(
-      primaryRay, pixelCoordinate, PrimaryViewDirection, PrimaryConeRadius);
+      primaryRay, compactedCoordinate, PrimaryViewDirection, PrimaryConeRadius);
 
-    minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBufferWithError(
-      pixelCoordinate, PrimaryWorldPositionWorldTriangleNormal, PrimaryPositionError);
+    minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBufferWithErrorDeferTangents(
+      compactedCoordinate, PrimaryWorldPositionWorldTriangleNormal, PrimaryPositionError, packedGeometryTBN);
 
     polymorphicSurfaceMaterialInteraction = polymorphicSurfaceMaterialInteractionReadFromGBuffer(
-      pixelCoordinate, PrimaryWorldShadingNormal, PrimaryPerceptualRoughness, PrimaryAlbedo, PrimaryBaseReflectivity,
+      pixelCoordinate, compactedCoordinate, pixelCoordinate,
+      PrimaryWorldShadingNormal, PrimaryPerceptualRoughness, PrimaryAlbedo, PrimaryBaseReflectivity,
       SharedMaterialData0, SharedMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, SharedSubsurfaceDiffusionProfileData);
   }
   else
   {
     minimalRayInteraction = minimalRayInteractionReadFromGBuffer(
-      primaryRay, pixelCoordinate, SecondaryViewDirection, SecondaryConeRadius);
+      primaryRay, compactedCoordinate, SecondaryViewDirection, SecondaryConeRadius);
 
-    minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBufferWithError(
-      pixelCoordinate, aliasedData0.SecondaryWorldPositionWorldTriangleNormal, aliasedData2.SecondaryPositionError);
+    minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBufferWithErrorDeferTangents(
+      compactedCoordinate, aliasedData0.SecondaryWorldPositionWorldTriangleNormal, aliasedData2.SecondaryPositionError, packedGeometryTBN);
 
     polymorphicSurfaceMaterialInteraction = polymorphicSurfaceMaterialInteractionReadFromGBuffer(
-      pixelCoordinate, SecondaryWorldShadingNormal, aliasedData1.SecondaryPerceptualRoughness, SecondaryAlbedo, SecondaryBaseReflectivity,
+      pixelCoordinate, compactedCoordinate, compactedCoordinate,
+      SecondaryWorldShadingNormal, aliasedData1.SecondaryPerceptualRoughness, SecondaryAlbedo, SecondaryBaseReflectivity,
       SharedMaterialData0, SharedMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, SharedSubsurfaceDiffusionProfileData);
   }
 }
 
 void integrate_direct_pass(uvec2 threadIndex)
 {
-  if (any(threadIndex >= cb.camera.resolution))
+  uvec2 compactedCoordinate;
+  if (!loadCompactedCoordinate(threadIndex, ActivePixelCount, cb.camera.resolution, cb.sparseRenderingArgs, compactedCoordinate))
   {
     return;
   }
 
-  uvec2 pixelCoordinate = threadIndex;
-
-  const bool isPixelActive = loadPixelCoordinate(
-    threadIndex, ActiveLocalPixelCoords,
-    cb.camera.resolution, cb.sparseRenderingArgs, pixelCoordinate);
-
-  if (!isPixelActive)
-  {
-    return;
-  }
+  const uvec2 pixelCoordinate = loadLaunchPixelCoordinate(threadIndex, ActivePixelCoords, cb.sparseRenderingArgs);
 
   // Deserialize flags
 
-  GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
+  GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(ivec2(compactedCoordinate), SharedFlags);
 
   // Check if the GBuffer was hit on the Primary and Secondary surfaces
 
-  const bool primaryGBufferMiss = isGBufferMiss(pixelCoordinate, PrimaryConeRadius);
-  const bool secondaryGBufferMiss = isGBufferMiss(pixelCoordinate, SecondaryConeRadius);
+  const bool primaryGBufferMiss = isGBufferMiss(ivec2(compactedCoordinate), PrimaryConeRadius);
+  const bool secondaryGBufferMiss = isGBufferMiss(ivec2(compactedCoordinate), SecondaryConeRadius);
+  const bool missOfSelectedIntegrationSurface =
+    isSelectedIntegrationSurfaceGBufferMiss(geometryFlags, primaryGBufferMiss, secondaryGBufferMiss);
 
   // Write out empty data
   // Note: This should hopefully prevent any weird undefined data from bleeding into pixels actually being denoised, but
   // may not be needed depending on how the denoiser works.
 
-  if (primaryGBufferMiss)
+  // Composite sums both surfaces but only the selected one is written below, and not at all if it missed.
+  if (primaryGBufferMiss || !geometryFlags.primarySelectedIntegrationSurface)
   {
-    PrimaryDirectDiffuseLobeRadianceHitDistance[pixelCoordinate] = vec4(0);
-    PrimaryDirectSpecularLobeRadianceHitDistance[pixelCoordinate] = vec4(0);
+    PrimaryDirectDiffuseLobeRadianceHitDistance[compactedCoordinate] = vec4(0);
+    PrimaryDirectSpecularLobeRadianceHitDistance[compactedCoordinate] = vec4(0);
   }
 
-  if (secondaryGBufferMiss)
+  if (secondaryGBufferMiss || geometryFlags.primarySelectedIntegrationSurface)
   {
-    SecondaryCombinedDiffuseLobeRadianceHitDistance[pixelCoordinate] = vec4(0);
-    SecondaryCombinedSpecularLobeRadianceHitDistance[pixelCoordinate] = vec4(0);
+    SecondaryCombinedDiffuseLobeRadianceHitDistance[compactedCoordinate] = vec4(0);
+    SecondaryCombinedSpecularLobeRadianceHitDistance[compactedCoordinate] = vec4(0);
   }
 
-  // Note: Early out if no more work on the primary surface is needed
-  if (primaryGBufferMiss && geometryFlags.primarySelectedIntegrationSurface)
-  {
-    return;
-  }
-
-  // Note: Early out if no more work on the secondary surface is needed
-  if (secondaryGBufferMiss && !geometryFlags.primarySelectedIntegrationSurface)
+  // Note: Early out if no more work on the selected integration surface is needed
+  if (missOfSelectedIntegrationSurface)
   {
     return;
   }
@@ -135,7 +128,7 @@ void integrate_direct_pass(uvec2 threadIndex)
 
   // Read the integration surface PDF
 
-  const float integrationSurfacePdf = SharedIntegrationSurfacePdf[pixelCoordinate];
+  const float integrationSurfacePdf = SharedIntegrationSurfacePdf[compactedCoordinate];
 
   // Deserialize the Ray
 
@@ -153,12 +146,14 @@ void integrate_direct_pass(uvec2 threadIndex)
 
   MinimalRayInteraction minimalRayInteraction;
   MinimalSurfaceInteraction minimalSurfaceInteraction;
+  uint32_t packedGeometryTBN;
   PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction;
 
   // Deserialize the Ray Interaction, Surface Interaction, and Surface Material Interaction
+  // Note: The tangent frame stays packed in packedGeometryTBN until the subsurface scattering and POM visibility code needs it.
   deserializeInteractions(
-    pixelCoordinate, geometryFlags,
-    minimalRayInteraction, minimalSurfaceInteraction, polymorphicSurfaceMaterialInteraction);
+    pixelCoordinate, compactedCoordinate, geometryFlags,
+    minimalRayInteraction, minimalSurfaceInteraction, packedGeometryTBN, polymorphicSurfaceMaterialInteraction);
 
   // Rewrite Material Data for Denoising
   // Note: This is done to turn the usual material data base reflectivity into something more suitable for
@@ -182,12 +177,12 @@ void integrate_direct_pass(uvec2 threadIndex)
       // still. Instead, the ReSTIR GI final shading pass will do this adjustment instead before it is used by demodulation and the denoiser.
       if (!cb.enableReSTIRGI)
       {
-        PrimaryBaseReflectivity[pixelCoordinate] = vec4(adjustedBaseReflectivity, 0.0f);
+        PrimaryBaseReflectivity[compactedCoordinate] = vec4(adjustedBaseReflectivity, 0.0f);
       }
     }
     else
     {
-      SecondaryBaseReflectivity[pixelCoordinate] = vec4(adjustedBaseReflectivity, 0.0f);
+      SecondaryBaseReflectivity[compactedCoordinate] = vec4(adjustedBaseReflectivity, 0.0f);
     }
   }
 
@@ -195,7 +190,8 @@ void integrate_direct_pass(uvec2 threadIndex)
   // This is faster than reloading all the material data in the indirect pass and computing a ray path sample there
   // Note: this updates geometryFlags
   sampleAndStoreIndirectRayPathSample(
-    pixelCoordinate, primaryRay, integrationSurfacePdf,
+    pixelCoordinate, compactedCoordinate,
+    primaryRay, integrationSurfacePdf,
     minimalRayInteraction, minimalSurfaceInteraction, polymorphicSurfaceMaterialInteraction,
     geometryFlags);
 
@@ -210,8 +206,8 @@ void integrate_direct_pass(uvec2 threadIndex)
 #endif
 
   integrateDirectPath(
-    rng, pixelCoordinate,
+    rng, pixelCoordinate, compactedCoordinate,
     geometryFlags, integrationSurfacePdf,
-    primaryRay, minimalRayInteraction, minimalSurfaceInteraction,
+    primaryRay, minimalRayInteraction, minimalSurfaceInteraction, packedGeometryTBN,
     polymorphicSurfaceMaterialInteraction);
 }

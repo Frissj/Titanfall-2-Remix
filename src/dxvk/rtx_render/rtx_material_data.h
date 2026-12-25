@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2021-2023, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include <bitset>
+
 #include "../../lssusd/mdl_helpers.h"
 // NV-DXVK: str::format, used by the generated debugHashInputs() below. Included
 // explicitly rather than relying on rtx_texture.h/rtx_option.h pulling it in,
@@ -36,6 +38,13 @@
 // Note: These material ranges and defaults should be kept in sync with the MDL ranges to prevent mismatching between how data is clamped.
 
 // clang-format off
+#define LIST_TEXTURE_TRANSFORM_CONSTANTS(X) \
+  X(TextureScrollRate,  texture_scroll_rate,  float,   -65504.f,         65504.f,         0.f) \
+  X(TextureScrollAngle, texture_scroll_angle, float,   -65504.f,         65504.f,         0.f) \
+  X(TextureScale,       texture_scale,        Vector2, Vector2(-65504.f), Vector2(65504.f), Vector2(1.f)) \
+  X(TextureOffset,      texture_offset,       Vector2, Vector2(-65504.f), Vector2(65504.f), Vector2(0.f)) \
+  X(TextureRotation,    texture_rotation,     float,   -65504.f,         65504.f,         0.f)
+
 #define LIST_OPAQUE_MATERIAL_TEXTURES(X) \
   /*Parameter Name,                          USD Token String,                     Type,       UNUSED...   Default Value */ \
   X(AlbedoOpacityTexture,                    diffuse_texture,                      TextureRef, void, void, {}) \
@@ -150,7 +159,12 @@
   /* the opacity-multiply inside albedoToAdjustedAlbedo / calcBaseReflect-  */ \
   /* ivity; otherwise soft cloud edges double-darken into noisy dark dots.  */ \
   /* See OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_PREMULTIPLIED.              */ \
-  X(AlbedoIsPremultiplied,            albedo_is_premultiplied,                bool,           false,                      true,                      false)
+  X(AlbedoIsPremultiplied,            albedo_is_premultiplied,                bool,           false,                      true,                      false) \
+  X(EnableDLSSControlMask,           enable_dlss_control_mask,               bool,           false,                      true,                       true) \
+  X(DLSSControlMaskIntensity,         dlss_control_mask_intensity,            float,          0.f,                        1.f,                        1.f) \
+  X(DLSSControlMaskToneStrength,      dlss_control_mask_tone_strength,        float,          0.f,                        1.f,                        0.3f) \
+  X(DLSSControlMaskStructuralStrength, dlss_control_mask_structural_strength, float,          0.f,                        1.f,                        0.7f) \
+  LIST_TEXTURE_TRANSFORM_CONSTANTS(X)
 
 #define LIST_OPAQUE_MATERIAL_PARAMS(X)\
   LIST_OPAQUE_MATERIAL_TEXTURES(X) \
@@ -187,7 +201,8 @@
   /* Sampler State */ \
   X(FilterMode,                       filter_mode,                        uint8_t,  lss::Mdl::Filter::Nearest,  lss::Mdl::Filter::Linear,  lss::Mdl::Filter::Linear)  \
   X(WrapModeU,                        wrap_mode_u,                        uint8_t,  lss::Mdl::WrapMode::Clamp,  lss::Mdl::WrapMode::Clip,  lss::Mdl::WrapMode::Repeat) \
-  X(WrapModeV,                        wrap_mode_v,                        uint8_t,  lss::Mdl::WrapMode::Clamp,  lss::Mdl::WrapMode::Clip,  lss::Mdl::WrapMode::Repeat)
+  X(WrapModeV,                        wrap_mode_v,                        uint8_t,  lss::Mdl::WrapMode::Clamp,  lss::Mdl::WrapMode::Clip,  lss::Mdl::WrapMode::Repeat) \
+  LIST_TEXTURE_TRANSFORM_CONSTANTS(X)
 
 #define LIST_TRANSLUCENT_MATERIAL_PARAMS(X)\
   LIST_TRANSLUCENT_MATERIAL_TEXTURES(X) \
@@ -231,7 +246,7 @@
       void set##name(const type value) { set##name##Deferred(value); finalizeEdits(); } \
       /* NV-DXVK [perf]: writes the field and its dirty bit only - no sanitize, no */ \
       /* rehash. For builders that set many fields in a row. See finalizeEdits().  */ \
-      void set##name##Deferred(const type value) { m_##name = value; m_dirty.set(DirtyFlags::k_##name); } \
+      void set##name##Deferred(const type value) { m_##name = value; m_dirty.set(size_t(DirtyFlags::k_##name)); } \
       static pxr::TfToken get##name##Token() { return pxr::TfToken("inputs:"#usd_attr); }
 
 #define WRITE_TEXTURE_MEMBER_FUNC(name, usd_attr, type, minVal, maxVal, defaultVal) \
@@ -239,13 +254,12 @@
       const type& get##name() const { return m_##name; } \
       void set##name(const type value) { set##name##Deferred(value); finalizeEdits(); } \
       /* NV-DXVK [perf]: writes the field and its dirty bit only - see above.      */ \
-      void set##name##Deferred(const type value) { m_##name = value; m_dirty.set(DirtyFlags::k_##name); } \
+      void set##name##Deferred(const type value) { m_##name = value; m_dirty.set(size_t(DirtyFlags::k_##name)); } \
       static pxr::TfToken get##name##Token() { return pxr::TfToken("inputs:"#usd_attr); }
 
 #define WRITE_CONSTANT_DESERIALIZER(name, usd_attr, type, minVal, maxVal, defaultVal) \
       if(shader.HasAttribute(get##name##Token())) { \
-        static_assert(uint64_t(DirtyFlags::k_##name) < 64); \
-        target.m_dirty.set(DirtyFlags::k_##name); \
+        target.m_dirty.set(size_t(DirtyFlags::k_##name)); \
         pxr::VtValue val; \
         shader.GetAttribute(get##name##Token()).Get(&val); \
         if(!val.IsEmpty()) \
@@ -254,13 +268,12 @@
 
 #define WRITE_TEXTURE_DESERIALIZER(name, usd_attr, type, minVal, maxVal, defaultVal) \
       if(shader.HasAttribute(get##name##Token())) { \
-        static_assert(uint64_t(DirtyFlags::k_##name) < 64); \
-        target.m_dirty.set(DirtyFlags::k_##name); \
+        target.m_dirty.set(size_t(DirtyFlags::k_##name)); \
         target.m_##name = TextureRef(getTexture(shader, get##name##Token())); \
       }
 
 #define WRITE_PARAMETER_MERGE(name, usd_attr, type, minVal, maxVal, defaultVal) \
-      if(!m_dirty.test(DirtyFlags::k_##name)) { \
+      if(!m_dirty.test(size_t(DirtyFlags::k_##name))) { \
         m_##name = input.m_##name; \
       }
 
@@ -396,8 +409,8 @@ private:                                                                        
     constexpr Ranges ranges = {};                                                                    \
     X_CONSTANTS(WRITE_CONSTANT_SANITIZATION)                                                         \
     /* This matches the behavior of materials in toolkit */                                          \
-    if (m_dirty.test(DirtyFlags::k_EnableEmission)) {                                                \
-      m_dirty.set(DirtyFlags::k_EmissiveIntensity);                                                  \
+    if (m_dirty.test(size_t(DirtyFlags::k_EnableEmission))) {                                        \
+      m_dirty.set(size_t(DirtyFlags::k_EmissiveIntensity));                                          \
     }                                                                                                \
   }                                                                                                  \
                                                                                                      \
@@ -432,9 +445,11 @@ private:                                                                        
                                                                                                      \
   enum class DirtyFlags : uint64_t {                                                                 \
     X_PARAMS(WRITE_DIRTY_FLAGS)                                                                      \
+    k_Count                                                                                          \
   };                                                                                                 \
                                                                                                      \
-  Flags<DirtyFlags> m_dirty { 0 };                                                                   \
+  /* A bitset, as the opaque material has more parameters than fit in the 64 bits of Flags<>. */     \
+  std::bitset<size_t(DirtyFlags::k_Count)> m_dirty { 0 };                                            \
   XXH64_hash_t m_cachedHash { 0 };                                                                   \
   Rc<DxvkSampler> m_samplerOverride = nullptr;                                                       \
   bool m_ignoreAlphaChannelOverride = false;                                                         \
@@ -446,6 +461,7 @@ namespace dxvk {
   REMIX_MATERIAL(RayPortalMaterial, LIST_PORTAL_MATERIAL_CONSTANTS, LIST_PORTAL_MATERIAL_TEXTURES, LIST_PORTAL_MATERIAL_PARAMS)
 }
 
+#undef LIST_TEXTURE_TRANSFORM_CONSTANTS
 #undef LIST_OPAQUE_MATERIAL_TEXTURES
 #undef LIST_OPAQUE_MATERIAL_CONSTANTS
 #undef LIST_OPAQUE_MATERIAL_PARAMS

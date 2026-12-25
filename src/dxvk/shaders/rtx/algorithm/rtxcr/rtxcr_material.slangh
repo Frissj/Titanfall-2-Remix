@@ -24,6 +24,8 @@ struct SssTracingResult
   vec2 textureCoordinates;
   uint subsurfaceMaterialIndex;
   bool hasHit;
+  // Set on hits of view-model surfaces, whose normals are corrected as in ViewModelArgs.
+  bool isViewModel;
   float hitDistance;
 };
 
@@ -41,15 +43,33 @@ SssDiffusionProfileResult createEmptySssDiffusionProfileResult()
   return sssDiffusionProfileResult;
 }
 
+// Subsurface rays look for the shaded surface's own geometry. View-model and player-model instances carry their
+// own instance mask bits instead of OBJECT_MASK_OPAQUE, so the shaded surface's dynamic bits are added, as the
+// direct lighting visibility rays do.
+uint8_t sssRayMask(const GeometryFlags geometryFlags)
+{
+  return OBJECT_MASK_OPAQUE | (geometryFlags.objectMask & OBJECT_MASK_ALL_DYNAMIC);
+}
+
+// View-model geometry is shrunk around the camera, so its subsurface distances, authored for the original size,
+// are shrunk with it. The shaded surface's own flag is used: GeometryFlags.isViewModel accumulates over the PSR
+// path, so a world-space surface seen through view-model glass would otherwise be scaled too.
+float sssDistanceScale(const uint surfaceIndex)
+{
+  return surfaces[surfaceIndex].isViewModel ? cb.viewModelDistanceScale : 1.0f;
+}
+
 SssTracingResult traceSssRay(
   const Ray sssSampleRay,
   const uint8_t rayMask,
   const uint rayFlags)
 {
+  // Note: Hits are forced opaque, since the loop below never commits candidate hits. Without it, alpha-tested subsurface
+  // geometry (such as a surface dissolved by rtx.enableAlphaBlendDissolve) would be missed by every subsurface ray.
   RayQuery<0> rayQuery = RayQuery<0>();
   rayQuery.TraceRayInline(
       sssTLAS,
-      rayFlags, rayMask,
+      rayFlags | RAY_FLAG_FORCE_OPAQUE, rayMask,
       rayToRayDesc(sssSampleRay)
   );
 
@@ -61,17 +81,29 @@ SssTracingResult traceSssRay(
   // Construct hit info from the hit
   RAY_HIT_INFO_CREATE_RAY_QUERY_COMMITTED(rayHitInfo, rayQuery)
 
+  // Note: Callers discard a miss without reading its surface fields.
+  if (!rayHitInfo.hasHit)
+  {
+    SssTracingResult missResult = (SssTracingResult)0;
+    missResult.hasHit = false;
+    missResult.hitDistance = -1.0f;
+    missResult.subsurfaceMaterialIndex = SURFACE_INDEX_INVALID;
+    return missResult;
+  }
+
   // Resolve normal and TexCoord
   RayInteraction sssRayInteraction = rayInteractionCreate(sssSampleRay, rayHitInfo);
   Surface sssSampleSurface = surfaces[sssRayInteraction.surfaceIndex];
-  SurfaceInteraction surfaceInteraction =
-    surfaceInteractionCreate<SurfaceGenerateTangents>(sssSampleSurface, sssRayInteraction, sssSampleRay);
+  // Note: The result only carries the position, normal, tangents and texture coordinates, so motion and the shadow terminator offset are skipped.
+  SurfaceInteraction surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceGenerateTangents>(
+    sssSampleSurface, sssRayInteraction, sssSampleRay);
 
-  const OpaqueSurfaceMaterial sssOpaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[sssRayInteraction.surfaceIndex]);
+  const OpaqueSurfaceMaterial sssOpaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[sssSampleSurface.surfaceMaterialIndex]);
 
   // Construct sss tracing result
   SssTracingResult sssTracingResult;
   sssTracingResult.hasHit = rayHitInfo.hasHit;
+  sssTracingResult.isViewModel = sssSampleSurface.isViewModel;
   sssTracingResult.hitDistance = sssTracingResult.hasHit ? rayHitInfo.hitDistance : -1.0f;
   sssTracingResult.subsurfaceMaterialIndex = sssTracingResult.hasHit ? sssOpaqueSurfaceMaterial.subsurfaceMaterialIndex : SURFACE_INDEX_INVALID;
   sssTracingResult.sssMinimalSurfaceInteraction.position = surfaceInteraction.position;
@@ -95,7 +127,7 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
   const Ray viewRay,
   const uint primarySurfaceIndex,
   ivec2 pixelCoordinate,
-  Texture2D<uint> worldShadingNormal,
+  ivec2 compactedCoordinate,
   inout RNG randomState)
 {
 
@@ -112,22 +144,23 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
   subsurfaceMaterialData.scatteringColor = float3(subsurfaceMaterial.singleScatteringAlbedo);
   // For diffusion-profile materials, measurementDistance is a reused field containing the radius scale,
   // rather than a physical measurement distance; increasing it produces deeper subsurface scattering.
-  subsurfaceMaterialData.scale = subsurfaceMaterial.measurementDistance * cb.sssArgs.diffusionProfileScale;
+  const float distanceScale = sssDistanceScale(primarySurfaceIndex);
+  subsurfaceMaterialData.scale = subsurfaceMaterial.measurementDistance * cb.sssArgs.diffusionProfileScale * distanceScale;
   subsurfaceMaterialData.g = subsurfaceMaterial.volumetricAnisotropy;
 
-  const float maxSampleRadius = float(subsurfaceMaterial.maxSampleRadius) * cb.metersToWorldUnitScale;
+  const float maxSampleRadius = float(subsurfaceMaterial.maxSampleRadius) * cb.metersToWorldUnitScale * distanceScale;
 
   /// Create interaction
 
   const float rand = getNextSampleBlueNoise(randomState);
-  const vec3 diskNormalWorldSpace = (rand <= 0.5f) ? opaqueSurfaceMaterialInteraction.shadingNormal : minimalRayInteraction.viewDirection;
+  const vec3 diskNormalWorldSpace = (rand < 0.5f) ? opaqueSurfaceMaterialInteraction.shadingNormal : minimalRayInteraction.viewDirection;
 
   RTXCR_SubsurfaceInteraction subsurfaceInteraction =
     RTXCR_CreateSubsurfaceInteraction(minimalSurfaceInteraction.position, diskNormalWorldSpace, minimalSurfaceInteraction.geometryTangent, minimalSurfaceInteraction.geometryBitangent);
 
   uint16_t validSampleCount = 0;
 
-  const uint primarySubsurfaceMaterialIndex = opaqueSurfaceMaterialCreate(surfaceMaterials[primarySurfaceIndex]).subsurfaceMaterialIndex;
+  const uint primarySubsurfaceMaterialIndex = opaqueSurfaceMaterialCreate(surfaceMaterials[surfaces[primarySurfaceIndex].surfaceMaterialIndex]).subsurfaceMaterialIndex;
 
   // Randomly sample N positions on the surface near the center, evaluate the diffusion profile weight and BSSRDF, and do intergration to calculate the scattered radiance
   [unroll]
@@ -147,9 +180,11 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     Ray sssSampleRay;
     sssSampleRay.origin = subsurfaceSample.samplePosition;
     sssSampleRay.direction = -diskNormalWorldSpace; // Shooting a ray from sample disk towards the surface
-    sssSampleRay.tMax = max(maxSampleRadius * 2.0f, 0.1f);
+    // The query length floor shrinks with the surface so a small view model does not reach unrelated geometry of the
+    // same material.
+    sssSampleRay.tMax = max(maxSampleRadius * 2.0f, 0.1f * distanceScale);
 
-    const SssTracingResult sssTracingResult = traceSssRay(sssSampleRay, OBJECT_MASK_OPAQUE, RAY_FLAG_CULL_BACK_FACING_TRIANGLES);
+    const SssTracingResult sssTracingResult = traceSssRay(sssSampleRay, sssRayMask(geometryFlags), RAY_FLAG_CULL_BACK_FACING_TRIANGLES);
 
     // Skip this sample if the ray misses or hits a different material than the center material.
     // tMax restricts the ray distance to a local region, mitigating the risk of sampling other meshes.
@@ -176,7 +211,8 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     bool risLightSampleValid = false;
     uint8_t sampledTransportPortalIndex = invalidRayPortalIndex;
     uint16_t lightIdx = kInvalidLightIdx;
-    if (cb.enableRtxdi && geometryFlags.primarySelectedIntegrationSurface && sampleInsideScreen)
+    if (cb.enableRtxdi && geometryFlags.primarySelectedIntegrationSurface && sampleInsideScreen &&
+        RAB_IsReservoirAvailable(samplePixelCoordinate, RTXDI_GetSpatialOutputPage()))
     {
       // Select and sample a light for NEE via RTXDI
       rtxdiLightSampleValid = sampleLightRTXDI(
@@ -214,15 +250,40 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     // Create surface interaction for the sample position
     MinimalSurfaceInteraction sssMinimalSurfaceInteraction = sssTracingResult.sssMinimalSurfaceInteraction;
 
+    // The BSSRDF term is evaluated before the visibility trace, so that the light sample and the tracing result
+    // are not live across it. It is only used if the trace finds the light visible.
+    const vec3 sssInputDirection = createVisibilityRay(
+      sssMinimalSurfaceInteraction, sssLightSample.position,
+      minimalRayInteraction.coneRadius, viewRay.spreadAngle,
+      false, opaqueSurfaceMaterialInteraction.shadingNormal).direction;
+    const float lightSampleThroughput = inverseSelectionPdf / sssLightSample.solidAnglePdf;
+    float /* n.l */ normalDotInputDirection = max(dot(sssInputDirection, sssTracingResult.normal), 0.0f);
+    if (sssTracingResult.isViewModel)
+    {
+      // View-model surfaces are lit in the view-model camera's world, see ViewModelArgs.
+      // The sample's own flag decides, as the disk ray can hit another instance with the same material.
+      normalDotInputDirection = max(dot(
+        normalize(mul(cb.viewModelArgs.worldToViewModel, sssInputDirection)),
+        normalize(mul(sssTracingResult.normal, cb.viewModelArgs.viewModelToWorld))), 0.0f);
+    }
+    const float3 sssBssrdf = RTXCR_EvalBssrdf(subsurfaceSample, float3(sssLightSample.radiance), float(normalDotInputDirection));
+
     // Trace Visibilty Ray
+    float4 texcoordBounds = 0..xxxx;
+    if (cb.enableUvBoundsLooping)
+    {
+      texcoordBounds = SharedTextureCoordBounds[compactedCoordinate];
+    }
+
     const VisibilityResult visibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance | visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials>(
       sssMinimalSurfaceInteraction,
-      sssLightSample.position, rayMask,
+      sssLightSample.position, rayMask & ~uint8_t(sssLightSample.shadowExcludedRayMask),
       sampledTransportPortalIndex, geometryFlags.portalSpace, geometryFlags.pomOpaqueSurfaceEncountered,
       minimalRayInteraction.coneRadius, viewRay.spreadAngle, 1.0, geometryFlags.isViewModel, false,
-      primarySurfaceIndex, SharedTextureCoord[pixelCoordinate],
+      primarySurfaceIndex, SharedTextureCoord[compactedCoordinate],
       false,
-      opaqueSurfaceMaterialInteraction.shadingNormal);
+      opaqueSurfaceMaterialInteraction.shadingNormal, true,
+      texcoordBounds);
 
     // Current sample is not visible by the sample light, continue on the next sample
     if (visibility.hasOpaqueHit)
@@ -230,16 +291,9 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
       continue;
     }
 
-    const float lightSampleThroughput = inverseSelectionPdf / sssLightSample.solidAnglePdf;
     const vec3 commonLightThroughput = lightSampleThroughput.rrr * vec3(visibility.attenuation);
 
-    /// Evaluate BSSRDF
-
-    const vec3 shadingNormal = sssTracingResult.normal;
-    const vec3 inputDirection = visibility.rayDirection;
-    const float /* n.l */ normalDotInputDirection = max(dot(inputDirection, shadingNormal), 0.0f);
-
-    sssScatteringWeight += RTXCR_EvalBssrdf(subsurfaceSample, float3(sssLightSample.radiance), float(normalDotInputDirection)) * commonLightThroughput;
+    sssScatteringWeight += sssBssrdf * commonLightThroughput;
 
     ++validSampleCount;
   }
@@ -262,7 +316,7 @@ SssDiffusionProfileResult evalSssDiffusionProfile(
     subsurfaceMaterialData, subsurfaceInteraction,
     cb.sssTransmissionBsdfSampleCount,
     cb.sssTransmissionSingleScatteringSampleCount,
-    pixelCoordinate, randomState) : 0.0f.rrr;
+    compactedCoordinate, randomState) : 0.0f.rrr;
 
   SssDiffusionProfileResult sssDiffusionProfileResult;
   sssDiffusionProfileResult.scatteringWeight = sssScatteringWeight / (float)(MAX_SSS_SAMPLE_COUNT) + singleScatteringTransmission;
@@ -284,7 +338,7 @@ float3 evalSingleScatteringTransmission(
   RTXCR_SubsurfaceInteraction subsurfaceInteraction,
   const int bsdfSampleCount,
   const int perBsdfScatteringSampleCount,
-  ivec2 pixelCoordinate,
+  ivec2 compactedCoordinate,
   inout RNG randomState)
 {
 
@@ -301,7 +355,7 @@ float3 evalSingleScatteringTransmission(
     const float3 hitPos = subsurfaceInteraction.centerPosition;
 
     const Ray transmissionRay = rayCreateDirection(minimalRayInteraction, minimalSurfaceInteraction, viewRay, refractedRayDirection, true);
-    SssTracingResult transmissionTracingResult = traceSssRay(transmissionRay, OBJECT_MASK_OPAQUE, RAY_FLAG_NONE);
+    SssTracingResult transmissionTracingResult = traceSssRay(transmissionRay, sssRayMask(geometryFlags), RAY_FLAG_NONE);
 
     // Note: In theory, we don't need to check hit because the model should be water tight, which is nessary for our SSS algorithm.
     //       But we still check here for extra security just in case the model is not water tight or we suffer on self-intersections.
@@ -342,17 +396,43 @@ float3 evalSingleScatteringTransmission(
         continue;
       }
 
+      // The transmission term is evaluated before the visibility trace, so that the light sample and the tracing result
+      // are not live across it. It is only used if the trace finds the light visible.
+      const vec3 transmissionLightDirection = createVisibilityRay(
+        transmissionTracingResult.sssMinimalSurfaceInteraction, transmissionLightSample.position,
+        minimalRayInteraction.coneRadius, viewRay.spreadAngle,
+        false, opaqueSurfaceMaterialInteraction.shadingNormal).direction;
+      const float lightSampleThroughput = inverseSelectionPdf / transmissionLightSample.solidAnglePdf;
+
+      const float3 transmissionBsdf =
+        RTXCR_EvaluateBoundaryTerm(opaqueSurfaceMaterialInteraction.shadingNormal, // Front face normal
+                                   transmissionLightDirection,                     // Vector to light from back surface
+                                   refractedRayDirection,                          // Refracted ray direction
+                                   transmissionTracingResult.normal,               // Backface normal
+                                   thickness,                                      // The thickness between front and back surface of current sample ray
+                                   sssMaterialCoefficients);
+
+      // Li * bsdf * cosTheta / CosineLobePDF = Li * bsdf * cosTheta / (cosTheta / pi) = Li * bsdf * pi
+      const float3 transmissionRadianceTerm = transmissionLightSample.radiance * transmissionBsdf * pi;
+
       /// Visibility Check
 
       // Trace Visibilty Ray
+      float4 texcoordBounds = 0..xxxx;
+      if (cb.enableUvBoundsLooping)
+      {
+        texcoordBounds = SharedTextureCoordBounds[compactedCoordinate];
+      }
+
       const VisibilityResult visibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance | visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials>(
         transmissionTracingResult.sssMinimalSurfaceInteraction,
-        transmissionLightSample.position, rayMask,
+        transmissionLightSample.position, rayMask & ~uint8_t(transmissionLightSample.shadowExcludedRayMask),
         sampledTransportPortalIndex, geometryFlags.portalSpace, geometryFlags.pomOpaqueSurfaceEncountered,
         minimalRayInteraction.coneRadius, viewRay.spreadAngle, 1.0, geometryFlags.isViewModel, false,
-        primarySurfaceIndex, SharedTextureCoord[pixelCoordinate],
+        primarySurfaceIndex, SharedTextureCoord[compactedCoordinate],
         false,
-        opaqueSurfaceMaterialInteraction.shadingNormal);
+        opaqueSurfaceMaterialInteraction.shadingNormal, true,
+        texcoordBounds);
 
       // Current sample is not visible by the sample light, continue on the next sample
       if (visibility.hasOpaqueHit)
@@ -360,19 +440,9 @@ float3 evalSingleScatteringTransmission(
         continue;
       }
 
-      const float lightSampleThroughput = inverseSelectionPdf / transmissionLightSample.solidAnglePdf;
       const vec3 commonLightThroughput = lightSampleThroughput.rrr * vec3(visibility.attenuation);
 
-      const float3 transmissionBsdf =
-        RTXCR_EvaluateBoundaryTerm(opaqueSurfaceMaterialInteraction.shadingNormal, // Front face normal
-                                   visibility.rayDirection,                        // Vector to light from back surface
-                                   refractedRayDirection,                          // Refracted ray direction
-                                   transmissionTracingResult.normal,               // Backface normal
-                                   thickness,                                      // The thickness between front and back surface of current sample ray
-                                   sssMaterialCoefficients);
-
-      // Accumulate: Li * bsdf * cosTheta / CosineLobePDF = Li * bsdf * cosTheta / (cosTheta / pi) = Li * bsdf * pi
-      radiance += transmissionLightSample.radiance * transmissionBsdf * pi * commonLightThroughput;
+      radiance += transmissionRadianceTerm * commonLightThroughput;
     }
 
     if (!cb.enableSssTransmissionSingleScattering)
@@ -408,7 +478,7 @@ float3 evalSingleScatteringTransmission(
       singleScatteringRay.direction = scatteringDirection;
       singleScatteringRay.tMax = floatMax;
 
-      SssTracingResult singleScatteringTracingResult = traceSssRay(singleScatteringRay, OBJECT_MASK_OPAQUE, RAY_FLAG_NONE);
+      SssTracingResult singleScatteringTracingResult = traceSssRay(singleScatteringRay, sssRayMask(geometryFlags), RAY_FLAG_NONE);
 
       if (!singleScatteringTracingResult.hasHit)
       {
@@ -439,17 +509,41 @@ float3 evalSingleScatteringTransmission(
         continue;
       }
 
+      // The scattering term is evaluated before the visibility trace, so that the light sample and the tracing result
+      // are not live across it. It is only used if the trace finds the light visible.
+      const vec3 singleScatteringLightDirection = createVisibilityRay(
+        singleScatteringTracingResult.sssMinimalSurfaceInteraction, singleScatteringLightSample.position,
+        minimalRayInteraction.coneRadius, viewRay.spreadAngle,
+        false, opaqueSurfaceMaterialInteraction.shadingNormal).direction;
+      const float lightSampleThroughput = singleScatteringInverseSelectionPdf / singleScatteringLightSample.solidAnglePdf;
+
+      const float3 singleScatteringTransmissionBsdf =
+        RTXCR_EvaluateSingleScattering(-singleScatteringLightDirection,
+                                       singleScatteringTracingResult.normal,
+                                       totalScatteringDistance,
+                                       sssMaterialCoefficients);
+
+      // Li * BSDF / PDF
+      const float3 scatteringRadianceTerm = singleScatteringLightSample.radiance * singleScatteringTransmissionBsdf * stepSize;
+
       /// Visibility Check
 
       // Trace Visibilty Ray
+      float4 texcoordBounds = 0..xxxx;
+      if (cb.enableUvBoundsLooping)
+      {
+        texcoordBounds = SharedTextureCoordBounds[compactedCoordinate];
+      }
+
       const VisibilityResult singleScatteringVisibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance | visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials>(
         singleScatteringTracingResult.sssMinimalSurfaceInteraction,
-        singleScatteringLightSample.position, rayMask,
+        singleScatteringLightSample.position, rayMask & ~uint8_t(singleScatteringLightSample.shadowExcludedRayMask),
         sampledTransportPortalIndex, geometryFlags.portalSpace, geometryFlags.pomOpaqueSurfaceEncountered,
         minimalRayInteraction.coneRadius, viewRay.spreadAngle, 1.0, geometryFlags.isViewModel, false,
-        primarySurfaceIndex, SharedTextureCoord[pixelCoordinate],
+        primarySurfaceIndex, SharedTextureCoord[compactedCoordinate],
         false,
-        opaqueSurfaceMaterialInteraction.shadingNormal);
+        opaqueSurfaceMaterialInteraction.shadingNormal, true,
+        texcoordBounds);
 
       // Current sample is not visible by the sample light, continue on the next sample
       if (singleScatteringVisibility.hasOpaqueHit)
@@ -457,16 +551,9 @@ float3 evalSingleScatteringTransmission(
         continue;
       }
 
-      const float lightSampleThroughput = singleScatteringInverseSelectionPdf / singleScatteringLightSample.solidAnglePdf;
       const vec3 commonLightThroughput = lightSampleThroughput.rrr * vec3(singleScatteringVisibility.attenuation);
 
-      const float3 singleScatteringTransmissionBsdf =
-        RTXCR_EvaluateSingleScattering(-singleScatteringVisibility.rayDirection,
-                                       singleScatteringTracingResult.normal,
-                                       totalScatteringDistance,
-                                       sssMaterialCoefficients);
-
-      scatteringThroughput += singleScatteringLightSample.radiance * singleScatteringTransmissionBsdf * stepSize * commonLightThroughput; // Li * BSDF / PDF
+      scatteringThroughput += scatteringRadianceTerm * commonLightThroughput;
     }
     radiance += scatteringThroughput / perBsdfScatteringSampleCount;
   }

@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstring>
 #include <utility>
+#include "util_math.h"
 
 namespace dxvk {
   /**
@@ -84,6 +85,8 @@ namespace dxvk {
   private:
     std::array<T, Capacity> m_data;
     std::atomic<uint32_t> m_head;
+    // Puts the consumer's head and the producer's tail on separate cache lines.
+    uint8_t m_headTailPadding[CACHE_LINE_SIZE];
     std::atomic<uint32_t> m_tail;
   };
 } //dxvk

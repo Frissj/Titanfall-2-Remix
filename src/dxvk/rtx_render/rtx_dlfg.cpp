@@ -1,7 +1,38 @@
+/*
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#include <atomic>
+#include <cstdint>
+
 #include "dxvk_device.h"
 #include "rtx_dlfg.h"
+#include "rtx_ngx_wrapper.h"
+#include "rtx_nsight_capture.h"
 
 namespace {
+  constexpr uint32_t kFullPreset = 1;
+  constexpr uint32_t kLitePreset = 3;
+  std::atomic<uint32_t> s_dlfgPreset = { kFullPreset };
+  std::atomic<uint32_t> s_dlfgPresetRequest = { 0 };
+
   // 6x frame generation: 1 rendered frame + up to 5 interpolated frames
   constexpr uint32_t kDLFGMaxInterpolatedFrames = 6;
   constexpr uint64_t kPacerDoNotWait = uint64_t(-1);
@@ -11,6 +42,38 @@ namespace {
 };
 
 namespace dxvk {
+  void DxvkDLFG::onPresetChanged(DxvkDevice* device) {
+    if (device != nullptr) {
+      requestPreset(litePreset());
+    }
+  }
+
+  const char* DxvkDLFG::getPresetName() {
+    switch (s_dlfgPreset.load()) {
+    case kFullPreset:
+    default:
+      return "A";
+    case kLitePreset:
+      return "C";
+    }
+  }
+
+  void DxvkDLFG::requestPreset(bool useLite) {
+    s_dlfgPresetRequest = useLite
+      ? kLitePreset
+      : kFullPreset;
+  }
+
+  bool DxvkDLFG::hasDLFGFailed() const {
+    return m_hasDLFGFailed && !s_dlfgPresetRequest.load();
+  }
+
+  void DxvkDLFG::markDLFGFailed() {
+    if (!m_hasDLFGFailed.exchange(true)) {
+      showNGXFeatureFailure(m_device, "DLSS Frame Generation failed", "Remix turned DLSS Frame Generation off.");
+    }
+  }
+
   template<uint numBarriers>
   class DxvkDLFGImageBarrierSet {
   public:
@@ -77,7 +140,7 @@ namespace dxvk {
     }
   }
 
-  void DxvkDLFGCommandList::submit() {
+  VkResult DxvkDLFGCommandList::submit() {
     ScopedCpuProfileZone();
 
     VkTimelineSemaphoreSubmitInfo timelineInfo;
@@ -104,12 +167,16 @@ namespace dxvk {
     submitInfo.signalSemaphoreCount = m_numSignalSemaphores;
     submitInfo.pSignalSemaphores = m_signalSemaphores.data();
 
-    m_device->vkd()->vkQueueSubmit(m_device->queues().__DLFG_QUEUE.queueHandle, 1, &submitInfo, m_signalFence);
+    const VkResult result = m_device->vkd()->vkQueueSubmit(m_device->queues().__DLFG_QUEUE.queueHandle, 1, &submitInfo, m_signalFence);
     // assert(m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle) == VK_SUCCESS);
+    if (result != VK_SUCCESS) {
+      Logger::err(str::format("DxvkDLFGCommandList::submit: vkQueueSubmit failed: ", result));
+    }
 
     m_numWaitSemaphores = 0;
     m_numSignalSemaphores = 0;
     m_signalFence = nullptr;
+    return result;
   }
 
   inline void DxvkDLFGCommandList::reset() {
@@ -187,12 +254,23 @@ namespace dxvk {
       return lastStatus;
     }
 
+    // There are no backbuffers to hand out while the presenter has no swapchain.
+    if (!hasSwapChain()) {
+      return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
     m_backbufferIndex = (m_backbufferIndex + 1) % m_appRequestedImageCount;
 
     // stall until the image is available
     {
       std::unique_lock<dxvk::mutex> lock(m_presentThread.mutex);
-      m_presentThread.condWorkConsumed.wait(lock, [this] { return m_backbufferInFlight[m_backbufferIndex] == false; });
+      m_presentThread.condWorkConsumed.wait(lock, [this] {
+        return m_lastPresentStatus != VK_SUCCESS || !m_backbufferInFlight[m_backbufferIndex];
+      });
+      const VkResult status = m_lastPresentStatus;
+      if (status != VK_SUCCESS) {
+        return status;
+      }
     }
 
     index = m_backbufferIndex;
@@ -258,19 +336,35 @@ namespace dxvk {
     // during the next present instead of returning a stale error value.
     m_lastPresentStatus = VK_SUCCESS;
 
-    createBackbuffers();
-    return res;
+    return createBackbuffers();
   }
 
   vk::PresenterInfo DxvkDLFGPresenter::info() const {
     vk::PresenterInfo ret = vk::Presenter::info();
-    ret.imageCount = m_appRequestedImageCount;
+    // Like the base presenter, report no images while there is no swapchain.
+    ret.imageCount = hasSwapChain() ? m_appRequestedImageCount : 0;
     return ret;
   }
 
-  void DxvkDLFGPresenter::createBackbuffers() {
+  VkResult DxvkDLFGPresenter::createBackbuffers() {
     // note: assumes queue is idle and m_presentThread.mutex is locked
     assert(m_presentQueue.empty());
+
+    // The base presenter creates no swapchain while the window client area is empty (e.g. minimized),
+    // leaving a zero extent and VK_FORMAT_UNDEFINED. Hold no backbuffers until a swapchain exists.
+    if (!hasSwapChain()) {
+      m_backbufferImages.clear();
+      m_backbufferViews.clear();
+      m_backbufferAcquireSemaphores.clear();
+      m_backbufferPresentSemaphores.clear();
+      m_backbufferInFlight.clear();
+      m_backbufferIndex = 0;
+
+      m_swapchainImages.clear();
+      m_swapchainImageViews.clear();
+      m_swapchainImageLayouts.clear();
+      return VK_SUCCESS;
+    }
 
     DxvkImageCreateInfo info;
     info.type             = VK_IMAGE_TYPE_2D;
@@ -333,9 +427,17 @@ namespace dxvk {
 
     dummyCmdList->endRecording();
 
+    VkResult result = VK_SUCCESS;
 #if !__DLFG_USE_GRAPHICS_QUEUE
-    dummyCmdList->submit();
-    m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle);
+    if (submitCommandList(dummyCmdList.ptr())) {
+      result = m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle);
+      if (result != VK_SUCCESS) {
+        Logger::err(str::format("DxvkDLFGPresenter::createBackbuffers: vkQueueWaitIdle failed: ", result));
+        handleQueueFailure(result);
+      }
+    } else {
+      result = m_lastPresentStatus;
+    }
 #else
     // submitting to the graphics queue here means we're racing with the submit thread;
     // we'll wait on unsignaled semaphores for the first imageCount frames instead, which works fine in practice on Windows
@@ -360,6 +462,22 @@ namespace dxvk {
       m_swapchainImageViews[i] = new DxvkImageView(m_device->vkd(), m_swapchainImages[i], viewInfo);
       m_swapchainImageLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
     }
+
+    return result;
+  }
+
+  bool DxvkDLFGPresenter::submitCommandList(DxvkDLFGCommandList* commandList) {
+    const VkResult result = commandList->submit();
+    if (result != VK_SUCCESS) {
+      handleQueueFailure(result);
+      return false;
+    }
+    return true;
+  }
+
+  void DxvkDLFGPresenter::handleQueueFailure(VkResult result) {
+    m_device->getCommon()->metaDLFG().markDLFGFailed();
+    m_lastPresentStatus = result;
   }
 
   void DxvkDLFGPresenter::synchronize() {
@@ -369,7 +487,8 @@ namespace dxvk {
 
   void DxvkDLFGPresenter::synchronize(std::unique_lock<dxvk::mutex>& lock) {
     m_presentThread.condWorkConsumed.wait(lock, [this] { return m_presentQueue.empty(); });
-    m_pacerThread.condWorkConsumed.wait(lock, [this] { return m_pacerQueue.empty(); });
+    std::unique_lock<dxvk::mutex> pacerLock(m_pacerThread.mutex);
+    m_pacerThread.condWorkConsumed.wait(pacerLock, [this] { return m_pacerQueue.empty(); });
   }
 
   bool DxvkDLFGPresenter::swapchainAcquire(SwapchainImage& swapchainImage) {
@@ -408,16 +527,52 @@ namespace dxvk {
     commandList->addWaitSemaphore(swapchainImage.sync.acquire);
 
     // run DLFG to populate the swapchain image
-    dlfg.dispatch(m_ctx,
-                  commandList,
-                  present.frameInterpolation.camera,
-                  m_swapchainImageViews[swapchainImage.index],
-                  m_backbufferViews[present.acquiredImageIndex],
-                  present.frameInterpolation.motionVectors,
-                  present.frameInterpolation.depth,
-                  interpolatedFrameIndex,
-                  present.frameInterpolation.interpolatedFrameCount,
-                  false);
+    const bool interpolated = dlfg.dispatch(m_ctx,
+                                            commandList,
+                                            present.frameInterpolation.camera,
+                                            m_swapchainImageViews[swapchainImage.index],
+                                            m_backbufferViews[present.acquiredImageIndex],
+                                            present.frameInterpolation.motionVectors,
+                                            present.frameInterpolation.depth,
+                                            interpolatedFrameIndex,
+                                            present.frameInterpolation.interpolatedFrameCount,
+                                            false);
+
+    // The acquired image is still presented if FG fails.
+    // Copy the rendered frame to provide valid contents.
+    if (!interpolated) {
+      ScopedGpuProfileZone_Present(m_device, commandList->getCmdBuffer(), "DLFG fallback copy");
+      commandList->trackResource<DxvkAccess::Read>(m_backbufferImages[present.acquiredImageIndex]);
+      commandList->trackResource<DxvkAccess::Write>(m_swapchainImages[swapchainImage.index]);
+
+      barriers.addBarrier(m_backbufferImages[present.acquiredImageIndex]->handle(),
+                          VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      barriers.addBarrier(swapchainImage.image.image,
+                          VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      barriers.record(m_device, *commandList, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+      const VkImageCopy copy = {
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 },
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 },
+        { m_info.imageExtent.width, m_info.imageExtent.height, 1 }
+      };
+      m_device->vkd()->vkCmdCopyImage(commandList->getCmdBuffer(),
+                                      m_backbufferImages[present.acquiredImageIndex]->handle(),
+                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage.image.image,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+      barriers.addBarrier(m_backbufferImages[present.acquiredImageIndex]->handle(),
+                          VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      barriers.addBarrier(swapchainImage.image.image,
+                          VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+      barriers.record(m_device, *commandList, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      m_swapchainImageLayouts[swapchainImage.index] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      return true;
+    }
 
     {
       ScopedGpuProfileZone_Present(m_device, commandList->getCmdBuffer(), "DLFG post-eval barriers");
@@ -457,7 +612,7 @@ namespace dxvk {
                         VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_ACCESS_MEMORY_READ_BIT,
                         VK_ACCESS_TRANSFER_WRITE_BIT,
-                        m_swapchainImageLayouts[present.acquiredImageIndex],
+                        m_swapchainImageLayouts[renderedSwapchainImage.index],
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     barriers.record(m_device, *commandList, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -491,7 +646,7 @@ namespace dxvk {
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
-    m_swapchainImageLayouts[present.acquiredImageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    m_swapchainImageLayouts[renderedSwapchainImage.index] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
     barriers.record(m_device, *commandList, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 
@@ -510,12 +665,19 @@ namespace dxvk {
       commandList->endRecording();
       commandList->addWaitSemaphore(m_dlfgPacerSemaphore->handle(), pacerSemaphoreWaitValue);
       commandList->addSignalSemaphore(image.sync.present);
-      commandList->submit();
+      if (!submitCommandList(commandList)) {
+        return false;
+      }
     }
 
     reflex.beginOutOfBandPresent(present.present.cachedReflexFrameId);
     m_lastPresentStatus = vk::Presenter::presentImage(present.status, present.present, present.frameInterpolation, image.index, true, presentMetering);
     reflex.endOutOfBandPresent(present.present.cachedReflexFrameId);
+
+    if (m_lastPresentStatus == VK_SUCCESS) {
+      NsightGraphicsCapture::signalFrameBoundary(m_device->queues().__DLFG_QUEUE.queueHandle);
+      NsightGraphicsCapture::processPendingCaptureRequest();
+    }
 
     return m_lastPresentStatus == VK_SUCCESS;
   }
@@ -537,7 +699,11 @@ namespace dxvk {
 
       if (m_presentThread.stopped.load()) {
         // idle the queue here to ensure we can destroy objects if needed
-        m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle);
+        const VkResult result = m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle);
+        if (result != VK_SUCCESS) {
+          Logger::err(str::format("DxvkDLFGPresenter::runPresentThread: vkQueueWaitIdle failed: ", result));
+          handleQueueFailure(result);
+        }
         return;
       }
 
@@ -641,7 +807,8 @@ namespace dxvk {
           if (!swapchainAcquire(swapchainImage)) {
             // got an error, bail until it's handled
             commandList->reset();
-            continue;
+            // A later successful acquire would reset m_lastPresentStatus and record into the reset command list.
+            break;
           }
 
           interpolateFrame(commandList, swapchainImage, present, fgInterpolateIndex);
@@ -685,11 +852,16 @@ namespace dxvk {
           // pacer thread will do a CPU wait on this command list before signaling the semaphores below
           pacer.lastCmdListFence = commandList->getSignalFence();
           commandList->endRecording();
-          commandList->submit();
+          submitCommandList(commandList);
         }
         commandList = nullptr;
 
         reflex.endOutOfBandRendering(present.present.cachedReflexFrameId);
+
+        // The presents and the pacer job below wait on work that a failed acquire or submission never ran.
+        if (m_lastPresentStatus != VK_SUCCESS) {
+          continue;
+        }
 
         // try to use present metering if enabled, fall back to CPU metering if it fails
         bool usePresentMetering = DxvkDLFG::enablePresentMetering();
@@ -758,10 +930,11 @@ namespace dxvk {
         commandList = m_dlfgCommandLists.nextCmdList();
         blitRenderedFrame(commandList, renderedSwapchainImage, present, true);
 
-        commandList->addWaitSemaphore(renderedSwapchainImage.sync.acquire);
         commandList->addSignalSemaphore(backbufferSignalSemaphore);
         commandList->endRecording();
-        commandList->submit();
+        if (!submitCommandList(commandList)) {
+          continue;
+        }
         commandList = nullptr;
 
         // rendered frame present
@@ -787,10 +960,11 @@ namespace dxvk {
 
         blitRenderedFrame(commandList, renderedSwapchainImage, present, false);
 
-        commandList->addWaitSemaphore(renderedSwapchainImage.sync.acquire);
         commandList->addSignalSemaphore(backbufferSignalSemaphore);
         commandList->endRecording();
-        commandList->submit();
+        if (!submitCommandList(commandList)) {
+          continue;
+        }
         commandList = nullptr;
 
         // rendered frame present
@@ -1204,6 +1378,7 @@ namespace dxvk {
     , m_dlfgFrameEndSemaphore(RtxSemaphore::createTimeline(device, "DLFG frame end"))
     , m_currentDisplaySize{0, 0} {
 
+    s_dlfgPreset = litePreset() ? kLitePreset : kFullPreset;
     m_queryPoolDLFG = new DxvkDLFGTimestampQueryPool(m_device, kMaxFramesInFlight);
 
     if (!supportsPresentMetering()) {
@@ -1213,6 +1388,10 @@ namespace dxvk {
   }
 
   void DxvkDLFG::onDestroy() {
+    if (m_dlfgContext) {
+      m_dlfgContext->releaseNGXFeature();
+    }
+    m_dlfgContext = nullptr;
     m_queryPoolDLFG = nullptr;
   }
 
@@ -1234,7 +1413,7 @@ namespace dxvk {
   }
 
   // note: we expect that the input semaphore is already waited on by commandList
-  void DxvkDLFG::dispatch(Rc<DxvkContext> ctx,
+  bool DxvkDLFG::dispatch(Rc<DxvkContext> ctx,
                           DxvkDLFGCommandList* commandList,
                           const RtCamera& camera,
                           Rc<DxvkImageView> outputImage,                       // VK_IMAGE_LAYOUT_GENERAL
@@ -1246,9 +1425,38 @@ namespace dxvk {
                           bool resetHistory) {
     ScopedCpuProfileZone();
 
+    commandList->trackResource<DxvkAccess::Read>(primaryScreenSpaceMotionVector);
+    commandList->trackResource<DxvkAccess::Read>(primaryDepth);
+
+    // All generated frames are recorded before the batch is submitted.
+    // Recreating mid-batch could release resources used by unsubmitted commands.
+    // vkQueueWaitIdle only waits for submitted work.
+    if (interpolatedFrameIndex == 0) {
+      const uint32_t requestedPreset = s_dlfgPresetRequest.exchange(0);
+      if (requestedPreset && (requestedPreset != s_dlfgPreset.load() || m_hasDLFGFailed)) {
+        if (m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle) != VK_SUCCESS) {
+          Logger::err("DLFG runtime preset: failed to drain the FG queue");
+          markDLFGFailed();
+          return false;
+        }
+        s_dlfgPreset = requestedPreset;
+        m_dlfgContext.reset();
+        m_hasDLFGFailed = false;
+        Logger::info(str::format("DLFG runtime preset: recreating FG for ", getPresetName()));
+      }
+    }
+
+    if (m_hasDLFGFailed) {
+      return false;
+    }
+
     if (!m_dlfgContext) {
       m_dlfgContext = m_device->getCommon()->metaNGXContext().createDLFGContext();
       m_contextDirty = true;
+      if (!m_dlfgContext) {
+        markDLFGFailed();
+        return false;
+      }
     }
 
     // check if the output extents have changed
@@ -1265,22 +1473,27 @@ namespace dxvk {
 
       if (m_device->vkd()->vkQueueWaitIdle(m_device->queues().__DLFG_QUEUE.queueHandle) != VK_SUCCESS) {
         Logger::err("DxvkDLFG::dispatch: vkQueueWaitIdle failed");
+        markDLFGFailed();
+        return false;
       }
 
       m_dlfgContext->releaseNGXFeature();
-      m_dlfgContext->initialize(ctx,
+      if (!m_dlfgContext->initialize(ctx,
                                 commandList->getCmdBuffer(),
                                 m_currentDisplaySize,
-                                outputImage->info().format);
+                                outputImage->info().format,
+                                s_dlfgPreset.load() == kLitePreset)) {
+        markDLFGFailed();
+        return false;
+      }
       m_contextDirty = false;
+      resetHistory = true;
     }
 
     NGXDLFGContext::EvaluateResult res;
 
     commandList->trackResource<DxvkAccess::Write>(outputImage);
     commandList->trackResource<DxvkAccess::Read>(colorBuffer);
-    commandList->trackResource<DxvkAccess::Read>(primaryScreenSpaceMotionVector);
-    commandList->trackResource<DxvkAccess::Read>(primaryDepth);
 
     {
       ScopedGpuProfileZone_Present(m_device, commandList->getCmdBuffer(), "DLFG evaluate");
@@ -1302,13 +1515,14 @@ namespace dxvk {
       switch (res) {
       case NGXDLFGContext::EvaluateResult::Failure:
         Logger::err("NGX DLFG evaluate failed");
-        m_hasDLFGFailed = true;
-        break;
+        markDLFGFailed();
+        return false;
 
       case NGXDLFGContext::EvaluateResult::Success:
         break;
       }
     }
+    return true;
   }
 
   bool DxvkDLFG::supportsPresentMetering() const {

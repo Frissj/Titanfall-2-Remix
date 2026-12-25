@@ -47,6 +47,14 @@ OpaqueSurfaceMaterial opaqueSurfaceMaterialCreate(MemoryPolymorphicSurfaceMateri
   }
 }
 
+// NV-DXVK start: Raytraced camera material emission.
+float opaqueSurfaceMaterialRenderTargetGain(OpaqueSurfaceMaterial material)
+{
+  return (material.flags2 & OPAQUE_SURFACE_MATERIAL_FLAG2_ENABLE_RENDER_TARGET_EMISSION) != 0
+    ? float(material.emissiveIntensity) : 1.0f;
+}
+// NV-DXVK end
+
 // Subsurface Material Functions
 SubsurfaceMaterial subsurfaceMaterialCreate(MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial)
 {

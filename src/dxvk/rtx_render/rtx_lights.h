@@ -65,6 +65,7 @@ enum class RtLightAntiCullingType {
 };
 
 constexpr uint64_t kInvalidExternallyTrackedLightId = std::numeric_limits<uint64_t>::max();
+constexpr uint32_t kInvalidLightIdentity = 0;
 
 struct RtLightShaping {
 public:
@@ -133,7 +134,7 @@ struct RtSphereLight {
 
   void applyTransform(const Matrix4& lightToWorld);
 
-  void writeGPUData(unsigned char* data, std::size_t& offset) const;
+  void writeGPUData(unsigned char* data, std::size_t& offset, uint32_t shadowExcludedRayMask) const;
 
   bool operator==(const RtSphereLight& rhs) const = delete;
 
@@ -203,7 +204,7 @@ struct RtRectLight {
 
   void applyTransform(const Matrix4& lightToWorld);
 
-  void writeGPUData(unsigned char* data, std::size_t& offset) const;
+  void writeGPUData(unsigned char* data, std::size_t& offset, uint32_t shadowExcludedRayMask) const;
 
   bool operator==(const RtRectLight& rhs) const = delete;
 
@@ -281,7 +282,7 @@ struct RtDiskLight {
 
   void applyTransform(const Matrix4& lightToWorld);
 
-  void writeGPUData(unsigned char* data, std::size_t& offset) const;
+  void writeGPUData(unsigned char* data, std::size_t& offset, uint32_t shadowExcludedRayMask) const;
 
   bool operator==(const RtDiskLight& rhs) const = delete;
 
@@ -356,7 +357,7 @@ struct RtCylinderLight {
 
   void applyTransform(const Matrix4& lightToWorld);
 
-  void writeGPUData(unsigned char* data, std::size_t& offset) const;
+  void writeGPUData(unsigned char* data, std::size_t& offset, uint32_t shadowExcludedRayMask) const;
 
   bool operator==(const RtCylinderLight& rhs) const = delete;
 
@@ -418,7 +419,7 @@ struct RtDistantLight {
 
   void applyTransform(const Matrix4& lightToWorld);
 
-  void writeGPUData(unsigned char* data, std::size_t& offset) const;
+  void writeGPUData(unsigned char* data, std::size_t& offset, uint32_t shadowExcludedRayMask) const;
 
   bool operator==(const RtDistantLight& rhs) const = delete;
 
@@ -470,6 +471,8 @@ struct DomeLight {
   Vector3 radiance;
   TextureRef texture;
   Matrix4 worldToLight;
+  float opacity = 1.f;
+  BlendType blendType = BlendType::kAlpha;
 };
 
 struct RtLight {
@@ -505,6 +508,14 @@ struct RtLight {
 
   XXH64_hash_t getInitialHash() const {
     return m_cachedInitialHash;
+  }
+
+  uint32_t getStableIdentity() const {
+    return m_stableIdentity;
+  }
+
+  void setStableIdentity(uint32_t identity) {
+    m_stableIdentity = identity;
   }
 
   XXH64_hash_t getTransformedHash() const;
@@ -649,6 +660,14 @@ struct RtLight {
     m_externallyTrackedLightId = id;
   }
 
+  uint32_t getShadowExcludedRayMask() const {
+    return m_shadowExcludedRayMask;
+  }
+
+  void setShadowExcludedRayMask(const uint32_t rayMask) {
+    m_shadowExcludedRayMask = rayMask & lightFlagShadowExcludedRayMaskBits;
+  }
+
   uint32_t isStaticCount = 0;
   bool isDynamic = false;
 
@@ -665,6 +684,8 @@ private:
   };
 
   XXH64_hash_t m_cachedInitialHash = 0;
+  uint32_t m_stableIdentity = kInvalidLightIdentity;
+  uint32_t m_shadowExcludedRayMask = 0;
 
   // Used to associate parts of a replacement heirarchy.
   PrimInstanceOwner m_primInstanceOwner;

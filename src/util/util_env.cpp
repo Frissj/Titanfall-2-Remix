@@ -45,16 +45,26 @@ namespace dxvk::env {
   const char* kRenderingServerExeName = "NvRemixBridge.exe";
 
   std::string getEnvVar(const char* name) {
-    std::vector<WCHAR> result;
-    result.resize(MAX_PATH + 1);
+    // NV-DXVK start: Read values longer than MAX_PATH, such as lists of config paths
+    const std::wstring wideName = str::tows(name);
+    std::vector<WCHAR> result(MAX_PATH + 1);
 
-    DWORD len = ::GetEnvironmentVariableW(str::tows(name).c_str(), result.data(), MAX_PATH);
-    result.resize(len);
+    // A result at least as large as the buffer is the required size including the terminator, so the read repeats with that size.
+    DWORD len = ::GetEnvironmentVariableW(wideName.c_str(), result.data(), static_cast<DWORD>(result.size()));
+    while (len >= result.size()) {
+      result.resize(len);
+      len = ::GetEnvironmentVariableW(wideName.c_str(), result.data(), static_cast<DWORD>(result.size()));
+    }
+
+    // A missing variable reads as 0 characters, which returns an empty string.
+    result[len] = L'\0';
+    // NV-DXVK end
 
     return str::fromws(result.data());
   }
 
   // NV-DXVK start: get environment variable with a fallback
+#if !defined(RTX_NO_GETENV_FALLBACK)
   template<>
   bool getEnvVar(const char* name, bool fallback) {
     const std::string& value = getEnvVar(name);
@@ -63,6 +73,7 @@ namespace dxvk::env {
     Config::parseOptionValue(value, result);
     return result;
   }
+#endif
   // NV-DXVK end
 
   bool setEnvVar(const char* name, const char* value) {
@@ -287,7 +298,9 @@ namespace dxvk::env {
   // NV-DXVK end
 
   void setThreadName(const std::string& name) {
+#ifdef TRACY_ENABLE
     TracyCSetThreadName(name.c_str());
+#endif
 
     using SetThreadDescriptionProc = HRESULT (WINAPI *) (HANDLE, PCWSTR);
 

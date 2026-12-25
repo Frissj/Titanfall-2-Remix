@@ -207,6 +207,8 @@ struct BufferSlotTable {
     m_retired.clear();
     m_lastRefFrame.clear();
     m_freeSlots.clear();
+    m_writtenSlices.clear();
+    m_updatedSlots.clear();
     m_map.clear();
     m_retiredCount = 0;
     ++m_clearCount;
@@ -239,6 +241,7 @@ struct BufferSlotTable {
       m_table.push_back(b);
       m_retired.push_back(0);
       m_lastRefFrame.push_back(frameId);
+      m_writtenSlices.push_back(DxvkBufferSliceHandle());
     }
 
     m_map.insert({ b, idx });
@@ -324,10 +327,33 @@ struct BufferSlotTable {
       m_retired[idx] = 0;
       --m_retiredCount;
       m_freeSlots.push_back(idx);
+      m_writtenSlices[idx] = DxvkBufferSliceHandle();
+      m_updatedSlots.push_back(idx);
       ++m_freeCount;
       ++freed;
     }
     return freed;
+  }
+
+  // Slots whose descriptor differs from the one the bindless table was last given:
+  // newly tracked, freed, or RENAMED. The last one is why this compares physical
+  // slices instead of recording track() and reclaim() only. The VGUI structured
+  // buffers are the game's own, and a discard map moves such a buffer to another
+  // slice without changing the DxvkBuffer object, so its slot never changes hands
+  // and the table would keep serving the text of an earlier frame.
+  const std::vector<uint32_t>& getUpdatedSlots() {
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(m_table.size()); ++idx) {
+      const DxvkBufferSliceHandle slice = m_table[idx].getSliceHandle();
+      if (!(slice == m_writtenSlices[idx])) {
+        m_writtenSlices[idx] = slice;
+        m_updatedSlots.push_back(idx);
+      }
+    }
+    return m_updatedSlots;
+  }
+
+  void clearUpdatedSlots() {
+    m_updatedSlots.clear();
   }
 
   const std::vector<BufferType>& getObjectTable() const {
@@ -368,6 +394,9 @@ private:
   std::vector<uint8_t> m_retired;
   std::vector<uint32_t> m_lastRefFrame;
   std::vector<uint32_t> m_freeSlots;
+  // See getUpdatedSlots(). m_updatedSlots may name a slot twice.
+  std::vector<DxvkBufferSliceHandle> m_writtenSlices;
+  std::vector<uint32_t> m_updatedSlots;
   std::unordered_map<BufferType, uint32_t, HashFn, KeyEqual> m_map;
 
   uint32_t m_retiredCount = 0;

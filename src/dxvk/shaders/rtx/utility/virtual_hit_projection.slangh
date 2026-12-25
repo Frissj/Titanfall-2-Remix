@@ -1,0 +1,78 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+struct VirtualHitProjection
+{
+  float depth;
+  float linearViewZ;
+  vec2 screenSpaceMotion;
+  // Holds the distance along the pixel's camera ray that linearViewZ was taken at.
+  float virtualHitDistance;
+};
+
+// NV-DXVK: clamp far hit viewZ into NRD's denoising range.
+// ROOT: NRD denoisingRange is hard-capped at 500000 (NRD max). The reprojected 3D-skybox
+// mountains sit at viewZ 650k-950k, at/beyond that limit, so NRD's viewZ-normalized filtering
+// degrades and zeroes the FAR pixels -> the black mountains (farther = blacker). Clamping the
+// backdrop's viewZ to 200k (well inside NRD's range) lets NRD denoise it with full support.
+// Near geometry (< 200k) is untouched; miss/no-hit pixels are written on a separate path so
+// they are not affected. Hardcoded (NOT a cb field): adding a field to the SHARED RaytraceArgs
+// cb made the incremental build leave other RT shaders on the old cb layout -> garbage bounce
+// counts -> GPU hang. Keep this self-contained to the shaders.
+// Every writer of the linear view Z clamps it, so that the passes which compare it between
+// themselves agree. Whoever inverts it to a distance must not do so at the limit.
+static const float kMaxStoredLinearViewZ = 200000.0f;
+
+float clampStoredLinearViewZ(float linearViewZ)
+{
+  return clamp(linearViewZ, -kMaxStoredLinearViewZ, kMaxStoredLinearViewZ);
+}
+
+// Projects the hit along the pixel's unjittered camera ray; depth is -infinity for a hit at the camera position.
+VirtualHitProjection projectVirtualHit(uvec2 pixelCoordinate, float virtualHitDistance, vec3 virtualMotion)
+{
+  const Ray originalCameraRay = rayCreatePrimaryFromPixel(cb.camera, pixelCoordinate, false);
+  const vec3 virtualHitPosition = rayEvaluate(originalCameraRay, virtualHitDistance);
+  const vec4 projectionSpacePosition = mul(cb.camera.worldToProjectionJittered, vec4(virtualHitPosition, 1.0f));
+  const vec2 ndc = cameraPixelCoordinateToNDC(cb.camera, pixelCoordinate);
+
+  VirtualHitProjection projection;
+  projection.virtualHitDistance = virtualHitDistance;
+  projection.depth = projectionSpacePosition.z / projectionSpacePosition.w;
+  // The primary ray starts at the camera, so direction * distance is the camera-relative hit position.
+  const vec3 translatedHitPosition = originalCameraRay.direction * virtualHitDistance;
+  projection.linearViewZ = clampStoredLinearViewZ(cameraTranslatedWorldPosToLinearViewZ(cb.camera, translatedHitPosition));
+
+  // Forced static-scene motion reprojects the pixel's NDC and depth with the camera alone, leaving surface motion out.
+  if (cb.forceStaticSceneMotionVectors)
+  {
+    projection.screenSpaceMotion = cameraCalcStaticSceneMotionVectorPixel(cb.camera, ndc, projection.depth);
+  }
+  else
+  {
+    const vec2 prevNDC = cameraTranslatedWorldPosToPrevNDC(cb.camera, translatedHitPosition, virtualMotion);
+    projection.screenSpaceMotion = cameraCalcMotionVectorPixel(cb.camera, ndc, prevNDC);
+  }
+
+  return projection;
+}

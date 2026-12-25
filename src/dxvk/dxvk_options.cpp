@@ -65,8 +65,7 @@ namespace dxvk {
     // NV-DXVK end
 
     // NV-DXVK start: tell the user they cant run Remix
-    // Note: NRC 0.15.0.0 requires driver 610.47 or newer.
-    float nvidiaMinDriverFloat = config.getOption<float>("dxvk.nvidiaMinDriver", 610.47f, "DXVK_REMIX_NVIDIA_MIN_DRIVER");
+    float nvidiaMinDriverFloat = config.getOption<float>("dxvk.nvidiaMinDriver", 616.92f, "DXVK_REMIX_NVIDIA_MIN_DRIVER");
     float nvidiaGfnMinDriverFloat = config.getOption<float>("dxvk.nvidiaGfnMinDriver", 527.01f);
     float nvidiaLinuxMinDriverFloat = config.getOption<float>("dxvk.nvidiaLinuxMinDriver", 525.60f);
 
@@ -85,6 +84,7 @@ namespace dxvk {
     // NV-DXVK start: configurable memory allocation chunk sizes
     deviceLocalMemoryChunkSizeMB = config.getOption<uint32_t>("dxvk.deviceLocalMemoryChunkSizeMB", 320);
     otherMemoryChunkSizeMB = config.getOption<uint32_t>("dxvk.otherMemoryChunkSizeMB", 128);
+    hostVisibleDeviceLocalMemoryChunkSizeMB = config.getOption<uint32_t>("dxvk.hostVisibleDeviceLocalMemoryChunkSizeMB", 0);
     // NV-DXVK end
   }
 

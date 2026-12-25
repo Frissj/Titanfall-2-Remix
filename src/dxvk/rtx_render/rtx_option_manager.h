@@ -25,12 +25,16 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <algorithm>
+#include <vector>
 
 #include "../util/xxHash/xxhash.h"
+#include "../util/util_export_macros.h"
 #include "../util/util_fast_cache.h"
 #include "rtx_option.h"  // For RtxOptionImpl static methods
+#include "rtx_option_dynamic.h"
 
 namespace dxvk {
 
@@ -38,10 +42,23 @@ namespace dxvk {
   class DxvkDevice;
   class Config;
 
-  // Helper function to convert and clamp RtxOptionLayer priority value for components
-  inline uint32_t clampComponentLayerPriority(float priorityValue) {
-    uint32_t priority = static_cast<uint32_t>(std::round(priorityValue));
-    return std::clamp(priority, kMinDynamicRtxOptionLayerPriority, kMaxDynamicRtxOptionLayerPriority);
+  enum class ConfigFileLoadFailureBehavior {
+    CreateEmptyLayer,
+    Fail,
+  };
+
+  // Convert and clamp a dynamic RtxOptionLayer priority supplied as a float.
+  inline uint32_t clampDynamicLayerPriority(float priorityValue) {
+    if (!std::isfinite(priorityValue)) {
+      return kMinDynamicRtxOptionLayerPriority;
+    }
+
+    const float roundedPriority = std::round(priorityValue);
+    const float clampedPriority = std::clamp(
+      roundedPriority,
+      static_cast<float>(kMinDynamicRtxOptionLayerPriority),
+      static_cast<float>(kMaxDynamicRtxOptionLayerPriority));
+    return static_cast<uint32_t>(clampedPriority);
   }
 
   // Non-templated helper class for global RtxOption operations
@@ -73,6 +90,16 @@ namespace dxvk {
     // Layer management
     // ============================================================================
     
+    // System layers are created during RtxOptions bootstrap, before the CS thread exists.
+    // After device creation, the layer registry and the layer request state belong to the CS thread.
+    // s_layerMutex only guards the acquire and release bookkeeping.
+    // A returned layer must be dereferenced only on the CS thread.
+    // The Remix API reaches these functions through EmitCs, see "Runtime Control Through the Remix API" in documentation/RemixConfig.md.
+    //
+    // Lock order: the API write mutex, s_layerMutex, the update mutex, the registry write mutex,
+    // and the registry snapshot mutex. A thread may take any of them, but only in this order.
+    // Nothing else is taken while holding the value request queue, namespace registry or rejected-key mutexes.
+
     // Acquire a layer by config path and priority. Creates the layer if it doesn't exist.
     // Increments reference count. Each acquire must be matched with a release (for dynamic layers).
     // System layers (isSystemLayer=true) use reserved priorities and are never released.
@@ -82,10 +109,15 @@ namespace dxvk {
     //   - blendStrength/blendThreshold: Blending parameters (default 1.0/0.1)
     //   - isSystemLayer: If true, validates priority is in system range; if false, clamps to dynamic range
     //   - config: Optional pre-loaded config (if null and configPath is set, loads from file)
+    //   - initiallyEnabled: Enabled state of a newly created layer. A reused layer keeps its state.
+    //   - fileLoadFailureBehavior: What happens when a manager-loaded config file is missing or cannot be read
     static RtxOptionLayer* acquireLayer(
       const std::string& configPath, const RtxOptionLayerKey& layerKey,
       float blendStrength = 1.0f, float blendThreshold = 0.1f,
-      bool isSystemLayer = false, const Config* config = nullptr);
+      bool isSystemLayer = false, const Config* config = nullptr,
+      bool initiallyEnabled = true,
+      ConfigFileLoadFailureBehavior fileLoadFailureBehavior =
+        ConfigFileLoadFailureBehavior::CreateEmptyLayer);
     
     // Release a previously acquired layer. Decrements the reference count.
     // When the count reaches zero, the layer is removed from the system.
@@ -109,9 +141,18 @@ namespace dxvk {
     // Bulk operations on all options
     // ============================================================================
 
+    // Keeps Remix API writes out of code that reads or edits layer values without the update mutex.
+    // applyPendingValues holds it while options resolve and onChange callbacks run, and the menus hold it while they update.
+    // Code that holds it must not call setValueFromString. It is taken before s_layerMutex and the update mutex.
+    // See documentation/RemixConfig.md, "RtxOptionManager".
+    static std::mutex& getApiWriteMutex() { return s_apiWriteMutex; }
+
+    static constexpr int32_t kMaxResolves = 4;
+
     // Apply all pending set() calls, synchronize dirty option layers, and invoke onChange callbacks
     // Call at end of frame in dxvk-cs thread
     // forceOnChange causes callbacks for all dirty options, even if the resolved value is unchanged
+    // Must not be called while holding the API write mutex, s_layerMutex or the update mutex.
     // invokeCallbacks=false resolves values into m_resolvedValue but skips invokeOnChangeCallback for
     //   every dirty option. Used by satellite DLLs (d3d11.dll) that need conf values populated in
     //   their own per-DLL inline-static option storage, but must not run callbacks whose side
@@ -149,15 +190,78 @@ namespace dxvk {
     // Call this only from the dxvk-cs thread.
     static void clearDrawcallTranslationInvalid();
 
+    // ============================================================================
+    // Dynamic options (see documentation/RemixConfig.md, "Dynamic Option Namespaces")
+    // ============================================================================
+
+    // Registers a namespace and synchronously creates and resolves options for its keys in enabled layers.
+    // Any thread, any time. Must not be called while holding s_layerMutex or the update mutex.
+    static bool registerDynamicNamespace(const DynamicOptionNamespace& ns);
+
+    // Validates and queues a value or removal for the next applyPendingValues. Without an explicit layer, the
+    // target follows the namespace flags and the calling thread's RtxOptionLayerTarget, like RtxOption setters.
+    // Requests are dropped if their layer is reloaded, cleared, disabled or replaced before they apply.
+    // Must not be called while holding s_layerMutex or the update mutex.
+    static DynamicOptionResult setDynamicValue(const std::string& key, const std::string& value, const RtxOptionLayer* layer = nullptr);
+    static DynamicOptionResult clearDynamicValue(const std::string& key, const RtxOptionLayer* layer = nullptr);
+
+    // Copies the resolved value of a dynamic option.
+    // withOpinionsOnly: return nullopt unless some layer other than the default layer has a value.
+    static std::optional<DynamicOptionValue> getDynamicValue(const std::string& key, bool withOpinionsOnly = false);
+
+    // Copies the resolved value as conf-file text, using the namespace default for an unset key.
+    // Logs nothing, so callers may poll it.
+    // Returns NotOwned for a key that no option or namespace owns.
+    // Returns InvalidArgument for a malformed namespace key.
+    // Any thread. Must not be called while holding the update mutex.
+    static DynamicOptionResult getResolvedValueAsString(const std::string& key, std::string& outValue);
+
+    // Validates conf-file text for any option and writes it, for remixapi SetConfigVariable.
+    // The value goes to the User Settings layer, or for an option or namespace flagged NoSave,
+    // to the Derived Settings layer, where the runtime writes its own changes to it.
+    // A static option's layer takes the value immediately, as with RtxOption setters, and it resolves at the next applyPendingValues.
+    // Dynamic writes and all writes before the first update are queued for the next applyPendingValues.
+    // Queued values are dropped if their layer is reloaded, cleared, disabled or replaced before they apply.
+    // Waits while another thread holds the API write mutex.
+    // Returns NotOwned for a key that no option or namespace owns.
+    // Returns InvalidArgument for a malformed namespace key, or a value that does not parse.
+    // Any thread. Must not be called while holding the API write mutex, s_layerMutex or the update mutex.
+    static DynamicOptionResult setValueFromString(const std::string& key, const std::string& value);
+
+    // Copies all dynamic options whose full name starts with prefix, sorted by full name.
+    // withOpinionsOnly: skip options that have no value outside the default layer.
+    static std::vector<DynamicOptionEntry> enumerateDynamicOptions(const std::string& prefix, bool withOpinionsOnly);
+
+    // Creates options for keys of registered namespaces present in the layer's config.
+    // Takes only leaf locks, so it is safe under whichever lock the layer's caller holds.
+    static void discoverDynamicOptions(const RtxOptionLayer& layer);
+
   private:
+    static std::mutex s_apiWriteMutex;
     static std::mutex s_layerMutex;
     static bool s_drawcallTranslationInvalid;
     
     // Remove a layer from the registry and all options (internal use only)
     static bool unregisterLayer(const RtxOptionLayer* layer);
+
+    // Applies queued value requests. The caller holds the API write, layer and update mutexes.
+    static void applyValueRequests();
+
+    // Parses conf-file text into the option's value in the layer. Caller holds the update mutex.
+    static void applyValueText(RtxOptionImpl& option, const RtxOptionLayer& layer, const std::string& key, const std::string& text);
+
+    static DynamicOptionResult queueDynamicRequest(const std::string& key, const std::string* value, const RtxOptionLayer* layer);
+
+    // True if any layer other than the default layer has a value. Caller holds the update mutex.
+    static bool hasOpinion(const RtxOptionImpl& option);
+
+    // Returns the option for key, creating an unpublished one in created if needed; nullptr on an
+    // invalid suffix or hash collision. Caller holds the registry write mutex.
+    static RtxOptionImpl* findOrCreateDynamicOptionLocked(const DynamicOptionNamespace& ns, const std::string& key,
+                                                          std::vector<RtxOptionImpl*>& created);
   };
 
 }  // namespace dxvk
 
 // Export function for unit testing
-extern "C" __declspec(dllexport) bool writeMarkdownDocumentation(const char* outputMarkdownFilePath);
+extern "C" REMIXAPI bool writeMarkdownDocumentation(const char* outputMarkdownFilePath);

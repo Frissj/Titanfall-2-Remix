@@ -53,10 +53,7 @@ namespace dxvk {
   }
 
   DxvkDLSS::DxvkDLSS(DxvkDevice* device) : CommonDeviceObject(device), RtxPass(device) {
-    // Trigger DLSS context creation
-    if (!m_dlssContext) {
-      m_dlssContext = device->getCommon()->metaNGXContext().createDLSSContext();
-    };
+    // Feature contexts are created on first use, after asynchronous NGX initialization.
   }
 
   DxvkDLSS::~DxvkDLSS() { }
@@ -76,6 +73,7 @@ namespace dxvk {
     }
   }
 
+  template<>
   NVSDK_NGX_PerfQuality_Value DxvkDLSS::profileToQuality(DLSSProfile profile) {
     NVSDK_NGX_PerfQuality_Value perfQuality = NVSDK_NGX_PerfQuality_Value_Balanced;
     switch (profile)
@@ -95,11 +93,20 @@ namespace dxvk {
     return m_device->getCommon()->metaNGXContext().supportsDLSS();
   }
 
+  bool DxvkDLSS::isSupportChecked() const {
+    return m_device->getCommon()->metaNGXContext().isInitializationComplete();
+  }
+
   bool DxvkDLSS::isEnabled() const {
       return RtxOptions::isDLSSOrRayReconstructionEnabled();
   }
 
   DLSSProfile DxvkDLSS::getAutoProfile(uint32_t displayWidth, uint32_t displayHeight) {
+    // A per-GPU override or the RTX Spark default is final and skips the preset bias below.
+    if (const std::optional<DLSSProfile> hardwareProfile = selectAutoDlssMode(GpuOverrides::getDlssMode(), GpuProfile::isRtxSpark())) {
+      return *hardwareProfile;
+    }
+
     DLSSProfile desiredProfile = DLSSProfile::UltraPerf;
 
     // Standard display resolution based DLSS config
@@ -151,14 +158,23 @@ namespace dxvk {
     // Update our requested profile
     mProfile = profile;
 
-    const NVSDK_NGX_PerfQuality_Value perfQuality = profileToQuality(mActualProfile);
+    const NVSDK_NGX_PerfQuality_Value perfQuality = profileToQuality<NVSDK_NGX_PerfQuality_Value>(mActualProfile);
     if (!m_dlssContext) {
       m_dlssContext = m_device->getCommon()->metaNGXContext().createDLSSContext();
     }
-    const auto optimalSettings = m_dlssContext->queryOptimalSettings(displaySize, perfQuality);
 
-    mInputSize[0] = outRenderSize[0] = optimalSettings.optimalRenderSize[0];
-    mInputSize[1] = outRenderSize[1] = optimalSettings.optimalRenderSize[1];
+    NGXDLSSContext::OptimalSettings optimalSettings;
+    if (m_dlssContext && m_dlssContext->queryOptimalSettings(displaySize, perfQuality, optimalSettings)) {
+      mInputSize[0] = optimalSettings.optimalRenderSize[0];
+      mInputSize[1] = optimalSettings.optimalRenderSize[1];
+    } else {
+      // The display size is always a valid DLSS input size.
+      mInputSize[0] = displaySize[0];
+      mInputSize[1] = displaySize[1];
+    }
+
+    outRenderSize[0] = mInputSize[0];
+    outRenderSize[1] = mInputSize[1];
 
     mDLSSOutputSize[0] = displaySize[0];
     mDLSSOutputSize[1] = displaySize[1];
@@ -179,6 +195,28 @@ namespace dxvk {
   void DxvkDLSS::getOutputSize(uint32_t& width, uint32_t& height) const {
     width = mDLSSOutputSize[0];
     height = mDLSSOutputSize[1];
+  }
+
+  void DxvkDLSS::handleFeatureFailure(const char* pFeatureName) const {
+    // Ultra Performance needs the least memory, so it is tried before giving up on the upscaler.
+    std::string action;
+
+    if (mActualProfile != DLSSProfile::UltraPerf) {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in ", dlssProfileToString(mActualProfile), " mode. Retrying in Ultra Performance mode."));
+      RtxOptions::qualityDLSS.setDeferred(DLSSProfile::UltraPerf);
+      action = str::format("Remix lowered the DLSS mode from ", dlssProfileToString(mActualProfile), " to Ultra Performance.");
+    } else {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in Ultra Performance mode. Switching to TAA-U."));
+      RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
+      action = "Remix switched the upscaler to TAA-U.";
+    }
+
+    showNGXFeatureFailure(m_device, str::format(pFeatureName, " failed to start"), action);
+  }
+
+  void DxvkDLSS::writeFallbackOutput(Rc<RtxContext>& ctx, const Resources::RaytracingOutput& rtOutput) {
+    RtxContext::blitImageHelper(ctx.ptr(), rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read),
+      rtOutput.m_finalOutput.resource(Resources::AccessType::Write).image, VK_FILTER_LINEAR);
   }
 
   bool DxvkDLSS::useDlssAutoExposure() const {
@@ -215,7 +253,13 @@ namespace dxvk {
 
     {
       // Hack to bypass ownership check for aliased resources
-      rtOutput.m_rayReconstructionHitDistance.view(Resources::AccessType::Write);
+      rtOutput.m_downscaled.rayReconstructionHitDistance.view(Resources::AccessType::Write);
+    }
+
+    if (!m_dlssContext) {
+      handleFeatureFailure("DLSS");
+      writeFallbackOutput(ctx, rtOutput);
+      return;
     }
 
     {
@@ -228,12 +272,12 @@ namespace dxvk {
       float motionVectorScale[2] = { 1.f,1.f };
 
       std::vector<Rc<DxvkImageView>> pInputs = {
-        rtOutput.m_compositeOutput.view(Resources::AccessType::Read),
-        rtOutput.m_primaryScreenSpaceMotionVector.view,
-        rtOutput.m_primaryDepth.view,
+        rtOutput.m_downscaled.compositeOutput.view(Resources::AccessType::Read),
+        rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view,
+        rtOutput.m_downscaled.primaryDepth.view,
         rtOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal().view(Resources::AccessType::Read),
-        rtOutput.m_primaryAlbedo.view,
-        rtOutput.m_sharedBiasCurrentColorMask.view(Resources::AccessType::Read)
+        rtOutput.m_downscaled.primaryAlbedo.view,
+        rtOutput.m_downscaled.sharedBiasCurrentColorMask.view(Resources::AccessType::Read)
       };
 
       const DxvkAutoExposure& autoExposure = device()->getCommon()->metaAutoExposure();
@@ -242,7 +286,7 @@ namespace dxvk {
       }
 
       std::vector<Rc<DxvkImageView>> pOutputs = {
-        rtOutput.m_sharedBiasCurrentColorMask.view(Resources::AccessType::Write),
+        rtOutput.m_downscaled.sharedBiasCurrentColorMask.view(Resources::AccessType::Write),
         rtOutput.m_finalOutput.view(Resources::AccessType::Write)
       };
 
@@ -276,21 +320,21 @@ namespace dxvk {
 
       barriers.recordCommands(ctx->getCommandList());
 
-      auto motionVectorInput = &rtOutput.m_primaryScreenSpaceMotionVector;
-      auto depthInput = &rtOutput.m_primaryDepth;
+      auto motionVectorInput = &rtOutput.m_downscaled.primaryScreenSpaceMotionVector;
+      auto depthInput = &rtOutput.m_downscaled.primaryDepth;
       // Note: Texture contains specular albedo in this case as DLSS happens after demodulation
-      auto specularAlbedoInput = &rtOutput.m_primarySpecularAlbedo.resource(Resources::AccessType::Read);
+      auto specularAlbedoInput = &rtOutput.m_downscaled.primarySpecularAlbedo.resource(Resources::AccessType::Read);
       m_dlssContext->setWorldToViewMatrix(camera.getWorldToView());
       m_dlssContext->setViewToProjectionMatrix(camera.getViewToProjection());
 
       // Note: Add texture inputs added here to the pInputs array above to properly access the images.
       NGXDLSSContext::NGXBuffers buffers;
-      buffers.pUnresolvedColor = &rtOutput.m_compositeOutput.resource(Resources::AccessType::Read);
+      buffers.pUnresolvedColor = &rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::Read);
       buffers.pResolvedColor = &rtOutput.m_finalOutput.resource(Resources::AccessType::Read);
       buffers.pMotionVectors = motionVectorInput;
       buffers.pDepth = depthInput;
       buffers.pExposure = &autoExposure.getExposureTexture();
-      buffers.pBiasCurrentColorMask = &rtOutput.m_sharedBiasCurrentColorMask.resource(Resources::AccessType::Read);
+      buffers.pBiasCurrentColorMask = &rtOutput.m_downscaled.sharedBiasCurrentColorMask.resource(Resources::AccessType::Read);
 
       NGXDLSSContext::NGXSettings settings;
       settings.resetAccumulation = resetHistory;
@@ -301,7 +345,9 @@ namespace dxvk {
       settings.motionVectorScale[0] = motionVectorScale[0];
       settings.motionVectorScale[1] = motionVectorScale[1];
 
-      m_dlssContext->evaluateDLSS(ctx, buffers, settings);
+      if (!m_dlssContext->evaluateDLSS(ctx, buffers, settings)) {
+        handleFeatureFailure("DLSS");
+      }
 
       for (auto output : pOutputs) {
         barriers.accessImage(
@@ -333,11 +379,16 @@ namespace dxvk {
     if (!m_dlssContext) {
       m_dlssContext = m_device->getCommon()->metaNGXContext().createDLSSContext();
     }
+
+    if (!m_dlssContext) {
+      return;
+    }
+
     m_dlssContext->releaseNGXFeature();
 
     // Note: Use "actual profile" here not the set profile as this value should have any auto profiles resolved to an actual DLSS profile which is
     // required for initializing DLSS.
-    const NVSDK_NGX_PerfQuality_Value perfQuality = profileToQuality(mActualProfile);
+    const NVSDK_NGX_PerfQuality_Value perfQuality = profileToQuality<NVSDK_NGX_PerfQuality_Value>(mActualProfile);
 
     // DLSSPreset enum values match the NGX preset enum, so a direct cast is valid.
     // Fall back to the default preset for any unexpected/out-of-range value.
@@ -354,6 +405,9 @@ namespace dxvk {
       break;
     }
 
-    m_dlssContext->initialize(renderContext, mInputSize, mDLSSOutputSize, mIsHDR, mInverseDepth, mAutoExposure, false, dlssPreset, perfQuality);
+    // A context without a feature would leave the output unwritten, so it is dropped and dispatch() falls back.
+    if (!m_dlssContext->initialize(renderContext, mInputSize, mDLSSOutputSize, mIsHDR, mInverseDepth, mAutoExposure, false, dlssPreset, perfQuality)) {
+      m_dlssContext = nullptr;
+    }
   }
 }

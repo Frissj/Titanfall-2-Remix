@@ -389,7 +389,7 @@ namespace dxvk {
 
     // Temporal accumulation needs valid motion vectors; without them fall back to the stateless
     // behaviour rather than reprojecting with garbage.
-    const bool motionAvailable = rtOutput.m_primaryScreenSpaceMotionVector.image != nullptr;
+    const bool motionAvailable = rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image != nullptr;
     const bool accumulate = temporalAccumulation() && motionAvailable;
 
     // On a camera cut or an engine-level history reset the motion vectors describe a
@@ -509,7 +509,7 @@ namespace dxvk {
     if (accumulate) {
       ScopedGpuProfileZone(ctx, "Auto Exposure Plus Temporal");
 
-      const VkExtent3D motionExtent = rtOutput.m_primaryScreenSpaceMotionVector.image->info().extent;
+      const VkExtent3D motionExtent = rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image->info().extent;
 
       // Same form the base auto exposure uses, so that matching the speeds actually produces
       // matching settling behaviour rather than merely matching numbers.
@@ -526,7 +526,7 @@ namespace dxvk {
       ctx->bindResourceView(AUTO_EXPOSURE_PLUS_TEMPORAL_CURRENT_INPUT, m_fused.view, nullptr);
       ctx->bindResourceView(AUTO_EXPOSURE_PLUS_TEMPORAL_HISTORY_INPUT, m_fusedAccum[readIndex].view, nullptr);
       ctx->bindResourceSampler(AUTO_EXPOSURE_PLUS_TEMPORAL_HISTORY_INPUT, linearSampler);
-      ctx->bindResourceView(AUTO_EXPOSURE_PLUS_TEMPORAL_MOTION_INPUT, rtOutput.m_primaryScreenSpaceMotionVector.view, nullptr);
+      ctx->bindResourceView(AUTO_EXPOSURE_PLUS_TEMPORAL_MOTION_INPUT, rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view, nullptr);
       ctx->bindResourceView(AUTO_EXPOSURE_PLUS_TEMPORAL_OUTPUT, m_fusedAccum[writeIndex].view, nullptr);
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposurePlusTemporalShader::getShader());
       ctx->dispatch(pyramidWorkgroups.width, pyramidWorkgroups.height, pyramidWorkgroups.depth);

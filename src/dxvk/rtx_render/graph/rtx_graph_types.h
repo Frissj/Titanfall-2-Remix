@@ -27,6 +27,7 @@
 #include <string_view>
 
 #include "dxvk_context.h"
+#include "../util/util_export_macros.h"
 #include "../util/util_fast_cache.h"
 #include "../util/util_vector.h"
 #include "../util/xxHash/xxhash.h"
@@ -492,7 +493,10 @@ struct RtGraphTopology {
 
 // Stores the initial values used to when creating an instance of a graph.
 struct RtGraphState {
-  const RtGraphTopology& topology;
+  // Shared rather than a reference: a GraphInstance outlives its source AssetReplacement
+  // (cleared in the same frame-end that invalidates the bucket, GC'd the next), and the
+  // topology must survive that window. shared_ptr also keeps RtGraphState copyable.
+  std::shared_ptr<const RtGraphTopology> topology;
   std::vector<RtComponentPropertyValue> values;
   std::string primPath;
 };
@@ -527,10 +531,5 @@ public:
 }  // namespace dxvk
 
 // Export functions for unit testing
-#ifdef _WIN32
-extern "C" __declspec(dllexport) bool writeAllOGNSchemas(const char* outputFolderPath);
-extern "C" __declspec(dllexport) bool writeAllMarkdownDocs(const char* outputFolderPath);
-#else
-extern "C" __attribute__((visibility("default"))) bool writeAllOGNSchemas(const char* outputFolderPath);
-extern "C" __attribute__((visibility("default"))) bool writeAllMarkdownDocs(const char* outputFolderPath);
-#endif
+extern "C" REMIXAPI bool writeAllOGNSchemas(const char* outputFolderPath);
+extern "C" REMIXAPI bool writeAllMarkdownDocs(const char* outputFolderPath);

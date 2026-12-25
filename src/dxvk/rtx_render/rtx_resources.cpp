@@ -23,6 +23,8 @@
 #include "rtx_resources.h"
 #include "dxvk_device.h"
 #include "dxvk_context.h"
+#include "dxvk_memory_diagnostics.h"
+#include "../imgui/dxvk_imgui.h"
 #include "../util/util_blueNoise_128x128x64.h"
 #include <rtxdi/RtxdiParameters.h>
 #include "rtx/pass/raytrace_args.h"
@@ -41,7 +43,10 @@
 #include "rtx_texture_manager.h"
 #include "rtx_debug_view.h"
 #include "rtx_xess.h"
+#include "rtx_sparse_rendering.h"
+#include "rtx_restir_gi_rayquery.h"
 #include "rtx_ray_reconstruction.h"
+#include "rtx_rtxdi_rayquery.h"
 #include "../util/util_global_time.h"
 
 namespace dxvk {
@@ -132,8 +137,16 @@ namespace dxvk {
     return resource;
   }
 
+  Resources::Resource Resources::createObjectPickingImage(Rc<DxvkContext>& ctx, const VkExtent3D& extent) {
+    return createImageResource(ctx, "primary object picking", extent, VK_FORMAT_R32_UINT);
+  }
+
   Resources::SharedResource::SharedResource(Resources::Resource&& _resource)
     : resource(std::move(_resource)) {
+  }
+
+  Resources::SharedResource::SharedResource(Rc<DxvkBuffer>&& _buffer)
+    : buffer(std::move(_buffer)) {
   }
 
   Resources::AliasedResource::AliasedResource(Rc<DxvkContext>& ctx,
@@ -220,6 +233,29 @@ namespace dxvk {
 #endif
   }
 
+  Resources::AliasedResource::AliasedResource(const Resources::AliasedResource& other, const char* name)
+    : m_device(other.m_device)
+    , m_sharedResource(other.m_sharedResource)
+    , m_view(other.m_view)
+#ifdef REMIX_DEVELOPMENT
+    , m_thisObjectAddress(std::make_shared<const Resources::AliasedResource*>(this))
+    , m_name(name)
+#endif
+  {
+  }
+
+  Resources::AliasedResource::AliasedResource(DxvkDevice* device, Rc<DxvkBuffer>&& buffer, const char* name)
+    : m_device(device)
+    , m_sharedResource(new SharedResource(std::move(buffer)))
+#ifdef REMIX_DEVELOPMENT
+    , m_thisObjectAddress(std::make_shared<const Resources::AliasedResource*>(this))
+    , m_name(name)
+#endif
+  {
+    // A new buffer's contents are undefined, so its first handle is taken to have written it.
+    registerAccess(AccessType::Write);
+  }
+
   Resources::AliasedResource& Resources::AliasedResource::operator=(Resources::AliasedResource&& other) {
     if (this != &other) {
       m_device = other.m_device;
@@ -249,6 +285,13 @@ namespace dxvk {
   }
 
   Rc<DxvkImage> Resources::AliasedResource::image(Resources::AccessType accessType, bool isAccessedByGPU) const {
+    // NV-DXVK: several aliased images are only allocated while a pass needs them, and our
+    // readback probes ask for whatever is there. Answer null for one that is not allocated,
+    // as view() does, before registerAccess touches a device pointer that is also unset.
+    if (m_sharedResource == nullptr) {
+      return nullptr;
+    }
+
     registerAccess(accessType, isAccessedByGPU);
 
     return m_sharedResource->resource.image;
@@ -264,7 +307,7 @@ namespace dxvk {
 
   bool Resources::AliasedResource::ownsResource() const {
 #ifdef REMIX_DEVELOPMENT
-    return !m_sharedResource->owner.expired() && m_sharedResource->owner.lock() == m_thisObjectAddress;
+    return m_sharedResource != nullptr && !m_sharedResource->owner.expired() && m_sharedResource->owner.lock() == m_thisObjectAddress;
 #else
     return true;
 #endif
@@ -345,29 +388,65 @@ namespace dxvk {
     return m_view.ptr() == other.m_view.ptr();
   }
 
+  Resources::AliasedBuffer::AliasedBuffer(DxvkDevice* device, Rc<DxvkBuffer>&& buffer, const char* name)
+    : AliasedResource(device, std::move(buffer), name) {
+  }
+
+  Resources::AliasedBuffer::AliasedBuffer(const AliasedBuffer& other, const char* name)
+    : AliasedResource(other, name) {
+  }
+
+  DxvkBufferSlice Resources::AliasedBuffer::slice(AccessType accessType, bool isAccessedByGPU) const {
+    registerAccess(accessType, isAccessedByGPU);
+
+    return DxvkBufferSlice(sharedBuffer(), 0, sharedBuffer()->info().size);
+  }
+
   Resources::Resources(DxvkDevice* device)
     : CommonDeviceObject(device) { }
 
-  void Resources::createRaytracingOutput(Rc<DxvkContext>& ctx, const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent) {
-    ScopedCpuProfileZone();
-
-    assert(targetExtent.width > 0 && targetExtent.height > 0 && targetExtent.depth > 0);
-
-    if (m_downscaledExtent != downscaledExtent) {
-      m_downscaledExtent = downscaledExtent;
-
-      createDownscaledResources(ctx);
+  bool Resources::validateRaytracingOutput(const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent) const {
+    if (!m_raytracingOutput.isReady() || m_targetExtent != targetExtent || m_downscaledExtent != downscaledExtent) {
+      return false;
     }
 
-    if (targetExtent != m_targetExtent) {
-      m_targetExtent = targetExtent;
-
-      createTargetResources(ctx);
-    }
+    return areDownscaledResourcesCurrent();
   }
 
-  bool Resources::validateRaytracingOutput(const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent) const {
-    return m_raytracingOutput.isReady() && m_targetExtent == targetExtent && m_downscaledExtent == downscaledExtent;
+  // Whether the option-dependent parts of the downscaled allocation still match the options, which can change without a resize.
+  bool Resources::areDownscaledResourcesCurrent() const {
+    const SparseRendering::CompactedStorageLayout compactedStorage =
+      device()->getCommon()->metaSparseRendering().calculateCompactedStorageLayout(m_downscaledExtent);
+
+    return compactedStorage.capacity == m_compactedStorageCapacity &&
+           compactedStorage.squaresPerRow == m_compactedStorageSquaresPerRow &&
+           needsDisocclusionMaskForRR(compactedStorage.capacity) == m_disocclusionMaskForRRAllocated &&
+           needsRtxdiGradientResources() == m_rtxdiGradientResourcesAllocated &&
+           needsRtxdiIlluminanceResources() == m_rtxdiIlluminanceResourcesAllocated;
+  }
+
+  bool Resources::needsRtxdiGradientResources() const {
+    if (!RtxOptions::useRTXDI() || !DxvkRtxdiRayQuery::enableDenoiserGradient()) {
+      return false;
+    }
+
+    const bool restirGIValidatesLighting = RtxOptions::useReSTIRGI() && DxvkReSTIRGIRayQuery::validateLightingChange();
+    return needsNrdDenoisingGuideResources() || restirGIValidatesLighting;
+  }
+
+  // Best-light sampling ranks lights by the current illuminance, so it needs the pair even without gradients.
+  bool Resources::needsRtxdiIlluminanceResources() const {
+    if (!RtxOptions::useRTXDI()) {
+      return false;
+    }
+
+    return needsRtxdiGradientResources() || DxvkRtxdiRayQuery::enableBestLightSampling();
+  }
+
+  // Ray Reconstruction reads the mask only when it is blurred.
+  // When it is not blurred, the compacted GBuffer leaves the mask out, and the surface index it would share stays compacted.
+  bool Resources::needsDisocclusionMaskForRR(const uint32_t compactedStorageCapacity) const {
+    return compactedStorageCapacity == 0 || DxvkRayReconstruction::enableDisocclusionMaskBlur();
   }
 
   bool Resources::needsNrdDenoisingGuideResources() const {
@@ -376,22 +455,147 @@ namespace dxvk {
            !RtxOptions::useDenoiserReferenceMode();
   }
 
-  // Tracks the denoiser at frame granularity rather than through a resolution reset, so toggling the denoiser
-  // does not cost a waitForIdle and a full downscaled resource rebuild.
+  bool Resources::needsPrimaryDenoisingNormal() const {
+    return needsNrdDenoisingGuideResources() || m_rtxdiGradientResourcesAllocated;
+  }
+
+  // In-flight frame generation holds its own references, so the entries can be dropped immediately.
+  // Toggling frame generation reallocates only the queues rather than every render resolution resource.
+  void Resources::createDlfgResourceQueues(Rc<DxvkContext>& ctx) {
+    const bool queueIsNeeded = ctx->isDLFGEnabled();
+    ResourceQueue& motionVectorQueue = m_raytracingOutput.m_downscaled.dlfgScreenSpaceMotionVectorQueue;
+    ResourceQueue& depthQueue = m_raytracingOutput.m_downscaled.dlfgDepthQueue;
+    const Resource& firstDepth = depthQueue[0];
+    const bool isCurrent = queueIsNeeded
+      ? firstDepth.isValid() && firstDepth.image->info().extent == m_downscaledExtent
+      : !firstDepth.isValid();
+
+    if (isCurrent) {
+      return;
+    }
+
+    // Pixels that are never written read as a ray miss, so that frame generation does not interpolate garbage.
+    const VkClearColorValue missDepth = { ctx->getCommonObjects()->getSceneManager().getGlobals().clearColorDepth, 0.0f, 0.0f, 0.0f };
+
+    for (uint32_t queueIndex = 0; queueIndex < kDLFGMaxGPUFramesInFlight; ++queueIndex) {
+      Resource& motionVector = motionVectorQueue[queueIndex];
+      Resource& depth = depthQueue[queueIndex];
+
+      if (queueIsNeeded) {
+        motionVector = createImageResource(ctx, std::string("dlfg screen space motion vector " + std::to_string(queueIndex)).c_str(), m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
+        depth = createImageResource(ctx, std::string("dlfg depth " + std::to_string(queueIndex)).c_str(), m_downscaledExtent, VK_FORMAT_R32_SFLOAT,
+                                    1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT, missDepth);
+      } else {
+        motionVector.reset();
+        depth.reset();
+      }
+    }
+
+    motionVectorQueue.rewind();
+    depthQueue.rewind();
+  }
+
+  // Tracks the denoiser per frame, so guide-only changes skip a full rebuild; flipping the RTXDI gradient or illuminance requirement still rebuilds.
   void Resources::createNrdDenoisingGuideResources(Rc<DxvkContext>& ctx) {
     const bool resourcesAreNeeded = needsNrdDenoisingGuideResources();
+
+    const bool primaryNormalIsNeeded = needsPrimaryDenoisingNormal();
+
+    if (primaryNormalIsNeeded != m_primaryDenoisingNormalAllocated) {
+      if (primaryNormalIsNeeded) {
+        m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "primary virtual world shading normal perceptual roughness denoising", true);
+      } else {
+        m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
+      }
+
+      // Re-aliased in onFrameBegin, so it never holds on to a host that was freed.
+      m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition.reset();
+      m_primaryDenoisingNormalAllocated = primaryNormalIsNeeded;
+    }
 
     if (resourcesAreNeeded == m_nrdDenoisingGuideResourcesAllocated) {
       return;
     }
 
     if (resourcesAreNeeded) {
-      m_raytracingOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness denoising", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+      m_raytracingOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness denoising", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     } else {
-      m_raytracingOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
+      m_raytracingOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
     }
 
     m_nrdDenoisingGuideResourcesAllocated = resourcesAreNeeded;
+  }
+
+  void Resources::updateDlssNeuralRenderingResources(Rc<DxvkContext>& ctx) {
+    const bool resourcesAreNeeded =
+      device()->getCommon()->metaDlssNeuralRendering().useDlssNeuralRendering();
+
+    if (resourcesAreNeeded == m_dlssNeuralRenderingResourcesAllocated) {
+      return;
+    }
+
+    if (resourcesAreNeeded) {
+      m_raytracingOutput.m_controlMask =
+        createImageResource(ctx, "DLSS-NR Control Mask texture", m_downscaledExtent, VK_FORMAT_R8G8B8A8_UNORM,
+        1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, 8, { 1, 1, 1, 1 });
+      createNeuralRenderingOutput(ctx);
+    } else {
+      m_raytracingOutput.m_controlMask.reset();
+      m_raytracingOutput.m_neuralRenderingOutput.reset();
+    }
+
+    m_dlssNeuralRenderingResourcesAllocated = resourcesAreNeeded;
+  }
+
+  void Resources::setAovRequests(uint32_t raw, bool coverage) {
+    m_rawAovRequests = raw;
+    m_coverageAovRequested = coverage;
+  }
+
+  void Resources::updateOptionalResources(Rc<DxvkContext>& ctx) {
+    struct OptionalResource {
+      Resource& resource;
+      const char* name;
+      VkFormat format;
+      bool enabled;
+    };
+    // Only need the guide buffer if RR is enabled and the guide is enabled
+    const bool colorBeforeTransparencyGuide = device()->getCommon()->metaRayReconstruction().useRayReconstruction() && DxvkRayReconstruction::enableColorBeforeTransparencyGuide();
+    const bool viewDistanceFade = ViewDistanceOptions::distanceMode() == ViewDistanceMode::CoherentNoiseSmoothPrimary;
+    OptionalResource resources[] = {
+      { m_raytracingOutput.m_primaryWorldPositionRaw, "primary world position raw", VK_FORMAT_R32G32B32A32_SFLOAT, rawAovEnabled(kRawAovWorldPosition) },
+      { m_raytracingOutput.m_primaryTexcoordsRaw, "primary texcoords raw", VK_FORMAT_R32G32B32A32_SFLOAT, rawAovEnabled(kRawAovTexcoords) },
+      { m_raytracingOutput.m_primaryNormalF32, "primary normal F32", VK_FORMAT_R32G32B32A32_SFLOAT, rawAovEnabled(kRawAovNormal) },
+      { m_raytracingOutput.m_primaryCoverage, "primary coverage", VK_FORMAT_R32_SFLOAT, coverageAovEnabled() },
+      { m_raytracingOutput.m_primaryForegroundRadiance, "primary foreground radiance", VK_FORMAT_R16G16B16A16_SFLOAT, viewDistanceFade || colorBeforeTransparencyGuide }, // Composite adds this back into the frame
+      { m_raytracingOutput.m_primaryForegroundAttenuation, "primary foreground attenuation", VK_FORMAT_R32_UINT, colorBeforeTransparencyGuide },
+      // Same format for the guide buffer as the the composite output buffer
+      { m_raytracingOutput.m_colorBeforeTransparency, "color before transparency guide", VK_FORMAT_R16G16B16A16_SFLOAT, colorBeforeTransparencyGuide },
+    };
+    const auto needsUpdate = [&](const OptionalResource& entry) {
+      return entry.enabled ? !entry.resource.isValid() || entry.resource.image->info().extent != m_downscaledExtent
+                           : entry.resource.isValid();
+    };
+    if (std::none_of(std::begin(resources), std::end(resources), needsUpdate)) {
+      return;
+    }
+
+    ctx->getDevice()->waitForIdle();
+    for (auto& entry : resources) {
+      if (needsUpdate(entry)) {
+        entry.resource = entry.enabled ? createImageResource(ctx, entry.name, m_downscaledExtent, entry.format) : Resource{};
+      }
+    }
+  }
+
+  void Resources::releaseOptionalResources() {
+    m_raytracingOutput.m_primaryWorldPositionRaw.reset();
+    m_raytracingOutput.m_primaryTexcoordsRaw.reset();
+    m_raytracingOutput.m_primaryNormalF32.reset();
+    m_raytracingOutput.m_primaryCoverage.reset();
+    m_raytracingOutput.m_primaryForegroundRadiance.reset();
+    m_raytracingOutput.m_primaryForegroundAttenuation.reset();
+    m_raytracingOutput.m_colorBeforeTransparency.reset();
   }
 
   void Resources::onFrameBegin(
@@ -402,6 +606,7 @@ namespace dxvk {
     const VkExtent3D& targetExtent,
     bool resetHistory,
     bool isCameraCut) {
+    updateOptionalResources(ctx);
 
     FrameBeginContext frameBeginCtx;
     frameBeginCtx.downscaledExtent = downscaledExtent;
@@ -411,6 +616,8 @@ namespace dxvk {
     frameBeginCtx.isCameraCut = isCameraCut;
 
     executeFrameBeginEventList(m_onFrameBegin, ctx, frameBeginCtx);
+
+    updateDlssNeuralRenderingResources(ctx);
 
     if (ctx->isDLFGEnabled()) {
       const uint32_t currentFrameId = ctx->getDevice()->getCurrentFrameId();
@@ -432,11 +639,36 @@ namespace dxvk {
 
     createNrdDenoisingGuideResources(ctx);
 
+    createDlfgResourceQueues(ctx);
+
+    // The per-frame resources use the recorded extent, so that they stay on the layout the rest of the compacted set uses.
+    const VkExtent3D compactedExtent = m_compactedStorageExtent;
+
+    // A resource with no alias host is kept across frames; constructing it allocates and clears a new image.
+    auto keepOrCreate = [&](AliasedResource& resource, const VkExtent3D& extent, const VkFormat format, const char* name) {
+      if (resource.empty() || resource.imageInfo().extent != extent || resource.imageInfo().format != format) {
+        resource = AliasedResource(ctx, extent, format, name);
+      }
+    };
+
     // Alias resources that alias to different resources frame to frame
-    m_raytracingOutput.m_secondaryConeRadius = AliasedResource(m_raytracingOutput.getCurrentRtxdiConfidence(), ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Secondary Cone Radius");
-    m_raytracingOutput.m_sharedIntegrationSurfacePdf = AliasedResource(m_raytracingOutput.getCurrentRtxdiIlluminance(), ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Shared Integration Surface PDF");
-    m_raytracingOutput.m_rayReconstructionHitDistance = AliasedResource(m_raytracingOutput.getCurrentRtxdiConfidence(), ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "DLSS-RR Hit Distance");
-    m_raytracingOutput.m_gbufferPSRData[0] = AliasedResource(m_raytracingOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal(), ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "GBuffer PSR Data 0");
+    // Shares the confidence texture, which is idle until RTXDI computes it, unless it was never allocated.
+    if (m_rtxdiGradientResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.secondaryConeRadius = AliasedResource(m_raytracingOutput.getCurrentRtxdiConfidence(), ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Secondary Cone Radius");
+    } else {
+      keepOrCreate(m_raytracingOutput.m_downscaled.secondaryConeRadius, compactedExtent, VK_FORMAT_R16_SFLOAT, "Secondary Cone Radius");
+    }
+    // SHaRC update paths and primary queries read the surface PDF after direct lighting overwrites the RTXDI illuminance, so it is not shared.
+    keepOrCreate(m_raytracingOutput.m_downscaled.sharedIntegrationSurfacePdf, compactedExtent, VK_FORMAT_R16_SFLOAT, "Shared Integration Surface PDF");
+    // Shares the confidence texture, which is idle by the time RR runs, unless it was never allocated.
+    // Its host must have the same format, because NGX reads the format of the image rather than of the view.
+    if (m_rtxdiGradientResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.rayReconstructionHitDistance = AliasedResource(m_raytracingOutput.getCurrentRtxdiConfidence(), ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "DLSS-RR Hit Distance");
+    } else {
+      keepOrCreate(m_raytracingOutput.m_downscaled.rayReconstructionHitDistance, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "DLSS-RR Hit Distance");
+    }
+    // Shares a primary world position the GBuffer writes once the PSR passes have read this scratch back.
+    m_raytracingOutput.m_downscaled.gbufferPSRData[0] = AliasedResource(m_raytracingOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal(), ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "GBuffer PSR Data 0");
 
     // Alias resources depends on RTX Denoising and GI Options
     // TODO: We should automatically assign available resources at run-time instead of manually figure it out.
@@ -444,60 +676,75 @@ namespace dxvk {
     bool isConditionalAliasingsShareSameView = true;
     static bool cachedIsRayReconstructionEnabled = RtxOptions::isRayReconstructionEnabled();
     if (RtxOptions::isRayReconstructionEnabled()) {
-      // Reset aliasing for m_primaryRtxdiTemporalPosition only when the RR setting is toggled between enabled and disabled
-      if (cachedIsRayReconstructionEnabled != RtxOptions::isRayReconstructionEnabled() || m_raytracingOutput.m_primaryRtxdiTemporalPosition.empty()) {
-        m_raytracingOutput.m_primaryRtxdiTemporalPosition = AliasedResource(m_raytracingOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising, ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "primary rtxdi temporal position", true);
+      // Reset aliasing for m_primaryRtxdiTemporalPosition only when the RR setting is toggled between enabled and disabled.
+      // Its host goes unallocated while nothing reads either of them, see needsPrimaryDenoisingNormal.
+      if (m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.empty()) {
+        m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition.reset();
+      } else if (cachedIsRayReconstructionEnabled != RtxOptions::isRayReconstructionEnabled() || m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition.empty()) {
+        m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition = AliasedResource(m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising, ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "primary rtxdi temporal position", true);
       }
 
       if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache && RtxOptions::captureDebugImage() == false) {
-        m_raytracingOutput.m_indirectRadianceHitDistance = AliasedResource(m_raytracingOutput.m_primaryVirtualMotionVector, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
+        m_raytracingOutput.m_downscaled.indirectRadianceHitDistance = AliasedResource(m_raytracingOutput.m_downscaled.primaryVirtualMotionVector, ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
 
         // m_primaryRtxdiTemporalPosition and m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising has different format, so they have different image views
-        isConditionalAliasingsShareSameView = m_raytracingOutput.m_indirectRadianceHitDistance.sharesTheSameView(m_raytracingOutput.m_primaryVirtualMotionVector);
+        isConditionalAliasingsShareSameView = m_raytracingOutput.m_downscaled.indirectRadianceHitDistance.sharesTheSameView(m_raytracingOutput.m_downscaled.primaryVirtualMotionVector);
       } else {
         // Indirect Radiance HitT can't be aliased when using ReSTIR-GI and DLSS-RR is enabled, or debug view is enabled
-        m_raytracingOutput.m_indirectRadianceHitDistance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
+        m_raytracingOutput.m_downscaled.indirectRadianceHitDistance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
       }
     } else {
       // Reset aliasing for m_primaryRtxdiTemporalPosition only when the RR setting is toggled between enabled and disabled
-      if (cachedIsRayReconstructionEnabled != RtxOptions::isRayReconstructionEnabled() || m_raytracingOutput.m_primaryRtxdiTemporalPosition.empty()) {
-        m_raytracingOutput.m_primaryRtxdiTemporalPosition = AliasedResource(m_raytracingOutput.m_primaryDepthDLSSRR, ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "primary rtxdi temporal position", true);
+      if (cachedIsRayReconstructionEnabled != RtxOptions::isRayReconstructionEnabled() || m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition.empty()) {
+        m_raytracingOutput.m_downscaled.primaryRtxdiTemporalPosition = AliasedResource(m_raytracingOutput.m_downscaled.primaryDepthDLSSRR, ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "primary rtxdi temporal position", true);
       }
-      m_raytracingOutput.m_indirectRadianceHitDistance = AliasedResource(m_raytracingOutput.m_primaryWorldShadingNormalDLSSRR, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
+      // Both resources are dense, because sparse rendering requires Ray Reconstruction,
+      // so nothing in this branch is compacted.
+      m_raytracingOutput.m_downscaled.indirectRadianceHitDistance = AliasedResource(m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDLSSRR, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Radiance Hit Distance", true);
 
-      isConditionalAliasingsShareSameView = m_raytracingOutput.m_indirectRadianceHitDistance.sharesTheSameView(m_raytracingOutput.m_primaryWorldShadingNormalDLSSRR);
+      isConditionalAliasingsShareSameView = m_raytracingOutput.m_downscaled.indirectRadianceHitDistance.sharesTheSameView(m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDLSSRR);
     }
     cachedIsRayReconstructionEnabled = RtxOptions::isRayReconstructionEnabled();
 
     assert(
-      m_raytracingOutput.m_secondaryConeRadius.sharesTheSameView(m_raytracingOutput.getCurrentRtxdiConfidence()) &&
-      m_raytracingOutput.m_sharedIntegrationSurfacePdf.sharesTheSameView(m_raytracingOutput.getCurrentRtxdiIlluminance()) &&
-      m_raytracingOutput.m_rayReconstructionHitDistance.sharesTheSameView(m_raytracingOutput.getCurrentRtxdiConfidence()) &&
-      m_raytracingOutput.m_gbufferPSRData[0].sharesTheSameView(m_raytracingOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal()) &&
+      (!m_rtxdiGradientResourcesAllocated ||
+       (m_raytracingOutput.m_downscaled.secondaryConeRadius.sharesTheSameView(m_raytracingOutput.getCurrentRtxdiConfidence()) &&
+        m_raytracingOutput.m_downscaled.rayReconstructionHitDistance.sharesTheSameView(m_raytracingOutput.getCurrentRtxdiConfidence()))) &&
+      m_raytracingOutput.m_downscaled.gbufferPSRData[0].sharesTheSameView(m_raytracingOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal()) &&
       isConditionalAliasingsShareSameView &&
       "New view for an aliased resource was created on the fly. Avoid doing that or ensure it has no negative side effects.");
 
     // Only create SSS Textures when there're SSS materials in the scene
     {
       if (sceneManager.isSssMaterialExist() || sceneManager.isThinOpaqueMaterialExist()) {
-        if (!m_raytracingOutput.m_sharedSubsurfaceData.isValid() ||
-            m_raytracingOutput.m_sharedSubsurfaceData.image->info().extent != m_downscaledExtent) {
-          m_raytracingOutput.m_sharedSubsurfaceData = createImageResource(ctx, "primary subsurface material buffer", m_downscaledExtent, VK_FORMAT_R16G16_UINT);
+        if (!m_raytracingOutput.m_downscaled.sharedSubsurfaceData.isValid() ||
+            m_raytracingOutput.m_downscaled.sharedSubsurfaceData.image->info().extent != compactedExtent) {
+          m_raytracingOutput.m_downscaled.sharedSubsurfaceData = createImageResource(ctx, "primary subsurface material buffer", compactedExtent, VK_FORMAT_R16G16_UINT);
         }
-        if (!m_raytracingOutput.m_sharedSubsurfaceDiffusionProfileData.isValid() ||
-            m_raytracingOutput.m_sharedSubsurfaceDiffusionProfileData.image->info().extent != m_downscaledExtent) {
+        if (!m_raytracingOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.isValid() ||
+            m_raytracingOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.image->info().extent != compactedExtent) {
           // The single scattering is also stored in diffusion profile texture which is used in thin opaque. So we need to create this texture for thin opaque as well.
-          m_raytracingOutput.m_sharedSubsurfaceDiffusionProfileData = createImageResource(ctx, "primary subsurface material diffusion profile data buffer", m_downscaledExtent, VK_FORMAT_R32G32_UINT);
+          m_raytracingOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData = createImageResource(ctx, "primary subsurface material diffusion profile data buffer", compactedExtent, VK_FORMAT_R32G32_UINT);
         }
       } else {
-        m_raytracingOutput.m_sharedSubsurfaceData.reset();
-        m_raytracingOutput.m_sharedSubsurfaceDiffusionProfileData.reset();
+        m_raytracingOutput.m_downscaled.sharedSubsurfaceData.reset();
+        m_raytracingOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.reset();
       }
     }
 
     // Alloc / free images based on RtxOption
+    if (MaterialOptions::enableUvBoundsLooping()) {
+      if (!m_raytracingOutput.m_downscaled.sharedTextureCoordBounds.isValid() ||
+          m_raytracingOutput.m_downscaled.sharedTextureCoordBounds.image->info().extent != compactedExtent) {
+        m_raytracingOutput.m_downscaled.sharedTextureCoordBounds =
+          createImageResource(ctx, "shared texture coordinate bounds", compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT);
+      }
+    } else {
+      m_raytracingOutput.m_downscaled.sharedTextureCoordBounds.reset();
+    }
+
     if (RtxOptions::ShadowTerminator::enableOffset()) {
-      for (auto& terminatorResource : m_raytracingOutput.m_sharedTerminatorFix) {
+      for (auto& terminatorResource : m_raytracingOutput.m_downscaled.sharedTerminatorFix) {
         if (!terminatorResource.isValid() || terminatorResource.image->info().extent != m_downscaledExtent) {
           terminatorResource = createImageResource(ctx, "shadow terminator fix", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
         }
@@ -512,18 +759,89 @@ namespace dxvk {
         }
       }
     } else {
-      for (auto& terminatorResource : m_raytracingOutput.m_sharedTerminatorFix) {
+      for (auto& terminatorResource : m_raytracingOutput.m_downscaled.sharedTerminatorFix) {
         terminatorResource.reset();
       }
     }
   }
 
   void Resources::onResize(Rc<DxvkContext> ctx, const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent) {
-    if (!validateRaytracingOutput(downscaledExtent, targetExtent)) {
-      ctx->getDevice()->waitForIdle();
+    ScopedCpuProfileZone();
 
-      createRaytracingOutput(ctx, downscaledExtent, targetExtent);
+    if (validateRaytracingOutput(downscaledExtent, targetExtent)) {
+      return;
     }
+
+    assert(targetExtent.width > 0 && targetExtent.height > 0 && targetExtent.depth > 0);
+
+    const bool downscaledExtentChanged = m_downscaledExtent != downscaledExtent;
+    const bool downscaledResourcesChanged = downscaledExtentChanged || !areDownscaledResourcesCurrent();
+    const bool targetResourcesChanged = m_targetExtent != targetExtent;
+    const bool objectPickingInUse = m_raytracingOutput.m_downscaled.primaryObjectPicking.isValid();
+
+    // Every old resource is freed before any new one is allocated, so the two sets never have to fit in memory together.
+    // Otherwise a GPU short on memory places part of the new set in system memory, where it stays.
+    // Command lists keep the resources they used alive until they are recycled, so the release waits for that first.
+    // Dropping the last reference then frees each resource immediately.
+    ctx->flushCommandList();
+    ctx->getDevice()->waitForIdleAndReleaseResources();
+
+    // The DLSS-NR resources depend on both resolutions, and the frame-begin update recreates them.
+    m_raytracingOutput.m_neuralRenderingOutput.reset();
+    m_raytracingOutput.m_controlMask.reset();
+    m_dlssNeuralRenderingResourcesAllocated = false;
+
+    if (downscaledResourcesChanged) {
+      releaseDownscaledResources();
+    }
+
+    // The optional outputs depend only on the extent, so an option change keeps them.
+    if (downscaledExtentChanged) {
+      releaseOptionalResources();
+    }
+
+    if (targetResourcesChanged) {
+      releaseTargetResources();
+    }
+
+    executeResizeReleaseEventList(m_onResizeRelease, downscaledResourcesChanged, targetResourcesChanged);
+
+    // DXVK keeps empty memory chunks for reuse, so they are returned to the driver explicitly.
+    device()->getCommon()->memoryManager().freeUnusedChunks();
+
+    const uint32_t fallbacksBefore = countFrameBufferFallbacks();
+
+    if (downscaledResourcesChanged) {
+      m_downscaledExtent = downscaledExtent;
+
+      createDownscaledResources(ctx);
+
+      // The GBuffer writes object IDs only when the image exists, and API clients copy it every frame.
+      if (objectPickingInUse) {
+        m_raytracingOutput.m_downscaled.primaryObjectPicking = createObjectPickingImage(ctx, m_downscaledExtent);
+      }
+    }
+
+    if (targetResourcesChanged) {
+      m_targetExtent = targetExtent;
+
+      createTargetResources(ctx);
+    }
+
+    if (countFrameBufferFallbacks() != fallbacksBefore) {
+      Logger::warn(str::format("[RTX] Frame buffers for ", targetExtent.width, "x", targetExtent.height, " (rendering at ",
+        downscaledExtent.width, "x", downscaledExtent.height, ") did not fit in video memory and were placed in system memory."));
+      ImGUI::showToast(
+        "NOT ENOUGH VIDEO MEMORY",
+        str::format("Frame buffers for ", targetExtent.width, "x", targetExtent.height, " are in RAM, not VRAM. FPS will drop severely.\n"
+          "Lower resolution or DLSS quality."));
+    }
+  }
+
+  uint32_t Resources::countFrameBufferFallbacks() {
+    const DxvkMemoryDiagnostics& diagnostics = DxvkMemoryDiagnostics::get();
+    return diagnostics.getFallbackCount(DxvkMemoryStats::Category::RTXRenderTarget)
+      + diagnostics.getFallbackCount(DxvkMemoryStats::Category::RTXBuffer);
   }
 
   void Resources::createConstantsBuffer() {
@@ -668,13 +986,26 @@ namespace dxvk {
     const VkClearColorValue borderColor/* = VkClearColorValue()*/,
     const float mipBias/* = 0*/,
     const bool useAnisotropy/* = false*/) {
+    return getSampler(filter, filter, mipFilter, addressModeU, addressModeV, addressModeW, borderColor, mipBias, useAnisotropy);
+  }
+
+  Rc<DxvkSampler> dxvk::Resources::getSampler(
+    const VkFilter magFilter,
+    const VkFilter minFilter,
+    const VkSamplerMipmapMode mipFilter,
+    const VkSamplerAddressMode addressModeU,
+    const VkSamplerAddressMode addressModeV,
+    const VkSamplerAddressMode addressModeW,
+    const VkClearColorValue borderColor/* = VkClearColorValue()*/,
+    const float mipBias/* = 0*/,
+    const bool useAnisotropy/* = false*/) {
     const VkPhysicalDeviceLimits& limits = m_device->properties().core.properties.limits;
     const float maxAniso = std::min(limits.maxSamplerAnisotropy, RtxOptions::maxAnisotropySamples());
 
     // Fill out the rest of the sample create info
     DxvkSamplerCreateInfo samplerInfo;
-    samplerInfo.magFilter = filter;
-    samplerInfo.minFilter = filter;
+    samplerInfo.magFilter = magFilter;
+    samplerInfo.minFilter = minFilter;
     samplerInfo.mipmapMode = mipFilter;
     samplerInfo.mipmapLodBias = mipBias;
     samplerInfo.mipmapLodMin = 0.0f;
@@ -844,6 +1175,10 @@ namespace dxvk {
       return m_skyMatte;
     }
 
+    if (m_skyMatte.isValid() && m_skyMatte.image->info().format != format) {
+      std::swap(m_skyMatte, m_previousSkyMatte);
+    }
+
     if (!m_skyMatte.isValid() || m_skyMatte.image->info().extent != m_targetExtent ||
         m_skyMatte.image->info().format != format) {
       m_skyMatte = createImageResource(ctx, "sky matte", m_targetExtent, format,
@@ -859,6 +1194,10 @@ namespace dxvk {
   Resources::Resource Resources::getSkyProbe(Rc<DxvkContext> ctx, VkFormat format) {
     if (format == VK_FORMAT_UNDEFINED) {
       return m_skyProbe;
+    }
+
+    if (m_skyProbe.isValid() && m_skyProbe.image->info().format != format) {
+      std::swap(m_skyProbe, m_previousSkyProbe);
     }
 
     const uint32_t skyProbeSide = RtxOptions::skyProbeSide();
@@ -1086,6 +1425,21 @@ namespace dxvk {
   void Resources::createDownscaledResources(Rc<DxvkContext>& ctx) {
     Logger::debug("Render resolution changed, recreating rendering resources");
 
+    // Compacted resources are allocated to the active-pixel count rather than the render resolution.
+    const SparseRendering::CompactedStorageLayout compactedStorage =
+      device()->getCommon()->metaSparseRendering().calculateCompactedStorageLayout(m_downscaledExtent);
+    const VkExtent3D compactedExtent = compactedStorage.extent;
+    m_compactedStorageCapacity = compactedStorage.capacity;
+    m_compactedStorageSquaresPerRow = compactedStorage.squaresPerRow;
+    m_compactedStorageExtent = compactedExtent;
+
+    // This extent is for resources that could be compacted but are allocated dense,
+    // so that they can alias a resource that is already dense.
+    // Sharing an existing allocation beats a smaller allocation of their own.
+    // These resources are still only ever addressed at the compacted slot,
+    // so the dense extent has to contain the compacted layout.
+    const VkExtent3D compactableButAtDownscaledExtentToAlias = m_downscaledExtent;
+
     // Explicit constant to make it clear where cross format aliasing occurs. 
     // Changing it to false requires further changes below.
     const bool allowCompatibleFormatAliasing = true;
@@ -1095,132 +1449,188 @@ namespace dxvk {
 #endif
 
     // GBuffer (Primary/Secondary Surfaces)
-    m_raytracingOutput.m_sharedFlags = createImageResource(ctx, "shared flags", m_downscaledExtent, VK_FORMAT_R16_UINT);
+    m_raytracingOutput.m_downscaled.sharedFlags = createImageResource(ctx, "shared flags", compactedExtent, VK_FORMAT_R16_UINT);
+
+    // The compacted GBuffer needs a dense copy of the flags, because inactive pixels have no compacted slot.
+    m_compactedGBufferResourcesAllocated = m_compactedStorageCapacity != 0;
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.sharedFlagsDense = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_UINT, "shared flags dense", allowCompatibleFormatAliasing);
+    } else {
+      m_raytracingOutput.m_downscaled.sharedFlagsDense.reset();
+    }
     // Note: Could be B10G11R11_UFLOAT_PACK32 potentially if the precision of that is acceptable for the shared radiance.
     // Otherwise we split the channels like this to reduce memory usage (as no 3 component 16 bit float formats are very well supported),
     // this is fine because we only read/write to this texture in a coherent way so bringing in 2x many cachelines is not a problem (versus
     // random access reads where they would be a problem).
-    m_raytracingOutput.m_sharedRadianceRG = createImageResource(ctx, "shared radiance RG", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
-    m_raytracingOutput.m_sharedRadianceB = createImageResource(ctx, "shared radiance B", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
-    m_raytracingOutput.m_sharedMaterialData0 = createImageResource(ctx, "shared material data 0", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_sharedMaterialData1 = createImageResource(ctx, "shared material data 1", m_downscaledExtent, VK_FORMAT_R32_UINT);
+    // Addressed by pixel in every mode, so emissives refresh at every pixel each frame.
+    m_raytracingOutput.m_downscaled.sharedRadianceRG = createImageResource(ctx, "shared radiance RG", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
+    m_raytracingOutput.m_downscaled.sharedRadianceB = createImageResource(ctx, "shared radiance B", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
+    m_raytracingOutput.m_downscaled.primarySkyAttenuation = createImageResource(ctx, "primary sky attenuation", m_downscaledExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.sharedMaterialData0 = createImageResource(ctx, "shared material data 0", compactedExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.sharedMaterialData1 = createImageResource(ctx, "shared material data 1", compactedExtent, VK_FORMAT_R32_UINT);
     // Note: This value is isolated rather than being packed with other data (such as the alpha channel combined with the Shared Radiance RGB) so that
     // reads/writes to it do not bring in extra unneeded data into the cachelines (as we don't need that shared radiance information except in compositing).
-    m_raytracingOutput.m_sharedMediumMaterialIndex = createImageResource(ctx, "shared medium material index", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_sharedBiasCurrentColorMask = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R8_UNORM, "Shared Attenuation", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_sharedSurfaceIndex = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "shared surface index", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.sharedMediumMaterialIndex = createImageResource(ctx, "shared medium material index", compactedExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.sharedBiasCurrentColorMask = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R8_UNORM, "Shared Attenuation", allowCompatibleFormatAliasing);
+    // The shared surface index is dense only while it hosts the disocclusion mask.
+    m_disocclusionMaskForRRAllocated = needsDisocclusionMaskForRR(m_compactedStorageCapacity);
+    const VkExtent3D sharedSurfaceIndexExtent = m_disocclusionMaskForRRAllocated
+      ? compactableButAtDownscaledExtentToAlias
+      : compactedExtent;
+    m_raytracingOutput.m_downscaled.sharedSurfaceIndex = AliasedResource(ctx, sharedSurfaceIndexExtent, VK_FORMAT_R32_UINT, "shared surface index", allowCompatibleFormatAliasing);
 
-    m_raytracingOutput.m_primaryAttenuation = createImageResource(ctx, "primary attenuation", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_primaryWorldShadingNormal = createImageResource(ctx, "primary world shading normal", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_primaryPerceptualRoughness = createImageResource(ctx, "primary perceptual roughness", m_downscaledExtent, VK_FORMAT_R8_UNORM);
-    m_raytracingOutput.m_primaryLinearViewZ = createImageResource(ctx, "primary linear view Z", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
-    uint32_t primaryDepthIndex = 0;
-    for (auto& i : m_raytracingOutput.m_primaryDepthQueue) {
-      i = createImageResource(ctx, std::string("primary depth " + std::to_string(primaryDepthIndex++)).c_str(), m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
-      if (!ctx->getCommonObjects()->metaNGXContext().supportsDLFG()) {
-        break;
-      }
+    m_raytracingOutput.m_downscaled.primaryAttenuation = createImageResource(ctx, "primary attenuation", compactedExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.primaryWorldShadingNormal = createImageResource(ctx, "primary world shading normal", compactedExtent, VK_FORMAT_R32_UINT);
+    // RTXDI's spatial reuse and the Remix API read the shading normal at inactive pixels, which have no compacted slot.
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDense = createImageResource(ctx, "primary world shading normal dense", m_downscaledExtent, VK_FORMAT_R32_UINT);
+    } else {
+      m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDense.reset();
     }
-    m_raytracingOutput.m_primaryAlbedo = createImageResource(ctx, "primary albedo", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-    m_raytracingOutput.m_primaryBaseReflectivity = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Primary Base Reflectivity");
-    m_raytracingOutput.m_primarySpecularAlbedo = AliasedResource(m_raytracingOutput.m_primaryBaseReflectivity, ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Primary Specular Albedo");
-    m_raytracingOutput.m_primaryVirtualMotionVector = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "primary virtual motion vector", allowCompatibleFormatAliasing);
-    for (auto& i : m_raytracingOutput.m_primaryScreenSpaceMotionVectorQueue) {
-      i = createImageResource(ctx, "primary screen space motion vector", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
-      if (!ctx->getCommonObjects()->metaNGXContext().supportsDLFG()) {
-        break;
-      }
+    m_raytracingOutput.m_downscaled.primaryPerceptualRoughness = createImageResource(ctx, "primary perceptual roughness", m_downscaledExtent, VK_FORMAT_R8_UNORM);
+    m_raytracingOutput.m_downscaled.primaryLinearViewZ = createImageResource(ctx, "primary linear view Z", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryDepth = createImageResource(ctx, "primary depth", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryScreenSpaceMotionVector = createImageResource(ctx, "primary screen space motion vector", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryAlbedo = createImageResource(ctx, "primary albedo", compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    m_raytracingOutput.m_downscaled.primaryBaseReflectivity = AliasedResource(ctx, compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Primary Base Reflectivity");
+    m_raytracingOutput.m_downscaled.primarySpecularAlbedo = AliasedResource(m_raytracingOutput.m_downscaled.primaryBaseReflectivity, ctx, compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Primary Specular Albedo");
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.primaryAlbedoDLSSRR = createImageResource(ctx, "primary albedo dlssrr", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+      m_raytracingOutput.m_downscaled.primarySpecularAlbedoDLSSRR = createImageResource(ctx, "primary specular albedo dlssrr", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    } else {
+      m_raytracingOutput.m_downscaled.primaryAlbedoDLSSRR.reset();
+      m_raytracingOutput.m_downscaled.primarySpecularAlbedoDLSSRR.reset();
     }
-    m_raytracingOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughness = createImageResource(ctx, "primary virtual world shading normal perceptual roughness", m_downscaledExtent, VK_FORMAT_R16G16B16A16_UNORM);
-    // Note: this is unused when RR is ON, but the resource is aliased by m_primaryRtxdiTemporalPosition which is used almost everytime, so keep this allocated for simplicity.
-    m_raytracingOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "primary virtual world shading normal perceptual roughness denoising", true);;
-    m_raytracingOutput.m_primaryHitDistance = createImageResource(ctx, "primary hit distance", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
-    m_raytracingOutput.m_primaryViewDirection = createImageResource(ctx, "primary view direction", m_downscaledExtent, VK_FORMAT_R16G16_SNORM);
-    m_raytracingOutput.m_primaryConeRadius = createImageResource(ctx, "primary cone radius", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryVirtualMotionVector = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "primary virtual motion vector", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughness = createImageResource(ctx, "primary virtual world shading normal perceptual roughness", compactedExtent, VK_FORMAT_R16G16B16A16_UNORM);
+    m_raytracingOutput.m_downscaled.primaryHitDistance = createImageResource(ctx, "primary hit distance", compactedExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryViewDirection = createImageResource(ctx, "primary view direction", compactedExtent, VK_FORMAT_R16G16_SNORM);
+    m_raytracingOutput.m_downscaled.primaryConeRadius = createImageResource(ctx, "primary cone radius", compactedExtent, VK_FORMAT_R16_SFLOAT);
 
-    m_raytracingOutput.m_primaryWorldPositionWorldTriangleNormal[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "primary world position world triangle normal 0");
-    m_raytracingOutput.m_primaryWorldPositionWorldTriangleNormal[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "primary world position world triangle normal 1");
-    m_raytracingOutput.m_primaryPositionError = createImageResource(ctx, "primary position error", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormal[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "primary world position world triangle normal 0");
+    m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormal[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "primary world position world triangle normal 1");
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormalCompacted = AliasedResource(ctx, compactedExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "primary world position world triangle normal compacted");
+    } else {
+      m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormalCompacted.reset();
+    }
+    m_raytracingOutput.m_downscaled.primaryPositionError = createImageResource(ctx, "primary position error", compactedExtent, VK_FORMAT_R32_SFLOAT);
     
-    m_raytracingOutput.m_primaryRtxdiIlluminance[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Primary RTXDI Illuminance [0]");
-    m_raytracingOutput.m_primaryRtxdiIlluminance[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Primary RTXDI Illuminance[1]");
+    m_rtxdiGradientResourcesAllocated = needsRtxdiGradientResources();
+    m_rtxdiIlluminanceResourcesAllocated = needsRtxdiIlluminanceResources();
+    m_primaryDenoisingNormalAllocated = needsPrimaryDenoisingNormal();
+    if (m_primaryDenoisingNormalAllocated) {
+      m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "primary virtual world shading normal perceptual roughness denoising", true);
+    } else {
+      m_raytracingOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
+    }
+    if (m_rtxdiIlluminanceResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Primary RTXDI Illuminance 0");
+      m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "Primary RTXDI Illuminance 1");
+    } else {
+      m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[0].reset();
+      m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[1].reset();
+    }
 
-    m_raytracingOutput.m_primarySurfaceFlags = createImageResource(ctx, "primary surface flags", m_downscaledExtent, VK_FORMAT_R8_UINT);
-    m_raytracingOutput.m_primaryDisocclusionThresholdMix = createImageResource(ctx, "primary disocclusion threshold mix", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
-    m_raytracingOutput.m_primaryDisocclusionMaskForRR = AliasedResource(m_raytracingOutput.m_sharedSurfaceIndex, ctx, m_downscaledExtent, VK_FORMAT_R32_SFLOAT, "primary disocclusion mask for ray reconstruction", allowCompatibleFormatAliasing);
-
-    if (m_raytracingOutput.m_primaryObjectPicking.isValid()) {
-      m_raytracingOutput.m_primaryObjectPicking = createImageResource(ctx, "primary object picking", m_downscaledExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.primarySurfaceFlags = createImageResource(ctx, "primary surface flags", m_downscaledExtent, VK_FORMAT_R8_UINT);
+    m_raytracingOutput.m_downscaled.primaryDisocclusionThresholdMix = createImageResource(ctx, "primary disocclusion threshold mix", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
+    // Written at Ray Reconstruction, long after the surface index it shares is last read.
+    if (m_disocclusionMaskForRRAllocated) {
+      m_raytracingOutput.m_downscaled.primaryDisocclusionMaskForRR = AliasedResource(m_raytracingOutput.m_downscaled.sharedSurfaceIndex, ctx, m_downscaledExtent, VK_FORMAT_R32_SFLOAT, "primary disocclusion mask for ray reconstruction");
+    } else {
+      m_raytracingOutput.m_downscaled.primaryDisocclusionMaskForRR.reset();
     }
 
     // DLSSRR outputs (TODO: allocate only if used)
-    m_raytracingOutput.m_primaryDepthDLSSRR = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32_SFLOAT, "Primary Depth DLSSRR", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_primaryWorldShadingNormalDLSSRR = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Shading Normal DLSSRR", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_primaryScreenSpaceMotionVectorDLSSRR = createImageResource(ctx, "Primary Screen Space Motion Vector DLSSRR", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
+    m_raytracingOutput.m_downscaled.primaryDepthDLSSRR = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32_SFLOAT, "Primary Depth DLSSRR", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDLSSRR = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Shading Normal DLSSRR", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryScreenSpaceMotionVectorDLSSRR = createImageResource(ctx, "Primary Screen Space Motion Vector DLSSRR", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
 
-    m_raytracingOutput.m_secondaryAttenuation = createImageResource(ctx, "secondary attenuation", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_secondaryWorldShadingNormal = createImageResource(ctx, "secondary world shading normal", m_downscaledExtent, VK_FORMAT_R32_UINT);
-    m_raytracingOutput.m_secondaryPerceptualRoughness = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R8_UNORM, "Secondary Perceptual Roughness", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_secondaryLinearViewZ = createImageResource(ctx, "secondary linear view z", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
-    m_raytracingOutput.m_secondaryAlbedo = createImageResource(ctx, "secondary albedo", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-    m_raytracingOutput.m_secondaryBaseReflectivity = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Secondary Base Reflectivity");
-    m_raytracingOutput.m_secondarySpecularAlbedo = AliasedResource(
-    m_raytracingOutput.m_secondaryBaseReflectivity, ctx, m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Secondary Specular Albedo");
-    m_raytracingOutput.m_secondaryVirtualMotionVector = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Virtual Motion Vector");
-    m_raytracingOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughness = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness", m_downscaledExtent, VK_FORMAT_R16G16B16A16_UNORM);
+    m_raytracingOutput.m_downscaled.secondaryAttenuation = createImageResource(ctx, "secondary attenuation", compactedExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.secondaryWorldShadingNormal = createImageResource(ctx, "secondary world shading normal", compactedExtent, VK_FORMAT_R32_UINT);
+    m_raytracingOutput.m_downscaled.secondaryPerceptualRoughness = AliasedResource(ctx, compactableButAtDownscaledExtentToAlias, VK_FORMAT_R8_UNORM, "Secondary Perceptual Roughness", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryLinearViewZ = createImageResource(ctx, "secondary linear view z", compactedExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.secondaryAlbedo = createImageResource(ctx, "secondary albedo", compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    m_raytracingOutput.m_downscaled.secondaryBaseReflectivity = AliasedResource(ctx, compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Secondary Base Reflectivity");
+    m_raytracingOutput.m_downscaled.secondarySpecularAlbedo = AliasedResource(
+    m_raytracingOutput.m_downscaled.secondaryBaseReflectivity, ctx, compactedExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "Secondary Specular Albedo");
+    // Allocated even without NRD,
+    // because it also hosts the alpha blend radiance and, under the compacted GBuffer, the dense copy of PSR slot 1.
+    m_raytracingOutput.m_downscaled.secondaryVirtualMotionVector = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Virtual Motion Vector", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughness = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness", compactedExtent, VK_FORMAT_R16G16B16A16_UNORM);
     m_nrdDenoisingGuideResourcesAllocated = needsNrdDenoisingGuideResources();
     if (m_nrdDenoisingGuideResourcesAllocated) {
-      m_raytracingOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness denoising", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+      m_raytracingOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising = createImageResource(ctx, "secondary virtual world shading normal perceptual roughness denoising", m_downscaledExtent, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     } else {
-      m_raytracingOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
+      m_raytracingOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.reset();
     }
-    m_raytracingOutput.m_secondaryHitDistance = createImageResource(ctx, "secondary hit distance", m_downscaledExtent, VK_FORMAT_R32_SFLOAT);
-    m_raytracingOutput.m_secondaryViewDirection = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16_SNORM, "Secondary View Direction", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_secondaryWorldPositionWorldTriangleNormal = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "Secondary World Position World Triangle Normal", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_secondaryPositionError = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R32_SFLOAT, "Secondary Position Error", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_alphaBlendGBuffer = createImageResource(ctx, "alpha blend gbuffer", m_downscaledExtent, VK_FORMAT_R32G32B32A32_UINT);
-    m_raytracingOutput.m_alphaBlendRadiance = AliasedResource(m_raytracingOutput.m_secondaryVirtualMotionVector, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Alpha Blend Radiance");
+    m_raytracingOutput.m_downscaled.secondaryHitDistance = createImageResource(ctx, "secondary hit distance", compactedExtent, VK_FORMAT_R32_SFLOAT);
+    m_raytracingOutput.m_downscaled.secondaryViewDirection = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16_SNORM, "Secondary View Direction", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryWorldPositionWorldTriangleNormal = AliasedResource(ctx, compactedExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "Secondary World Position World Triangle Normal", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryPositionError = AliasedResource(ctx, compactedExtent, VK_FORMAT_R32_SFLOAT, "Secondary Position Error", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.alphaBlendGBuffer = createImageResource(ctx, "alpha blend gbuffer", m_downscaledExtent, VK_FORMAT_R32G32B32A32_UINT);
+    m_raytracingOutput.m_downscaled.alphaBlendRadiance = AliasedResource(m_raytracingOutput.m_downscaled.secondaryVirtualMotionVector, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Alpha Blend Radiance");
+    // Only NRD reads the secondary motion vector and sparse rendering rules NRD out,
+    // so its memory is free from frame start until composite writes the alpha blend radiance.
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.gbufferPSRData1Dense = AliasedResource(m_raytracingOutput.m_downscaled.secondaryVirtualMotionVector, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 1 dense");
+    } else {
+      m_raytracingOutput.m_downscaled.gbufferPSRData1Dense.reset();
+    }
 
     // Denoiser input and output (Primary/Secondary Surfaces with Direct/Indirect or Combined Radiance)
     // Note: A single texture is aliased for both the noisy output from the integration pass and the denoised result from NRD.
-    m_raytracingOutput.m_primaryDirectDiffuseRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Direct Diffuse Radiance", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_primaryDirectSpecularRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Direct Specular Radiance", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_primaryIndirectDiffuseRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Indirect Diffuse Radiance Hit Distance", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_primaryIndirectSpecularRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Indirect Specular Radiance", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_secondaryCombinedDiffuseRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Combined Diffuse Radiance", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_secondaryCombinedSpecularRadiance = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Combined Specular Radiance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryDirectDiffuseRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Direct Diffuse Radiance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryDirectSpecularRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Direct Specular Radiance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryIndirectDiffuseRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Indirect Diffuse Radiance Hit Distance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.primaryIndirectSpecularRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Primary Indirect Specular Radiance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryCombinedDiffuseRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Combined Diffuse Radiance", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.secondaryCombinedSpecularRadiance = AliasedResource(ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Secondary Combined Specular Radiance", allowCompatibleFormatAliasing);
 
-    m_raytracingOutput.m_gbufferPSRData[1] = AliasedResource(m_raytracingOutput.m_primaryIndirectDiffuseRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 1", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_gbufferPSRData[2] = AliasedResource(m_raytracingOutput.m_primaryDirectDiffuseRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 2");
-    m_raytracingOutput.m_gbufferPSRData[3] = AliasedResource(m_raytracingOutput.m_primaryDirectSpecularRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 3");
-    m_raytracingOutput.m_gbufferPSRData[4] = AliasedResource(m_raytracingOutput.m_primaryIndirectSpecularRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 4");
-    m_raytracingOutput.m_gbufferPSRData[5] = AliasedResource(m_raytracingOutput.m_secondaryCombinedDiffuseRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 5");
-    m_raytracingOutput.m_gbufferPSRData[6] = AliasedResource(m_raytracingOutput.m_secondaryCombinedSpecularRadiance, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 6");
+    m_raytracingOutput.m_downscaled.gbufferPSRData[1] = AliasedResource(m_raytracingOutput.m_downscaled.primaryIndirectDiffuseRadiance, ctx, compactedExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 1", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.gbufferPSRData[2] = AliasedResource(m_raytracingOutput.m_downscaled.primaryDirectDiffuseRadiance, ctx, compactedExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 2");
 
-    m_raytracingOutput.m_indirectRayOriginDirection = AliasedResource(m_raytracingOutput.m_secondaryWorldPositionWorldTriangleNormal, ctx, m_downscaledExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "Indirect Ray Origin Direction");
-    m_raytracingOutput.m_indirectThroughputConeRadius = AliasedResource(m_raytracingOutput.m_primaryIndirectDiffuseRadiance, ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Throughput Cone Radius", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_indirectFirstSampledLobeData = AliasedResource(m_raytracingOutput.m_secondaryPositionError, ctx, m_downscaledExtent, VK_FORMAT_R32_UINT, "Indirect First Sampled Lobe Data");
-    m_raytracingOutput.m_indirectFirstHitPerceptualRoughness = AliasedResource(m_raytracingOutput.m_secondaryPerceptualRoughness, ctx, m_downscaledExtent, VK_FORMAT_R8_UNORM, "Indirect First Hit Perceptual Roughness");
-    m_raytracingOutput.m_bsdfFactor = createImageResource(ctx, "bsdf factor", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
+    m_raytracingOutput.m_downscaled.indirectRayOriginDirection = AliasedResource(m_raytracingOutput.m_downscaled.secondaryWorldPositionWorldTriangleNormal, ctx, compactedExtent, VK_FORMAT_R32G32B32A32_SFLOAT, "Indirect Ray Origin Direction");
+    m_raytracingOutput.m_downscaled.indirectThroughputConeRadius = AliasedResource(m_raytracingOutput.m_downscaled.primaryIndirectDiffuseRadiance, ctx, compactedExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Indirect Throughput Cone Radius", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.indirectFirstSampledLobeData = AliasedResource(m_raytracingOutput.m_downscaled.secondaryPositionError, ctx, compactedExtent, VK_FORMAT_R32_UINT, "Indirect First Sampled Lobe Data");
+    m_raytracingOutput.m_downscaled.indirectFirstHitPerceptualRoughness = AliasedResource(m_raytracingOutput.m_downscaled.secondaryPerceptualRoughness, ctx, compactableButAtDownscaledExtentToAlias, VK_FORMAT_R8_UNORM, "Indirect First Hit Perceptual Roughness");
+    m_raytracingOutput.m_downscaled.bsdfFactor = createImageResource(ctx, "bsdf factor", compactedExtent, VK_FORMAT_R16G16_SFLOAT);
 
     // Final Output
-    m_raytracingOutput.m_compositeOutput = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Composite Output", allowCompatibleFormatAliasing);
-    m_raytracingOutput.m_compositeOutputExtent = m_downscaledExtent;
+    m_raytracingOutput.m_downscaled.compositeOutput = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Composite Output", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.compositeOutputExtent = m_downscaledExtent;
+    // The PSR passes last read the dense copy of PSR slot 2 long before composite writes the composite output.
+    if (m_compactedGBufferResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.gbufferPSRData2Dense = AliasedResource(m_raytracingOutput.m_downscaled.compositeOutput, ctx, m_downscaledExtent, VK_FORMAT_R32G32_UINT, "GBuffer PSR Data 2 dense");
+    } else {
+      m_raytracingOutput.m_downscaled.gbufferPSRData2Dense.reset();
+    }
 
     // RTXDI Data
-    m_raytracingOutput.m_gbufferLast = createImageResource(ctx, "rtxdi gbuffer last", m_downscaledExtent, VK_FORMAT_R32G32_SFLOAT);
-    m_raytracingOutput.m_reprojectionConfidence = createImageResource(ctx, "rtxdi reprojection confidence", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
-    m_raytracingOutput.m_rtxdiConfidence[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "RTXDI Confidence 0");
-    m_raytracingOutput.m_rtxdiConfidence[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "RTXDI Confidence 1");
+    m_raytracingOutput.m_downscaled.gbufferLast = createImageResource(ctx, "rtxdi gbuffer last", m_downscaledExtent, VK_FORMAT_R32G32_SFLOAT);
+    m_raytracingOutput.m_downscaled.reprojectionConfidence = createImageResource(ctx, "rtxdi reprojection confidence", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
+    if (m_rtxdiGradientResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.rtxdiConfidence[0] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "RTXDI Confidence 0");
+      m_raytracingOutput.m_downscaled.rtxdiConfidence[1] = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16_SFLOAT, "RTXDI Confidence 1");
+    } else {
+      m_raytracingOutput.m_downscaled.rtxdiConfidence[0].reset();
+      m_raytracingOutput.m_downscaled.rtxdiConfidence[1].reset();
+    }
 
     // RTXDI Gradients
     const VkExtent3D rtxDiGradientExtents = { (m_downscaledExtent.width + RTXDI_GRAD_FACTOR - 1) / RTXDI_GRAD_FACTOR, (m_downscaledExtent.height + RTXDI_GRAD_FACTOR - 1) / RTXDI_GRAD_FACTOR, 1 };
-    m_raytracingOutput.m_rtxdiGradients = createImageResource(ctx, "rtxdi gradients", rtxDiGradientExtents, VK_FORMAT_R16G16_SFLOAT, 2);
+    if (m_rtxdiGradientResourcesAllocated) {
+      m_raytracingOutput.m_downscaled.rtxdiGradients = createImageResource(ctx, "rtxdi gradients", rtxDiGradientExtents, VK_FORMAT_R16G16_SFLOAT, 2);
+    } else {
+      m_raytracingOutput.m_downscaled.rtxdiGradients.reset();
+    }
 
     // RTXDI Best Lights - using the same downscaling factor as Gradients
-    m_raytracingOutput.m_rtxdiBestLights = AliasedResource(ctx, rtxDiGradientExtents, VK_FORMAT_R16G16_UINT, "RTXDI Best Lights");
+    m_raytracingOutput.m_downscaled.rtxdiBestLights = AliasedResource(ctx, rtxDiGradientExtents, VK_FORMAT_R16G16_UINT, "RTXDI Best Lights");
 
-    int numReservoirBuffer = 3;
+    // Two history pages and a scratch page, or one history page when gradients never compare two frames, see
+    // rtxdi_reservoir_pages.slangh. The GBuffer parks the transmission PSR payload in the scratch page.
+    int numReservoirBuffer = m_rtxdiGradientResourcesAllocated ? 3 : 2;
     int reservoirSize = sizeof(RTXDI_PackedReservoir);
     int renderWidthBlocks = (m_downscaledExtent.width + RTXDI_RESERVOIR_BLOCK_SIZE - 1) / RTXDI_RESERVOIR_BLOCK_SIZE;
     int renderHeightBlocks = (m_downscaledExtent.height + RTXDI_RESERVOIR_BLOCK_SIZE - 1) / RTXDI_RESERVOIR_BLOCK_SIZE;
@@ -1229,25 +1639,39 @@ namespace dxvk {
     rtxdiBufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     rtxdiBufferInfo.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     rtxdiBufferInfo.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    rtxdiBufferInfo.size = reservoirBufferPixels * numReservoirBuffer * reservoirSize;
-    m_raytracingOutput.m_rtxdiReservoirBuffer = m_device->createBuffer(rtxdiBufferInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "RTXDI reservoir buffer");
+    // History pages hold compacted slots. The scratch page also holds a dense transmission PSR payload.
+    int reservoirPagePixels = m_compactedStorageCapacity ? int(m_compactedStorageCapacity) : reservoirBufferPixels;
+    rtxdiBufferInfo.size = ((numReservoirBuffer - 1) * reservoirPagePixels + std::max(reservoirPagePixels, reservoirBufferPixels)) * reservoirSize;
+    DxvkBufferCreateInfo reservoirBufferInfo = rtxdiBufferInfo;
+    // The GBuffer can run as a ray tracing pipeline.
+    reservoirBufferInfo.stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    reservoirBufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    reservoirBufferInfo.access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    Rc<DxvkBuffer> rtxdiReservoirBuffer = m_device->createBuffer(reservoirBufferInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "RTXDI reservoir buffer");
+
+    // Under sparse rendering, RTXDI reuse reads the reservoirs of pixels that may not have been active since this allocation.
+    // RAB_LoadReservoir treats the zero-filled records as empty reservoirs.
+    ctx->clearBuffer(rtxdiReservoirBuffer, 0, rtxdiReservoirBuffer->info().size, 0);
+
+    m_raytracingOutput.m_downscaled.rtxdiReservoirBuffer = AliasedBuffer(m_device, std::move(rtxdiReservoirBuffer), "RTXDI Reservoirs");
+    m_raytracingOutput.m_downscaled.transmissionPSRData = AliasedBuffer(m_raytracingOutput.m_downscaled.rtxdiReservoirBuffer, "Transmission PSR Data");
     
     DxvkBufferCreateInfo neeCacheInfo = rtxdiBufferInfo;
     int cellCount = NEE_CACHE_PROBE_RESOLUTION * NEE_CACHE_PROBE_RESOLUTION * NEE_CACHE_PROBE_RESOLUTION;
     neeCacheInfo.size = cellCount * NEE_CACHE_CELL_CANDIDATE_TOTAL_SIZE;
-    m_raytracingOutput.m_neeCache = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NEE Cache Buffer");
+    m_raytracingOutput.m_downscaled.neeCache = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NEE Cache Buffer");
     neeCacheInfo.size = cellCount * NEE_CACHE_CELL_TASK_TOTAL_SIZE;
-    m_raytracingOutput.m_neeCacheTask = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NRR Cache Task Buffer");
+    m_raytracingOutput.m_downscaled.neeCacheTask = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NRR Cache Task Buffer");
     neeCacheInfo.size = cellCount * NEE_CACHE_SAMPLES * sizeof(NeeCache_PackedSample);
-    m_raytracingOutput.m_neeCacheSample = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NEE Cache Sample Buffer");
-    m_raytracingOutput.m_neeCacheThreadTask = createImageResource(ctx, "radiance cache thread task", m_downscaledExtent, VK_FORMAT_R32G32_UINT);
+    m_raytracingOutput.m_downscaled.neeCacheSample = m_device->createBuffer(neeCacheInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "NEE Cache Sample Buffer");
+    m_raytracingOutput.m_downscaled.neeCacheThreadTask = createImageResource(ctx, "radiance cache thread task", compactedExtent, VK_FORMAT_R32G32_UINT);
 
     // Displacement
-    m_raytracingOutput.m_sharedTextureCoord = createImageResource(ctx, "displacement texture coordinate", m_downscaledExtent, VK_FORMAT_R32G32_SFLOAT);
+    m_raytracingOutput.m_downscaled.sharedTextureCoord = createImageResource(ctx, "displacement texture coordinate", compactedExtent, VK_FORMAT_R32G32_SFLOAT);
 
     // Post Effect motion blur prefilter intermediate textures
-    m_raytracingOutput.m_primarySurfaceFlagsIntermediateTexture1 = AliasedResource(m_raytracingOutput.m_secondaryPerceptualRoughness, ctx, m_downscaledExtent, VK_FORMAT_R8_UINT, "Primary Surface Flags Intermediate Texture 1");
-    m_raytracingOutput.m_primarySurfaceFlagsIntermediateTexture2 = AliasedResource(m_raytracingOutput.m_sharedBiasCurrentColorMask, ctx, m_downscaledExtent, VK_FORMAT_R8_UINT, "Primary Surface Flags Intermediate Texture 2");
+    m_raytracingOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture1 = AliasedResource(m_raytracingOutput.m_downscaled.secondaryPerceptualRoughness, ctx, m_downscaledExtent, VK_FORMAT_R8_UINT, "Primary Surface Flags Intermediate Texture 1");
+    m_raytracingOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture2 = AliasedResource(m_raytracingOutput.m_downscaled.sharedBiasCurrentColorMask, ctx, m_downscaledExtent, VK_FORMAT_R8_UINT, "Primary Surface Flags Intermediate Texture 2");
 
     // GPU print buffer
     {
@@ -1267,8 +1691,8 @@ namespace dxvk {
       gpuPrintBufferInfo.access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
       gpuPrintBufferInfo.size = bufferLength * sizeof(GpuPrintBufferElement);
       
-      m_raytracingOutput.m_gpuPrintBuffer = m_device->createBuffer(gpuPrintBufferInfo, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, DxvkMemoryStats::Category::RTXBuffer, "GPU Print Buffer");
-      GpuPrintBufferElement* gpuPrintElements = reinterpret_cast<GpuPrintBufferElement*>(m_raytracingOutput.m_gpuPrintBuffer->mapPtr(0));
+      m_raytracingOutput.m_downscaled.gpuPrintBuffer = m_device->createBuffer(gpuPrintBufferInfo, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, DxvkMemoryStats::Category::RTXBuffer, "GPU Print Buffer");
+      GpuPrintBufferElement* gpuPrintElements = reinterpret_cast<GpuPrintBufferElement*>(m_raytracingOutput.m_downscaled.gpuPrintBuffer->mapPtr(0));
 
       if (gpuPrintElements) {
         for (uint32_t i = 0; i < bufferLength; i++) {
@@ -1379,7 +1803,8 @@ namespace dxvk {
 
     // Sampler feedback buffer for texture streaming
     {
-      constexpr size_t sizeInBytes = SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * sizeof(uint32_t);
+      // Per texture, the samples at each feedback level
+      constexpr size_t sizeInBytes = SAMPLER_FEEDBACK_LEVEL_COUNT * SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT * sizeof(uint32_t);
       {
         DxvkBufferCreateInfo feedInfo = {};
         {
@@ -1390,12 +1815,12 @@ namespace dxvk {
           feedInfo.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
           feedInfo.size = sizeInBytes;
         }
-        m_raytracingOutput.m_samplerFeedbackDevice = m_device->createBuffer(
+        m_raytracingOutput.m_downscaled.samplerFeedbackDevice = m_device->createBuffer(
           feedInfo,
           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
           DxvkMemoryStats::Category::RTXBuffer, "Sampler Feedback Buffer");
       }
-      for (Rc<DxvkBuffer>& readbackBuf : m_raytracingOutput.m_samplerFeedbackReadback) {
+      for (Rc<DxvkBuffer>& readbackBuf : m_raytracingOutput.m_downscaled.samplerFeedbackReadback) {
         DxvkBufferCreateInfo feedInfo = {};
         {
           feedInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -1403,14 +1828,14 @@ namespace dxvk {
           feedInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
           feedInfo.size = sizeInBytes;
         }
+        // Host-cached: the texture manager reads it every frame, and reads from uncached memory are slow
         readbackBuf = m_device->createBuffer(
           feedInfo,
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
           DxvkMemoryStats::Category::RTXBuffer, "Sampler Feedback Readback Buffer");
 
-        // initial reset, as if all textures accessed last mip
-        // Note: Write UINT32_MAX here as this is effectively a uint32 buffer with how the texture manager reads it, but since memset only takes an 8 bit integer we do this instead by writing UINT8_MAX, rather than needing to use a copy.
-        std::memset(readbackBuf->mapPtr(0), UINT8_MAX, readbackBuf->info().size);
+        // initial reset, as if no texture was sampled
+        std::memset(readbackBuf->mapPtr(0), 0, readbackBuf->info().size);
       }
     }
 
@@ -1421,13 +1846,24 @@ namespace dxvk {
     // Cache Dynamic Aliasing Resources, which are resources that alias to different resources frame to frame. Such aliasing needs to be manually figured out by users, so we separately collect them and send notifications to users in GUI
     s_dynamicAliasingResourcesSet.clear();
     // Note: We did a little bit hack here to just get the image view and WAR the check.
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_primaryWorldPositionWorldTriangleNormal[0].view(Resources::AccessType::Read, false).ptr());
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_primaryWorldPositionWorldTriangleNormal[1].view(Resources::AccessType::Read, false).ptr());
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_primaryRtxdiIlluminance[0].view(Resources::AccessType::Read, false).ptr());
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_primaryRtxdiIlluminance[1].view(Resources::AccessType::Read, false).ptr());
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_rtxdiConfidence[0].view(Resources::AccessType::Read, false).ptr());
-    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_rtxdiConfidence[1].view(Resources::AccessType::Read, false).ptr());
+    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormal[0].view(Resources::AccessType::Read, false).ptr());
+    s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.primaryWorldPositionWorldTriangleNormal[1].view(Resources::AccessType::Read, false).ptr());
+    if (m_rtxdiIlluminanceResourcesAllocated) {
+      s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[0].view(Resources::AccessType::Read, false).ptr());
+      s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.primaryRtxdiIlluminance[1].view(Resources::AccessType::Read, false).ptr());
+    }
+    if (m_rtxdiGradientResourcesAllocated) {
+      s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.rtxdiConfidence[0].view(Resources::AccessType::Read, false).ptr());
+      s_dynamicAliasingResourcesSet.insert(m_raytracingOutput.m_downscaled.rtxdiConfidence[1].view(Resources::AccessType::Read, false).ptr());
+    }
 #endif
+  }
+
+  // Releases what createDownscaledResources allocates.
+  // Also releases the render-resolution resources allocated later in a frame, such as in onFrameBegin,
+  // which are recreated at the new resolution when they are next needed.
+  void Resources::releaseDownscaledResources() {
+    m_raytracingOutput.m_downscaled = {};
   }
 
   void Resources::createTargetResources(Rc<DxvkContext>& ctx) {
@@ -1440,10 +1876,35 @@ namespace dxvk {
     m_raytracingOutput.m_finalOutputExtent = m_targetExtent;
 
     // Post Effect intermediate textures
-    m_raytracingOutput.m_postFxIntermediateTexture = createImageResource(ctx, "postfx intermediate texture", m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT);
+    m_raytracingOutput.m_postFxIntermediateTexture = AliasedResource(ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "postfx intermediate texture");
+    m_raytracingOutput.m_neuralRenderingInput = AliasedResource(
+      m_raytracingOutput.m_postFxIntermediateTexture, ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-NR input");
 
     // Let other systems know of the resize
     executeResizeEventList(m_onTargetResize, ctx, m_targetExtent);
+  }
+
+  void Resources::releaseTargetResources() {
+    m_raytracingOutput.m_finalOutput.reset();
+    m_raytracingOutput.m_postFxIntermediateTexture.reset();
+    m_raytracingOutput.m_neuralRenderingInput.reset();
+  }
+
+  void Resources::createNeuralRenderingOutput(Rc<DxvkContext>& ctx) {
+    if (m_targetExtent == m_downscaledExtent) {
+      m_raytracingOutput.m_neuralRenderingOutput = AliasedResource(
+        m_raytracingOutput.m_downscaled.primaryWorldShadingNormalDLSSRR,
+        ctx,
+        m_targetExtent,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        "DLSS-NR output");
+    } else {
+      m_raytracingOutput.m_neuralRenderingOutput = AliasedResource(
+        ctx,
+        m_targetExtent,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        "DLSS-NR output");
+    }
   }
 
   void Resources::executeResizeEventList(
@@ -1455,6 +1916,22 @@ namespace dxvk {
       if (callback && (*callback)) {
         // Execute living events
         (*callback)(ctx, extent); // assumes these callbacks don't add more events...
+        ++iter;
+      } else {
+        // Remove old events that are no longer in scope
+        iter = eventList.erase(iter);
+      }
+    }
+  }
+
+  void Resources::executeResizeReleaseEventList(
+    ResizeReleaseEventList& eventList,
+    bool releaseDownscaled,
+    bool releaseTarget) {
+    for (auto iter = eventList.begin(); iter != eventList.end(); ) {
+      auto callback = iter->lock();
+      if (callback && (*callback)) {
+        (*callback)(releaseDownscaled, releaseTarget);
         ++iter;
       } else {
         // Remove old events that are no longer in scope
@@ -1483,6 +1960,7 @@ namespace dxvk {
   RtxPass::RtxPass(DxvkDevice* device) : m_events(
     [this](Rc<DxvkContext>& ctx, const VkExtent3D& extent) { onTargetResize(ctx, extent); },
     [this](Rc<DxvkContext>& ctx, const VkExtent3D& extent) { onDownscaledResize(ctx, extent); },
+    [this](bool releaseDownscaled, bool releaseTarget) { onResizeRelease(releaseDownscaled, releaseTarget); },
     [this](Rc<DxvkContext>& ctx, const FrameBeginContext& frameBeginCtx) { onFrameBegin(ctx, frameBeginCtx); }) {
 
     device->getCommon()->getResources().addEventHandler(m_events);
@@ -1510,17 +1988,32 @@ namespace dxvk {
     }
   }
 
+  // onResizeRelease has already released the old resources.
   void RtxPass::onTargetResize(Rc<DxvkContext>& ctx, const VkExtent3D& targetExtent) {
     if (m_isActive) {
-      releaseTargetResource();
       createTargetResource(ctx, targetExtent);
     }
   }
 
   void RtxPass::onDownscaledResize(Rc<DxvkContext>& ctx, const VkExtent3D& downscaledExtent) {
     if (m_isActive) {
-      releaseDownscaledResource();
       createDownscaledResource(ctx, downscaledExtent);
     }
+  }
+
+  void RtxPass::onResizeRelease(bool releaseDownscaled, bool releaseTarget) {
+    if (!m_isActive) {
+      return;
+    }
+
+    if (releaseTarget) {
+      releaseTargetResource();
+    }
+
+    if (releaseDownscaled) {
+      releaseDownscaledResource();
+    }
+
+    releaseOnResize();
   }
 }  // namespace dxvk

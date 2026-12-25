@@ -28,9 +28,11 @@
 #include "rtx/utility/math.slangh"
 #include "rtx/utility/packing.slangh"
 #include "rtx/utility/froxel.slangh"
+#include "rtx/concept/billboard.slangh"
 #include "rtx/concept/ray/ray.slangh"
 #include "rtx/concept/surface/surface.slangh"
 #include "rtx/concept/surface_material/surface_material.slangh"
+#include "rtx/concept/surface_material/water_sim_sludge.slangh"
 #include "rtx/concept/volume/volume.slangh"
 #include "rtx/concept/volume_material/volume_material.slangh"
 #include "rtx/concept/ray_portal/ray_portal.slangh"
@@ -288,8 +290,7 @@ void resolveVertexFinalContinue<T : IBasePayloadState>(
   }
   else
   {
-    // Note: This will cause slight floating point error along the ray as the origin is shifted around without updating the direction,
-    // but it is likely fine. Ideally the tMin value instead could just be updated, but the hardware may not start the ray at tMin, resulting in excessive work.
+    // Resolve loops continue from the offset origin unless continueAlongRay is set and the offset skips any surface that is closer behind the hit than the offset.
     // Note: The normal faces the viewer, so using it negated will always allow the ray to be pushed through the triangle hit. This is important to properly offset
     // the ray to allow it to continue, using the ray direction instead will not work on triangles at a grazing angle.
     // NV-DXVK [EngineCutoutNormal]: a cutout's authored normal can point anywhere, so step through its triangle instead.
@@ -299,6 +300,9 @@ void resolveVertexFinalContinue<T : IBasePayloadState>(
       steppedThrough.geometryNormal = surfaceInteraction.cutoutFacingNormal;
     }
     resolveVertexState.origin = rayOffsetSurfaceOriginHelper(steppedThrough, true);
+
+    // Continuing along the ray keeps every surface behind the hit but the next segment traverses from the original ray origin.
+    resolveVertexState.continueAlongRay = resolveVertexState.continueResolving;
   }
 }
 
@@ -345,7 +349,8 @@ void resolveVertexFinalMiss<let overrideRayInteraction : bool, T : IBasePayloadS
 // Emissive radiance and attenuation may be accumulated immediately but the continueResolving flag must be checked to see if the
 // function should return and continue attempting to resolve an interaction. If false, the Ray Interaction can then be checked
 // for a hit and hit logic can be performed.
-void resolveVertex<T: IBasePayloadState>(
+// Returns only the opacity transmittance of skipped approximation hits.
+float resolveVertex<T: IBasePayloadState>(
   uint8_t resolveMode,
   RayHitInfo rayHitInfo, inout T resolveVertexState,
   inout Ray ray, inout RayInteraction rayInteraction,
@@ -353,7 +358,7 @@ void resolveVertex<T: IBasePayloadState>(
   inout PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction,
   inout vec3 radianceAttenuation, inout vec3 emissiveRadiance,
   uint4 decalMemory,
-  vec3 decalEmissiveRadiance,
+  f16vec3 decalEmissiveRadiance,
   float coneSpreadAngle,
   inout bool isStochasticAlphaBlend,
   inout uint8_t firstRayPortal,
@@ -363,7 +368,10 @@ void resolveVertex<T: IBasePayloadState>(
   // Needed for RayQuery paths for visibility rays from CHS as they don't run material specific hit groups
   // Visibility rays are expected not to start from RayPortal surfaces, and thus only RayPortal path is force enabled
   const bool forceEnableResolveRayPortal = false,
-  const bool useStochasticAlphaBlend = false)
+  const bool useStochasticAlphaBlend = false,
+  const bool computeRenderTargetMotion = false,
+  // Attenuation in front of the vertex that the caller keeps out of radianceAttenuation. Only the portal ring's opacity test reads it.
+  const vec3 precedingAttenuation = vec3(1.0f))
 {
   const Camera camera = cb.camera;
   bool teleport = false;
@@ -390,7 +398,7 @@ void resolveVertex<T: IBasePayloadState>(
     // Note: Ray interaction is already a miss here, so no need for this function to override it.
     resolveVertexFinalMiss<false>(resolveVertexState, rayInteraction, radianceAttenuation);
 
-    return;
+    return 1.0f;
   }
 
   resolveVertexState.segmentHitDistance = rayInteraction.hitDistance;
@@ -409,9 +417,16 @@ void resolveVertex<T: IBasePayloadState>(
 
   surface = surfaces[uint(rayInteraction.surfaceIndex)]; 
 
+  bool computePreviousTextureBasis = false;
+  if (computeRenderTargetMotion && cb.enableRaytracedRenderTarget && rayInteraction.materialType == surfaceMaterialTypeOpaque)
+  {
+    const OpaqueSurfaceMaterial material = opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex]);
+    computePreviousTextureBasis = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET) != 0;
+  }
   // NV-DXVK [Perf.ZeroInit]: surfaceInteraction here is an inout parameter of
   // resolveVertex, i.e. already caller-owned, so this avoids an init too.
-  surfaceInteractionCreateInto<SurfaceGenerateTangents>(surface, rayInteraction, ray, surfaceInteraction);
+  surfaceInteractionCreateInto<SurfaceGenerateTangents>(surface, rayInteraction, ray, surfaceInteraction,
+    false, kFootprintFromRayDirection, computePreviousTextureBasis);
 
   // Process user clip planes and view distance
 
@@ -419,7 +434,7 @@ void resolveVertex<T: IBasePayloadState>(
   {
     // Continue resolving when we hit a clipped geometry to find possible objects behind it.
     resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
-    return;
+    return 1.0f;
   }
 
   if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, camera, surfaceInteraction.position))
@@ -427,12 +442,22 @@ void resolveVertex<T: IBasePayloadState>(
     // Note: Treat view distance interactions as misses as no geometry should be processed past them
     // (since these operations essentially clip out everything beyond them in a specific direction).
     resolveVertexFinalMiss<true>(resolveVertexState, rayInteraction, radianceAttenuation);
-    return;
+    return 1.0f;
   }
 
   // Create a Surface Material and Surface Material Interaction from the Surface
 
-  const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[uint(rayInteraction.surfaceIndex)];
+  // Sludge that the water simulation cleared at the hit is open water, see water_sim_sludge.slangh.
+  bool sludgeRidesWaves = surface.isSludge && cb.waterSimArgs.sludgeWaterMaterialIndex != SURFACE_INDEX_INVALID;
+  if (rayInteraction.materialType == surfaceMaterialTypeOpaque && waterSimSludgeIsOpen(surface, surfaceInteraction))
+  {
+    rayInteraction.materialType = surfaceMaterialTypeTranslucent;
+    surface.surfaceMaterialIndex = cb.waterSimArgs.sludgeWaterMaterialIndex;
+    surface.isAnimatedWater = true;
+    sludgeRidesWaves = false;
+  }
+
+  const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
   
   const uint8_t polymorphicType = rayInteraction.materialType;
 
@@ -446,15 +471,39 @@ void resolveVertex<T: IBasePayloadState>(
   {
     const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
+#ifdef RESOLVE_FULLY_OPAQUE_GEOMETRY_ONLY
+    // A fully opaque hit needs no texture samples. Its zeroed interaction lets the guide project the mesh without displacement.
+    // A raytraced render target still evaluates opacity because a transparent camera surface continues the resolve.
+    if (surface.isFullyOpaque &&
+        !(cb.enableRaytracedRenderTarget && (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)))
+    {
+      polymorphicSurfaceMaterialInteraction = (PolymorphicSurfaceMaterialInteraction)0;
+      polymorphicSurfaceMaterialInteraction.type = surfaceMaterialTypeOpaque;
+      pomOpaqueSurfaceEncountered = opaqueSurfaceMaterial.hasValidDisplacement();
+      isRaytracedRenderTarget = false;
+
+      resolveVertexFinalHit(resolveVertexState);
+
+      return 1.0f;
+    }
+#endif
+
     OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
       opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 0u);
+
+    // Sludge rides the waves of the water simulation.
+    if (sludgeRidesWaves)
+    {
+      opaqueSurfaceMaterialInteraction.shadingNormal =
+        waterSimSludgeTiltNormal(surfaceInteraction, opaqueSurfaceMaterialInteraction.shadingNormal);
+    }
 
     // Blend any decal(s) that happened before this interaction
     if (decalMaterialBlending && resolveVertexState.decalEncountered)
     {
       MemoryDecalMaterialInteraction memory;
       memory.packed = decalMemory;
-      memory.emissiveRadiance = f16vec3(decalEmissiveRadiance);
+      memory.emissiveRadiance = decalEmissiveRadiance;
       DecalMaterialInteraction decalMaterialInteraction = decalMaterialInteractionUnpack(memory);
 
       // NV-DXVK [DecalBlendTest]: gated off the actual blend to test
@@ -484,11 +533,19 @@ void resolveVertex<T: IBasePayloadState>(
     // the texture coordinates of the surface we hit
     if (cb.enableRaytracedRenderTarget && opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)
     {
+      // NV-DXVK start: Transparent camera surfaces contribute neither image nor light.
+      if (opaqueSurfaceMaterialInteraction.opacity <= 0.0f)
+      {
+        isRaytracedRenderTarget = false;
+        resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+        return 1.0f;
+      }
+      // NV-DXVK end
       isRaytracedRenderTarget = true;
 
       resolveVertexFinalHit(resolveVertexState);
 
-      return;
+      return 1.0f;
     }
     else
     {
@@ -504,7 +561,7 @@ void resolveVertex<T: IBasePayloadState>(
 
       resolveVertexFinalHit(resolveVertexState);
 
-      return;
+      return 1.0f;
     }
 
     // Note: Backfacing hits on opaque materials for now are not considered as they have no relevant contribution for lighting. This may change however if thin opaque surfaces are added.
@@ -527,7 +584,7 @@ void resolveVertex<T: IBasePayloadState>(
       pomOpaqueSurfaceEncountered = opaqueSurfaceMaterial.hasValidDisplacement();
 
       resolveVertexFinalHit(resolveVertexState);
-      return;
+      return 1.0f;
     }
 
     // Handle opaque approximations
@@ -550,7 +607,7 @@ void resolveVertex<T: IBasePayloadState>(
         // Note: Must call resolve final on any return which expects resolving to continue.
         resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
 
-        return;
+        return opaqueApproximationOutgoingAttenuation;
       }
     }
 
@@ -573,23 +630,33 @@ void resolveVertex<T: IBasePayloadState>(
       // Note: Must call resolve final on any return which expects resolving to continue.
       resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
 
-      return;
+      return 1.0f;
     }
   }
   else if (SURFACE_MATERIAL_RESOLVE_TYPE_ACTIVE_MASK & SURFACE_MATERIAL_RESOLVE_TYPE_TRANSLUCENT &&
            polymorphicType == surfaceMaterialTypeTranslucent)
   {
+    // A translucent surface dissolved by the game's fade lets rays through its cut pixels, see AlphaBlendDissolve::TranslucentFade.
+    // On the last resolve iteration a cut pixel is shaded as usual instead, like clipped surfaces, so the hit has a material.
+    if (translucentSurfaceIsAlphaBlendDissolveCut(surface, surfaceInteraction) && resolveVertexState.continueResolving)
+    {
+      // Note: Must call resolve final on any return which expects resolving to continue.
+      resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+
+      return 1.0f;
+    }
+
     const TranslucentSurfaceMaterial translucentSurfaceMaterial = translucentSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
     TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteraction =
-      translucentSurfaceMaterialInteractionCreate(translucentSurfaceMaterial, surface, surfaceInteraction, rayInteraction);
+      translucentSurfaceMaterialInteractionCreate(translucentSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.hitDistance);
 
     // Blend any decal(s) that happened before this interaction
     if (decalMaterialBlending && resolveVertexState.decalEncountered)
     {
       MemoryDecalMaterialInteraction memory;
       memory.packed = decalMemory;
-      memory.emissiveRadiance = f16vec3(decalEmissiveRadiance);
+      memory.emissiveRadiance = decalEmissiveRadiance;
       DecalMaterialInteraction decalMaterialInteraction = decalMaterialInteractionUnpack(memory);
 
       decalMaterialInteractionBlend(decalMaterialInteraction, translucentSurfaceMaterialInteraction);
@@ -599,6 +666,80 @@ void resolveVertex<T: IBasePayloadState>(
 
     polymorphicSurfaceMaterialInteraction =
       polymorphicSurfaceMaterialInteractionCreateInternal(translucentSurfaceMaterialInteraction);
+
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR) && defined(WATER_SIM_SAMPLE)
+    // Water silhouettes: when something stands between the flat water and the parallax hit of a wave trough, resolving
+    // continues past the water, and the geometry resolver decides once that surface's POM is known. See documentation/WaterSimulation.md.
+    const float waterSimRayOffset = translucentSurfaceMaterialInteraction.waterSimRayOffset;
+    const float rayUp = cb.isZUp ? ray.direction.z : ray.direction.y;
+    const bool skipWaterSilhouette = resolveVertexState.skipWaterSilhouette;
+    const float shoreRefractionLimit = -resolveVertexState.waterSurfaceDistance;
+    resolveVertexState.skipWaterSilhouette = false;
+    resolveVertexState.waterSurfaceDistance = 0.0f;
+    if ((cb.waterSimArgs.silhouetteFlags & WATER_SIM_SILHOUETTE_FLAG_WAVES) && !skipWaterSilhouette &&
+        waterSimRayOffset > cb.waterSimArgs.silhouetteMinOffset &&
+        rayUp < 0.0f && resolveVertexState.continueResolving)
+    {
+      RayDesc silhouetteRay;
+      // Note: Starts on the viewer's side of the water hit, an origin pushed through the water skips ground just below it.
+      silhouetteRay.Origin = rayOffsetSurfaceOriginHelper(surfaceInteraction, false);
+      silhouetteRay.Direction = ray.direction;
+      silhouetteRay.TMin = 0.0f;
+      silhouetteRay.TMax = waterSimRayOffset + cb.waterSimArgs.silhouettePomMargin / -rayUp;
+
+      // The first trace can only commit the water hit's own triangle when that triangle is opaque in the TLAS, as cleared sludge is.
+      // A second trace then continues past it on the same ray, to look for the shore behind it.
+      // Note: The probe cannot start just past the hit on the traversal ray, because on a continued segment
+      // the origin here is offset from the previous hit, so it and the hit distance do not line up exactly.
+      bool silhouetteBlocked = false;
+      for (uint silhouetteTrace = 0; silhouetteTrace < 2; ++silhouetteTrace)
+      {
+        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+                 RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> silhouetteQuery;
+        silhouetteQuery.TraceRayInline(topLevelAS, 0,
+          resolveVertexState.rayMask & ~(OBJECT_MASK_PORTAL | OBJECT_MASK_ALPHA_BLEND), silhouetteRay);
+        while (silhouetteQuery.Proceed())
+        {
+          // Translucent surfaces such as glass stand in the way too, but not water.
+          // Alpha tested surfaces are left out, they would need the alpha test.
+          RayHitInfo candidate;
+          RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(candidate, silhouetteQuery)
+          if (calculateMaterialType(candidate) == surfaceMaterialTypeTranslucent)
+          {
+            const Surface candidateSurface = surfaces[calculateSurfaceIndex(candidate)];
+            if (!candidateSurface.isAnimatedWater)
+            {
+              silhouetteQuery.CommitNonOpaqueTriangleHit();
+            }
+          }
+        }
+
+        RAY_HIT_INFO_CREATE_RAY_QUERY_COMMITTED(blocker, silhouetteQuery)
+        const bool isSelfHit = blocker.hasHit && blocker.primitiveIndex == rayHitInfo.primitiveIndex &&
+          calculateSurfaceIndex(blocker) == calculateSurfaceIndex(rayHitInfo);
+        if (!isSelfHit)
+        {
+          silhouetteBlocked = blocker.hasHit;
+          break;
+        }
+        silhouetteRay.TMin = calcRayContinueMinDistance(blocker.hitDistance);
+      }
+
+      if (silhouetteBlocked)
+      {
+        resolveVertexState.waterSurfaceDistance = waterSimRayOffset;
+
+        // Note: Must call resolve final on any return which expects resolving to continue.
+        resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+
+        return 1.0f;
+      }
+    }
+
+    // The refraction starts at the simulated surface. After a shore sent resolving back here, it starts just in front of that
+    // shore's mesh at the latest, so that the refracted ray cannot start behind it.
+    surfaceInteraction.pomRayDistance = skipWaterSilhouette ? min(waterSimRayOffset, shoreRefractionLimit) : waterSimRayOffset;
+#endif
 
     // Handle translucent approximations
 
@@ -620,14 +761,14 @@ void resolveVertex<T: IBasePayloadState>(
         // Note: Must call resolve final on any return which expects resolving to continue.
         resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
 
-        return;
+        return 1.0f;
       }
     }
   }
   else if ((SURFACE_MATERIAL_RESOLVE_TYPE_ACTIVE_MASK & SURFACE_MATERIAL_RESOLVE_TYPE_RAY_PORTAL || forceEnableResolveRayPortal) &&
            polymorphicType == surfaceMaterialTypeRayPortal)
   {
-    const RayPortalSurfaceMaterial rayPortalSurfaceMaterial = rayPortalSurfaceMaterialCreate(uint(rayInteraction.surfaceIndex), memoryPolymorphicSurfaceMaterial);
+    const RayPortalSurfaceMaterial rayPortalSurfaceMaterial = rayPortalSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
     const RayPortalSurfaceMaterialInteraction rayPortalSurfaceMaterialInteraction =
       rayPortalSurfaceMaterialInteractionCreate(rayPortalSurfaceMaterial, surface, surfaceInteraction);
@@ -653,7 +794,7 @@ void resolveVertex<T: IBasePayloadState>(
 
     // Assume the portal ring is opaque
     const float opaqueThreshold = 0.02;
-    if (calcBt709Luminance(radianceAttenuation) < opaqueThreshold)
+    if (calcBt709Luminance(precedingAttenuation * radianceAttenuation) < opaqueThreshold)
     {
       resolveVertexFinalHit(resolveVertexState);
     }
@@ -663,7 +804,7 @@ void resolveVertex<T: IBasePayloadState>(
       // Note: Must call resolve final on any return which expects resolving to continue.
       resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
 
-      return;
+      return 1.0f;
     }
 
     // Find Ray Portal Hit Info
@@ -684,7 +825,7 @@ void resolveVertex<T: IBasePayloadState>(
       {
         resolveVertexFinalMiss<true>(resolveVertexState, rayInteraction, radianceAttenuation);
 
-        return;
+        return 1.0f;
       }
 
       teleportMatrix = rayPortalHitInfo.encodedPortalToOpposingPortalDirection.unpack();
@@ -715,12 +856,13 @@ void resolveVertex<T: IBasePayloadState>(
     resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
 
     // Note: Continue resolving if the Ray Portal was inactive or if it was traversed.
-    return;
+    return 1.0f;
   }
 
   // Indicate resolving is finished in the absence of any need to continue
 
   resolveVertexFinalHit(resolveVertexState);
+  return 1.0f;
 }
 
 #ifndef UNORDERED_RESOLVE_WBOIT
@@ -841,7 +983,7 @@ float oitDepthWeight(float hitT, float tMax)
   return exp(-cb.wboitDepthWeightTuning * z);
 }
 
-void resolveVertexUnorderedParticles<
+float resolveVertexUnorderedParticles<
   let RAY_FLAGS : uint>(
   uint8_t resolveMode, Ray ray, uint rayMask,
   PortalSpace2BitsType portalSpace,
@@ -854,16 +996,23 @@ void resolveVertexUnorderedParticles<
   float pathSelectionProbability,
   inout vec3 radianceAttenuation, inout vec3 emissiveRadiance,
   out uint numInteractions,
-  out int surfaceIndex)
+  out int surfaceIndex,
+  inout bool decalCandidateSeen,
+  out float backgroundTransmittance)
 {
   surfaceIndex = -1;
+
+  // Additive layers add light without blocking the background, so they are left out of this product.
+  backgroundTransmittance = 1.0f;
+
+  float opacityTransmittance = 1.0f;
 
   const bool separateUnorderedApproximations = packedFlagGet(resolveMode, resolveModeSeparateUnorderedApproximations);
 
   if (!separateUnorderedApproximations)
   {
     numInteractions = 0;
-    return;
+    return 1.0f;
   }
 
   if (useIntersectionBillboards)
@@ -907,7 +1056,8 @@ void resolveVertexUnorderedParticles<
   const uint kMaxUnorderedResolveSteps = 32;
 #endif
 
-  for (uint step = 0; step < kMaxUnorderedResolveSteps && rayQuery.Proceed(); step++)
+  uint step = 0;
+  for (; step < kMaxUnorderedResolveSteps && rayQuery.Proceed(); step++)
   {
     // NV-DXVK [Perf.SubLadder]: same rungs as resolveVertexUnordered below. The
     // primary pass runs THIS function, so without them the ladder only ever
@@ -1025,8 +1175,7 @@ void resolveVertexUnorderedParticles<
       surfaceInteraction.position = p;
       surfaceInteraction.positionError = 0;
       surfaceInteraction.geometryNormal = normal;
-      surfaceInteraction.geometryTangent = billboard.xAxis;
-      surfaceInteraction.geometryBitangent = billboard.yAxis;
+      calcBillboardTangents(billboard, normal, surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent);
       surfaceInteraction.motion = 0;
       surfaceInteraction.textureCoordinates = uv;
       surfaceInteraction.textureGradientX = dUVRatio.x * billboard.xAxisUV;
@@ -1044,16 +1193,19 @@ void resolveVertexUnorderedParticles<
 
     const Surface surface = surfaces[uint(rayInteraction.surfaceIndex)];
 
-    // Decals belong to the decal prepare pass. Rejected before the surface
-    // interaction is built: nothing below reads it for them.
+    // Decals are left to the deferred decal pass, which only needs to know one may cover the surface.
+    // Rejected before the surface interaction is built: nothing below reads it for them.
     if (isTriangle && surfaceIsDecal(surface))
     {
+      decalCandidateSeen = true;
       continue;
     }
 
+    // The approximations read only albedo, opacity, emission and position, so these hits skip tangents, motion and POM.
+    // NV-DXVK: the engine's additive and unlit sheets also fade by the geometry normal, which is built either way.
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
+      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
     }
 
 #if REMIX_ENABLE_PERF_LADDERS
@@ -1068,7 +1220,7 @@ void resolveVertexUnorderedParticles<
       continue;
     }
 
-    const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[uint(rayInteraction.surfaceIndex)];
+    const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
     const uint8_t polymorphicType = rayInteraction.materialType;
 
     float currentRadianceAttenuation = 1.0f;
@@ -1080,7 +1232,7 @@ void resolveVertexUnorderedParticles<
       const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
       const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-        opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 1u);
+        opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 1u, false);
 
       evaluateOpaqueApproximations(
         resolveMode | resolveModeForceOpacityLightingApprox,
@@ -1118,6 +1270,11 @@ void resolveVertexUnorderedParticles<
     const float blendFactor = surface.isParticle ? softBlendFactor : 1.0f;
 
     currentRadianceAttenuation = mix(1.0f, currentRadianceAttenuation, blendFactor);
+    opacityTransmittance *= currentRadianceAttenuation;
+    if (!surface.isAdditiveBlend)
+    {
+      backgroundTransmittance *= saturate(currentRadianceAttenuation);
+    }
     currentEmissiveRadiance = mix(vec3(0.0f), currentEmissiveRadiance, blendFactor);
 
     if (any(currentEmissiveRadiance > 0.0f))
@@ -1169,12 +1326,12 @@ void resolveVertexUnorderedParticles<
 #ifdef RAY_TRACING_PRIMARY_RAY
 #ifndef GBUFFER_PSR
 #if GBUFFER_FEATURE_OBJECT_PICKING
-    if (numInteractions == 0 && cb.enableObjectPicking)
+    if (numInteractions == 0 && (cb.enableObjectPicking || cb.enableFirstHitSurfaceIndex))
     {
-      InterlockedCompareStore(
-        PrimaryObjectPicking[pixelCoordinate],
-        OBJECT_PICKING_INVALID,
-        surface.objectPickingValue);
+      storeFirstObjectPickingHit(
+        uvec2(pixelCoordinate),
+        surfaceObjectPickingValue(surface, rayInteraction.primitiveIndex),
+        rayInteraction.surfaceIndex);
     }
 #endif
 #endif
@@ -1183,9 +1340,15 @@ void resolveVertexUnorderedParticles<
     numInteractions += 1;
   }
 
+  // Candidates past the step budget went unvisited, so one of them may be a decal.
+  if (step == kMaxUnorderedResolveSteps)
+  {
+    decalCandidateSeen = true;
+  }
+
   if (numInteractions == 0)
   {
-    return;
+    return 1.0f;
   }
 
 #ifdef UNORDERED_RESOLVE_WBOIT
@@ -1219,6 +1382,7 @@ void resolveVertexUnorderedParticles<
 #endif
 
   emissiveRadiance *= 1.0f / pathSelectionProbability;
+  return opacityTransmittance;
 }
 
 // Handles unordered Resolve operations within the resolve loop which do not depend on the typical ordered execution
@@ -1240,7 +1404,7 @@ void resolveVertexUnordered<
   out uint numInteractions,
   inout bool decalEncountered,
   inout uint4 decalMemory,
-  inout vec3 decalEmissiveRadiance,
+  inout f16vec3 decalEmissiveRadiance,
   inout int surfaceIndex)
 {
   // Early out if approximations are not desired to be separated out
@@ -1503,8 +1667,7 @@ void resolveVertexUnordered<
       surfaceInteraction.position = p;
       surfaceInteraction.positionError = 0;
       surfaceInteraction.geometryNormal = normal;
-      surfaceInteraction.geometryTangent = billboard.xAxis;
-      surfaceInteraction.geometryBitangent = billboard.yAxis;
+      calcBillboardTangents(billboard, normal, surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent);
       surfaceInteraction.motion = 0;
       surfaceInteraction.textureCoordinates = uv;
       surfaceInteraction.textureGradientX = dUVRatio.x * billboard.xAxisUV;
@@ -1568,12 +1731,32 @@ void resolveVertexUnordered<
 
     REMIX_CLOCK_END(clkSurfaceLoad, SHADER_CLOCK_UNO_SURFACE_LOAD);
 
+    const bool isDecal = isTriangle && surfaceIsDecal(surface);
+
+    // Without particles only decals are handled, so other hits are skipped before their interactions are built.
+    if (!ENABLE_PARTICLES && !isDecal)
+    {
+      continue;
+    }
+
+#ifndef RAY_TRACING_PRIMARY_RAY
+    // Back-facing opaque decals never contribute.
+    // Primary rays still create their materials, because material creation writes sampler feedback and debug views.
+    if (ENABLE_DECALS && isDecal && rayInteraction.materialType == surfaceMaterialTypeOpaque && !rayInteraction.frontHit)
+    {
+      continue;
+    }
+#endif
+
     if (isTriangle)
+    {
+      // Decals need tangents for their normals and displacement.
       // NV-DXVK [Perf.ZeroInit]: writes into the hoisted struct, no second init.
       // NV-DXVK [Perf.ShaderClock]: this function is timed from the INSIDE, as
       // regions 3..7, so the partition stays flat. A wrapping region here would
       // nest and double-count.
-      surfaceInteractionCreateInto<SurfaceGenerateTangents>(surface, perfFetchInteraction, ray, surfaceInteraction);
+      surfaceInteractionCreateIntoWithoutMotion<SurfaceGenerateTangents>(surface, perfFetchInteraction, ray, surfaceInteraction);
+    }
 
     // NV-DXVK [Perf.SubLadder] rung 2: hit info, ray interaction and the full
     // surface interaction (vertex fetch, interpolation, tangent generation,
@@ -1615,7 +1798,7 @@ void resolveVertexUnordered<
 
     REMIX_CLOCK_BEGIN(clkMaterial);
 
-    const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[uint(rayInteraction.surfaceIndex)];
+    const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
 
     const uint8_t polymorphicType = rayInteraction.materialType;
 
@@ -1625,15 +1808,15 @@ void resolveVertexUnordered<
     float currentRadianceAttenuation = 1.0f;
     vec3 currentEmissiveRadiance = vec3(0.0f);
 
-    const bool isDecal = isTriangle && surfaceIsDecal(surface);
     bool handledInteraction = false;
 
     if (polymorphicType == surfaceMaterialTypeOpaque)
     {
       const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
+      // Only decals use POM. Other hits only feed the approximations, as in resolveVertexUnorderedParticles.
       const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-        opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 1u);
+        opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 1u, isDecal);
 
       // NV-DXVK [Perf.SubLadder] rung 4 (opaque): the material interaction has
       // been built - this is where the unordered stage's texture reads happen.
@@ -1701,7 +1884,7 @@ void resolveVertexUnordered<
             // use this decal
             MemoryDecalMaterialInteraction memory = decalMaterialInteractionPack(decalMaterialInteraction);
             decalMemory = memory.packed;
-            decalEmissiveRadiance = vec3(memory.emissiveRadiance);
+            decalEmissiveRadiance = memory.emissiveRadiance;
             surfaceIndex = rayInteraction.surfaceIndex;
             sampledSortOrder = decalSortKey;
             minDecalSample = rngValue;
@@ -1856,15 +2039,14 @@ void resolveVertexUnordered<
 #ifdef RAY_TRACING_PRIMARY_RAY
 #ifndef GBUFFER_PSR
 #if GBUFFER_FEATURE_OBJECT_PICKING
-    if (numInteractions == 0 && cb.enableObjectPicking)
+    if (numInteractions == 0 && (cb.enableObjectPicking || cb.enableFirstHitSurfaceIndex))
     {
       // Write only if was OBJECT_PICKING_INVALID, i.e. write the very first resolveVertexUnordered
       // Object picking for alpha blended
-      InterlockedCompareStore(
-        PrimaryObjectPicking[pixelCoordinate],
-        OBJECT_PICKING_INVALID,    // compare to
-        surface.objectPickingValue // value to write, if equal
-      );
+      storeFirstObjectPickingHit(
+        uvec2(pixelCoordinate),
+        surfaceObjectPickingValue(surface, rayInteraction.primitiveIndex),
+        rayInteraction.surfaceIndex);
     }
 #endif
 #endif
@@ -2036,12 +2218,13 @@ void resolveVertexUnordered<
     // write it to output values
     MemoryDecalMaterialInteraction memory = decalMaterialInteractionPack(decalMaterialInteractionComposited);
     decalMemory = memory.packed;
-    decalEmissiveRadiance = vec3(memory.emissiveRadiance);
+    decalEmissiveRadiance = memory.emissiveRadiance;
   }
 #endif
 
   emissiveRadiance *= 1.0f / pathSelectionProbability;
-  decalEmissiveRadiance *= 1.0f / pathSelectionProbability;
+  // Scaled in full precision. Every reader rounds it to half precision anyway.
+  decalEmissiveRadiance = f16vec3(vec3(decalEmissiveRadiance) * (1.0f / pathSelectionProbability));
 }
 
 #if 0
