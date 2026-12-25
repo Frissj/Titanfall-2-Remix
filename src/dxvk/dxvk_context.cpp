@@ -86,11 +86,10 @@ namespace dxvk { namespace tf2 {
   // copyBuffer / updateBuffer hooks below, exactly the way bone matrices
   // are mirrored.
   //
-  // g_lightBufferPtr is the DxvkBuffer* of TF2's light buffer, latched
-  // by d3d11_rtx the first time it sees the buffer SRV-bound as
-  // s_globalLights. Atomic for lock-free reads from the hook hot path.
-  // Once non-zero it stays stable for the rest of the session (TF2
-  // doesn't reallocate the light buffer mid-session in practice).
+  // g_lightBufferPtr is the DxvkBuffer* of TF2's light buffer, set by
+  // followLightBuffer when the game creates it. If that guess never received
+  // a write, d3d11_rtx corrects it the first time it sees the buffer SRV-bound
+  // as s_globalLights. Atomic for lock-free reads from the hook hot path.
   //
   // g_lightBufferMirror is grown lazily to match the buffer's size; its
   // mutex protects both size-changes and content writes.
@@ -104,6 +103,14 @@ namespace dxvk { namespace tf2 {
   std::atomic<uint64_t>  g_lightBufferCopyWrites { 0 };
   std::atomic<uint64_t>  g_lightBufferUpdateWrites { 0 };
   std::atomic<uint64_t>  g_lightBufferTotalBytesWritten { 0 };
+
+  // Mirror this buffer from here on, starting empty.
+  void followLightBuffer(uintptr_t buffer) {
+    std::lock_guard<std::mutex> lk(g_lightBufferMirrorMutex);
+    g_lightBufferMirror.clear();
+    g_lightBufferMirrorPopulated = false;
+    g_lightBufferPtr.store(buffer, std::memory_order_relaxed);
+  }
 
   // NV-DXVK NPC SKINNING DIAG: master on/off switch. Set RTX_BONE_DIAG=1
   // to enable all the bone-pipeline diagnostic logging

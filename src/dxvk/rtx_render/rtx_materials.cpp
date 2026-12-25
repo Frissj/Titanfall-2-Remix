@@ -24,8 +24,52 @@
 
 #include "rtx_options.h"
 #include "../util/util_struct_hash.h"
+#include "rtx_uv_distortion.h"
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
 
 namespace dxvk {
+
+// ponytail: a linear search over a table that never forgets. A level has a handful of
+// distorted materials; past 256 different ones the rest stay undistorted.
+static std::array<UvDistortion, 256> g_uvDistortions;
+static std::atomic<uint32_t> g_uvDistortionCount { 0 };
+static std::mutex g_uvDistortionMutex;
+
+uint32_t UvDistortion::add(const UvDistortion& params, bool& isNew) {
+  isNew = false;
+  const float* values = reinterpret_cast<const float*>(&params);
+  for (size_t i = 0; i < sizeof(params) / sizeof(float); ++i) {
+    if (!std::isfinite(values[i])) {
+      return 0;
+    }
+  }
+  if (std::fabs(params.uv1X[0] * params.uv1Y[1] - params.uv1X[1] * params.uv1Y[0]) <= 1e-12f) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(g_uvDistortionMutex);
+  const uint32_t count = g_uvDistortionCount.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (std::memcmp(&g_uvDistortions[i], &params, sizeof(params)) == 0) {
+      return i + 1;
+    }
+  }
+  if (count == g_uvDistortions.size()) {
+    return 0;
+  }
+  g_uvDistortions[count] = params;
+  g_uvDistortionCount.store(count + 1, std::memory_order_release);
+  isNew = true;
+  return count + 1;
+}
+
+const UvDistortion* UvDistortion::find(uint32_t id) {
+  return id != 0 && id <= g_uvDistortionCount.load(std::memory_order_acquire) ? &g_uvDistortions[id - 1] : nullptr;
+}
 
 XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   // Only fields consumed by determineMaterialData(), mergeLegacyMaterial(), and
@@ -330,7 +374,11 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
   // c_fogColorFactor and the draw is premultiplied-blended. The opaque
   // surface shader uses the resulting OPAQUE_SURFACE_MATERIAL_FLAG_TF2_
   // SKYBOX_FOG to rebuild the game's fog-blend synthesis from cb.tf2Fog*.
-  if (sourceTf2FogCapable) {
+  // The tag hides the surface unless that rebuild is on, so only what cannot be drawn may carry it. Lit
+  // surfaces (they have a normal map: decals, trims, water, signs) need no rebuild, the engine fog pass
+  // fogs them. Unlit sheets have their own formula: captureUnlitSheet in d3d11_rtx.cpp, a UvDistortion entry.
+  const bool hasUvDistortion = !hasScreenSpaceEmissive && screenSpaceEmissiveMaskTexture.isValid();
+  if (sourceTf2FogCapable && !hasUvDistortion && !normalTexture.isValid()) {
     opaqueMat.setTf2SkyboxFogDeferred(true);
   }
   // NV-DXVK: premultiplied-alpha-blend source — forward the marker so the
@@ -396,6 +444,11 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
         " trsl=(", screenSpaceEmissiveUv1Translate.x, ",", screenSpaceEmissiveUv1Translate.y, ")",
         " maskTexValid=", (screenSpaceEmissiveMaskTexture.isValid() && !screenSpaceEmissiveMaskTexture.isImageEmpty() ? 1 : 0)));
     }
+  } else if (screenSpaceEmissiveMaskTexture.isValid() && !screenSpaceEmissiveMaskTexture.isImageEmpty()) {
+    // [UvDistortion] see rtx_uv_distortion.h: .x is the table entry, the texture is
+    // uvDistortionTexture (uvDistortion2Texture went through cloudMaskTexture above).
+    opaqueMat.setScreenSpaceEmissiveMatRow0Deferred(screenSpaceEmissiveUv1RotScaleX);
+    opaqueMat.setScreenSpaceEmissiveMaskTextureDeferred(screenSpaceEmissiveMaskTexture);
   }
   // Indicate that we have an exact sampler to use on this material, directly from game
   if (getSampler().ptr()) {

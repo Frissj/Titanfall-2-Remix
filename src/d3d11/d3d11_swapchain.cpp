@@ -1,11 +1,13 @@
 #include "d3d11_context_imm.h"
 #include "d3d11_device.h"
 #include "d3d11_swapchain.h"
+#include "d3d11_livepp.h"
 // NV-DXVK [Perf.Boundary]: g_presentEnterNs / g_presentExitNs / steadyNowNs.
 #include "d3d11_vanish_diag.h"
 
 #include "../dxvk/imgui/dxvk_imgui.h"
 #include "../dxvk/rtx_render/rtx_option_manager.h"
+#include "../dxvk/rtx_render/rtx_live_tweak.h"
 
 #include <mutex>
 #include <unordered_map>
@@ -179,8 +181,11 @@ namespace dxvk {
     // Release primary swap chain ownership so the next one can take over.
     {
       std::lock_guard<std::mutex> lk(g_primaryMutex);
-      if (g_primarySwapChain == this)
+      if (g_primarySwapChain == this) {
         g_primarySwapChain = nullptr;
+        // A chain destroyed while blocked must not leave capture paused.
+        D3D11Rtx::SetPresentBlocked(false);
+      }
     }
     
     if (m_backBuffer)
@@ -475,8 +480,38 @@ namespace dxvk {
       m_dirty = false;
     }
 
-    if (!m_presenter->hasSwapChain())
+    if (!m_presenter->hasSwapChain()) {
       hr = DXGI_STATUS_OCCLUDED;
+
+      // [NoPresentGate]: no EndFrame will run, so stop capturing draws for one.
+      // Cleared in PresentImage, right after the EndFrame that ends the pause.
+      bool isPrimary = false;
+      {
+        std::lock_guard<std::mutex> lk(g_primaryMutex);
+        isPrimary = (g_primarySwapChain == this);
+      }
+      if (isPrimary) {
+        D3D11Rtx::SetPresentBlocked(true);
+
+        // Keep live.conf and the reload point working while minimised. The
+        // config is normally polled by injectRTX, which does not run now; same
+        // thread and same order as there.
+        if (!(PresentFlags & DXGI_PRESENT_TEST) && m_device->getDeviceStatus() == VK_SUCCESS) {
+          Com<ID3D11DeviceContext> deviceContext = nullptr;
+          m_parent->GetImmediateContext(&deviceContext);
+          auto immediateContext = static_cast<D3D11ImmediateContext*>(deviceContext.ptr());
+          {
+            auto lock = immediateContext->LockContext();
+            immediateContext->EmitCs([cDevice = m_device](DxvkContext*) {
+              LiveTweak::get().update();
+              RtxOptionManager::applyPendingValues(cDevice.ptr(), false);
+            });
+            immediateContext->FlushCsChunk();
+          }
+          RecycleReloadableState();
+        }
+      }
+    }
 
     if (m_device->getDeviceStatus() != VK_SUCCESS)
       hr = DXGI_ERROR_DEVICE_RESET;
@@ -489,6 +524,7 @@ namespace dxvk {
     
     try {
       PresentImage(SyncInterval);
+      RecycleReloadableState();
     } catch (const DxvkError& e) {
       Logger::err(e.message());
       hr = E_FAIL;
@@ -511,6 +547,101 @@ namespace dxvk {
 
     if (m_presenter != nullptr)
       m_presenter->setFrameRateLimiterRefreshRate(m_displayRefreshRate);
+  }
+
+
+  // THE RELOAD POINT. After PresentImage rather than inside EndFrame, because
+  // PresentImage still emits CS work and a queue submit after EndFrame returns,
+  // and because EndFrame is itself one of the functions a patch would replace.
+  // Here no D3D11Rtx frame is on this thread's stack.
+  //
+  // Order matters: the CS thread feeds the submission queue, so it has to be
+  // empty before the device wait means anything. Costs a few compares until
+  // rtx.liveTweak.recycleState changes or a code patch is ready, and then one
+  // full stall.
+  //
+  // NOT DRAINED: the engine's own threads, which enter our hooks whenever they
+  // like. Live++ swaps a function's code safely under a running thread, and
+  // nothing recycled here is reachable from a hook, so neither needs them held.
+  // Recycling a type that a hook reads would: do not give a cache that a hook
+  // touches a livestate wrapper.
+  //
+  // What is rebuilt: the scene (SceneManager and all it owns), D3D11Rtx, and
+  // every static wrapped by rtx_live_state.h. The scene refills from the next
+  // frame's draws, as after a level change.
+  void D3D11SwapChain::RecycleReloadableState() {
+    {
+      std::lock_guard<std::mutex> lk(g_primaryMutex);
+      if (g_primarySwapChain != this)
+        return;   // a request stays pending for the chain that owns the frame
+    }
+
+    static const bool s_started = []() { livepp::start(); return true; }();
+    (void) s_started;
+
+    static int s_lastPatchRequest = LiveTweak::patchCode();
+    const int patchRequest = LiveTweak::patchCode();
+    if (patchRequest != s_lastPatchRequest) {
+      s_lastPatchRequest = patchRequest;
+      livepp::requestReload();
+    }
+
+    static int s_lastRequest = LiveTweak::recycleState();
+    const int request = LiveTweak::recycleState();
+    const bool patchReady = livepp::patchReady() && LiveTweak::patchApproved() == patchRequest;
+    if (request == s_lastRequest && !patchReady)
+      return;
+
+    Com<ID3D11DeviceContext> deviceContext = nullptr;
+    m_parent->GetImmediateContext(&deviceContext);
+    auto immediateContext = static_cast<D3D11ImmediateContext*>(deviceContext.ptr());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    immediateContext->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    const auto t1 = std::chrono::steady_clock::now();
+    immediateContext->SynchronizeDevice();
+    const auto t2 = std::chrono::steady_clock::now();
+    DxvkObjects* const common = immediateContext->m_device->getCommon();
+    const size_t rtxSize = immediateContext->m_rtxBlock.size();
+    const size_t sceneSize = common->sceneSize();
+    const bool ok = immediateContext->m_rtx.recycleReloadableState() && common->teardownScene();
+    uint32_t caches = 0;
+    if (ok) {
+      // Destroying it joins the geometry workers, and their thread_local caches
+      // go with them. That leaves this thread's and the CS thread's.
+      immediateContext->m_rtxBlock.destroy();
+      immediateContext->EmitCs([&caches](DxvkContext*) { caches += livestate::resetThread(); });
+      immediateContext->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+      caches += livestate::resetThread() + livestate::resetShared();
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    // The old code has destroyed what it built; the new code builds it again.
+    if (ok && patchReady)
+      livepp::applyPatch();
+    const auto t4 = std::chrono::steady_clock::now();
+    if (ok) {
+      livestate::createShared();
+      common->rebuildScene();
+      immediateContext->m_rtxBlock.create(immediateContext);
+      immediateContext->m_rtx.Initialize();
+    }
+    const auto t5 = std::chrono::steady_clock::now();
+
+    // Refused means a frame is mid-collection: leave the request pending and
+    // try again after the next present.
+    if (ok)
+      s_lastRequest = request;
+
+    const auto us = [](auto a, auto b) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    Logger::warn(str::format(
+      "[StateRecycle] minimised=", (m_presenter->hasSwapChain() ? 0 : 1), " request=", request, (ok ? " done" : " REFUSED (frame in progress or assets loading)"),
+      " csDrainUs=", us(t0, t1), " gpuIdleUs=", us(t1, t2), " teardownUs=", us(t2, t3),
+      " patch=", (ok && patchReady ? 1 : 0), " patchUs=", us(t3, t4), " rebuildUs=", us(t4, t5),
+      " caches=", caches, " sizeof D3D11Rtx=", rtxSize, "->", immediateContext->m_rtxBlock.size(),
+      " SceneManager=", sceneSize, "->", common->sceneSize(),
+      "  | next [XfChain] line must restart chain= from near 0"));
   }
 
 
@@ -561,7 +692,25 @@ namespace dxvk {
     // contains the ray-traced composite when the blitter copies it to the
     // Vulkan swap chain image.
     if (isPrimary) {
-      immediateContext->m_rtx.EndFrame(m_swapImage);
+      // [NativePicture]: the reference to compare Remix against. Setting
+      // rtx.liveTweak.screenshot to a new NEGATIVE value lets the game raster by itself, as
+      // it does while minimised, long enough for its exposure to settle; its finished
+      // picture is saved as Screenshots/nativeImage_<n>_<frames left>.dds, then ray tracing goes on.
+      static int s_lastRequest = LiveTweak::screenshot();
+      static uint32_t s_nativeFrames = 0;
+      if (s_nativeFrames > 0) {
+        // Four pictures along the way: equal ones mean the exposure had settled.
+        if (--s_nativeFrames % 150 == 0)
+          immediateContext->EmitCs([cImage = m_swapImage, cName = str::format("nativeImage_", -s_lastRequest, "_", s_nativeFrames, ".dds")](DxvkContext* ctx) {
+            ctx->getCommonObjects()->metaExporter().dumpImageToFile(ctx, "./Screenshots/", cName, cImage);
+          });
+      } else {
+        immediateContext->m_rtx.EndFrame(m_swapImage);
+        const int request = LiveTweak::screenshot();
+        if (std::exchange(s_lastRequest, request) != request && request < 0)
+          s_nativeFrames = 600;
+      }
+      D3D11Rtx::SetPresentBlocked(s_nativeFrames > 0);
       // NV-DXVK [Perf.SpinAge]: after this frame's injectRTX, before the Flush
       // that submits it -- marks the end of this frame's GPU work.
       immediateContext->NotifyPresent();

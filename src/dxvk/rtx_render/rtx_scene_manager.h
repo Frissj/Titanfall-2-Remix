@@ -272,7 +272,7 @@ public:
   SceneManager(SceneManager const&) = delete;
   SceneManager& operator=(SceneManager const&) = delete;
 
-  explicit SceneManager(DxvkDevice* device);
+  SceneManager(DxvkDevice* device, BindlessResourceManager& bindlessResourceManager);
   ~SceneManager();
 
   void initialize(Rc<DxvkContext> ctx);
@@ -697,7 +697,7 @@ private:
   LightManager m_lightManager;
   GraphManager m_graphManager;
   RayPortalManager m_rayPortalManager;
-  BindlessResourceManager m_bindlessResourceManager;
+  BindlessResourceManager& m_bindlessResourceManager;   // owned by DxvkObjects
   // NV-DXVK [perf, GPU index stash]: shared_ptr (not unique_ptr) because stash
   // handles hold a weak_ptr back to it for check-in.
   std::shared_ptr<IndexStashPool> m_indexStashPool;

@@ -436,6 +436,10 @@ echo Copying runtime package to "!GAME_RUNTIME_DIR!"...
 if not exist "!GAME_RUNTIME_DIR!" (
     mkdir "!GAME_RUNTIME_DIR!" >nul
 )
+rem The Live++ window outlives the game and keeps d3d11.dll locked. The game starts a new one.
+rem So does a game started while the build was running.
+taskkill /F /IM "Titanfall2.exe" >nul 2>&1
+taskkill /F /IM LPP_Broker.exe >nul 2>&1
 rem This command copies the entire output folder, including d3d11.dll, into bin\x64_retail
 rem next to materialsystem_dx11.dll so Source's loader picks up the Remix DX11 bridge.
 robocopy "!OUTPUT_DIR!" "!GAME_RUNTIME_DIR!" *.* /E /IS /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP >nul

@@ -181,6 +181,37 @@ void calcOpaqueSurfaceMaterialOpacity(
   }
 }
 
+// NV-DXVK: TF2 light sheets and god rays. The engine ADDS their faded colour to the picture;
+// they never cover what is behind them. The CPU marks them by naming TFactor as the second
+// alpha argument of a SelectArg1 stage, which never reads it, and packs the material's own
+// fades into tFactor (engineAdditiveFade in d3d11_rtx.cpp).
+bool surfaceIsEngineAdditive(const Surface surface)
+{
+  return surface.isEmissiveBlend
+      && uint(surface.textureAlphaOperation) == uint(DxvkRtTextureOperation::SelectArg1)
+      && uint(surface.textureAlphaArg2Source) == uint(RtTextureArgSource::TFactor);
+}
+
+// cameraToSurface: from the camera to the hit, in world units. normal: any sign.
+float engineAdditiveFade(const uint packed, const vec3 cameraToSurface, const vec3 normal)
+{
+  static const float kExponents[8] = { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 8.0f };
+  const bool planeDistance = (packed >> 31) != 0u;
+  const float fadeStart = float((packed >> 21) & 0x3FFu) * 8.0f;
+  const float fadeEnd   = float((packed >> 11) & 0x3FFu) * 8.0f;
+  const float inner = float((packed >> 7) & 0xFu) / 15.0f;
+  const float outer = float((packed >> 3) & 0xFu) / 15.0f;
+
+  const float viewDistance = length(cameraToSurface);
+  const float alongNormal = abs(dot(cameraToSurface, normal));
+  const float d = planeDistance ? alongNormal : viewDistance;
+  const float distanceFade = fadeStart == fadeEnd ? 1.0f : saturate((d - fadeStart) / (fadeEnd - fadeStart));
+
+  const float edge = saturate(1.0f - alongNormal / max(viewDistance, 1e-3f));
+  const float edgeFade = lerp(inner, outer, pow(edge, kExponents[packed & 7u]));
+  return distanceFade * edgeFade;
+}
+
 // Generic function choosing texture argument
 #define chooseTextureArgument(argument , source, textureColor, vertexColor0, tFactor, defaultValue)  \
 {                                                                                                    \

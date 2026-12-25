@@ -411,27 +411,37 @@ namespace vgui
       cov.normSdf    = max(covP.normSdf,    covS.normSdf);
     }
 
-    // Asm output composite (lines 263-272):
-    //   innerOnlyCov = innerCov - outlineCov   (inner band minus outline band)
-    //   r4_lerped    = lerp(colorOuter, colorInner, normSdf)
-    //                  → soft transition between outline color and inner
-    //                    color across the SDF transition zone.
-    //   alphaInner   = innerOnlyCov × r4_lerped.a
-    //   alphaOutline = outlineCov   × colorOutline.a
-    //   out.rgb      = r4_lerped.rgb × alphaInner
-    //                + colorOutline.rgb × alphaOutline
-    //   out.a        = alphaInner + alphaOutline
-    const float innerOnlyCov = cov.innerCov - cov.outlineCov;
+    // The game's composite (FS_ac9428d0 and FS_2a405f7d end the same way). The letter itself is the
+    // INNER shape in the colour at bytes 0..15 (colorOutline, a misnomer); the outline is the ring
+    // between the two shapes, fading from colorInner to colorOuter:
+    //   ring = outlineCov - innerCov
+    //   out  = colorOutline * innerCov + lerp(colorOuter, colorInner, normSdf) * ring
+    // The two used to be swapped here, which filled the fatter shape: bold, too bright letters.
+    const float4 ringColor = lerp(style.colorOuter, style.colorInner, cov.normSdf);
+    const float alphaRing = (cov.outlineCov - cov.innerCov) * ringColor.a;
+    const float alphaFill = cov.innerCov * style.colorOutline.a;
 
-    const float4 r4_lerped = lerp(style.colorOuter, style.colorInner, cov.normSdf);
+    const float3 rgb = ringColor.rgb * alphaRing + style.colorOutline.rgb * alphaFill;
+    float a = alphaRing + alphaFill;
 
-    const float alphaInner   = innerOnlyCov   * r4_lerped.a;
-    const float alphaOutline = cov.outlineCov * style.colorOutline.a;
-
-    const float3 rgb =
-        r4_lerped.rgb           * alphaInner
-      + style.colorOutline.rgb  * alphaOutline;
-    const float  a = alphaInner + alphaOutline;
+    // Drop shadow, black, so it only adds cover. Bytes 56..71: offset.xy (in glyphDims), alpha, softness.
+    const float2 shadowOffset = style.layerParams.zw;
+    const float shadowAlpha = style.radialParams.x;
+    if (a < 1.0f && shadowAlpha > 0.0f)
+    {
+      float shadow = sampleSdfCoverage(
+        fontTexture, bilinearSampler, atlasUvPrimary - shadowOffset * glyphDims.x, fontBoundsPrimary,
+        atlasGradX, atlasGradY, glyphDims.x,
+        style.sdfInnerBias, style.sdfOutlineBias, style.radialParams.y).innerCov;
+      if (secondaryActive)
+      {
+        shadow = max(shadow, sampleSdfCoverage(
+          fontTexture, bilinearSampler, atlasUvSecondary - shadowOffset * glyphDims.y, fontBoundsSecondary,
+          atlasGradX, atlasGradY, glyphDims.y,
+          style.sdfInnerBias, style.sdfOutlineBias, style.radialParams.y).innerCov);
+      }
+      a += (1.0f - a) * shadowAlpha * shadow;
+    }
     return float4(rgb, a);
   }
 
@@ -773,51 +783,15 @@ namespace vgui
       return float4(r0Local.rgb, 1.0);
     }
 
-    // Box-edge falloff + final composite (asm lines 399-422). The box
-    // weight is computed from the secondary quad pos (v0.zw), which is
-    // the panel-relative 0..1 coordinate where 0 and 1 are the panel
-    // edges. The screen-space gradient of secondaryQuadPos sets the
-    // pixel scale for the falloff width.
-    // (mode1BoxEdgeComposite intentionally NOT called here — the asm's
-    // box-edge weight folds into the alpha output for native HW blending,
-    // which Remix's emissive path doesn't run. With box weight in alpha,
-    // any panel that takes few screen pixels collapses to boxWeight≈0 and
-    // the surface goes fully transparent → lines invisible. Many styles
-    // also encode layerParams.x=0 which would zero alpha unconditionally.
-    // For the emissive context the right opacity is just the raw image
-    // alpha — matches the previously-working bypass behaviour.)
-
-    // Asm output (lines 421-422):
-    //   out.rgb = r0wFinal × (colorOutline × image).rgb     [alpha-PREMULT]
-    //   out.a   = style.layerParams.x × r1z                 [native blend α]
-    // The asm packs alpha-premultiplied RGB for native HW blending: when
-    // the framebuffer composites src.rgb + dst.rgb × (1-src.a), the alpha
-    // factor cancels and the on-screen pixel ends up at the visually
-    // intended brightness.
-    //
-    // Remix renders VGUI surfaces unlit/emissive (isMatte=true via
-    // sourceIsUnlitUI → enableEmission). There is no alpha blending
-    // downstream — emissiveRadiance is the visible color directly. Trying
-    // to undo the premultiplication via division (premultRgb / outAlpha)
-    // diverges from `r0.rgb` whenever style.layerParams.x ≠ 1 (most
-    // panels) because the asm's alpha encoding folds layerParams.x into
-    // the alpha output but NOT into the rgb output. The mathematical
-    // identity premultRgb / outAlpha = r0.rgb only holds when
-    // layerParams.x = 1 AND layerParams.y = 0.
-    //
-    // For Remix's emissive context, the right output is:
-    //   emissive.rgb = r0.rgb (= colorOutline × image, the full-intensity
-    //                          on-screen color the line / icon would
-    //                          appear at when alpha-blended onto black)
-    //   emissive.a   = r0.a (= colorOutline.a × image.a, the raw image
-    //                        alpha — used downstream as surface opacity
-    //                        for hit/transparent-pass selection. This
-    //                        matches the bypass that previously rendered
-    //                        the worldspace VGUI image content correctly.
-    //                        The asm's box-edge / layerParams.x alpha is
-    //                        designed for native HW alpha blending which
-    //                        does not exist on the emissive path.)
-    return float4(r0.rgb, r0.a);
+    // The game's output (asm lines 399-422), already multiplied by its own coverage:
+    //   out.rgb = weight × (colorOutline × image).rgb
+    //   out.a   = layerParams.x × coverage
+    // resolve.slangh adds rgb as it is and dims the background by a, which is the
+    // game's ONE / INV_SRC_ALPHA blend, so both go out unchanged. Returning the
+    // rgb without its weight drew faint icons and divider bars at full brightness.
+    const float2 weightAndCoverage = mode1BoxEdgeComposite(
+      secondaryQuadPos, secGradX, secGradY, d.flagBits, r0.a, style.layerParams.y);
+    return float4(r0.rgb * weightAndCoverage.x, style.layerParams.x * weightAndCoverage.y);
   }
 
   // ---------------------------------------------------------------------

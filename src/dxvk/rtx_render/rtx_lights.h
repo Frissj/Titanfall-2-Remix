@@ -28,6 +28,7 @@
 #include "rtx/utility/shader_types.h"
 #include "rtx/concept/light/light_types.h"
 #include "rtx_types.h"
+#include "rtx_cb_types.h"   // RtLampFade
 
 namespace dxvk 
 {
@@ -162,6 +163,11 @@ struct RtSphereLight {
     return m_volumetricRadianceScale;
   }
 
+  // With a fade set, m_radiance is the game's lamp colour, not a radiance.
+  void setFade(const RtLampFade& fade) {
+    m_fade = fade;
+  }
+
 private:
   static constexpr float kVolumetricRadianceScaleDefaultValue{ 1.0f };
   static constexpr XXH64_hash_t kForceHashDefaultValue{ kEmptyHash };
@@ -177,6 +183,7 @@ private:
   float m_radius;
   RtLightShaping m_shaping;
   float m_volumetricRadianceScale;
+  RtLampFade m_fade;
 
   XXH64_hash_t m_cachedHash;
 };

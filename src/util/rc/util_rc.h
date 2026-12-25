@@ -2,6 +2,8 @@
 
 #include <atomic>
 
+#include "../util_live_tail.h"
+
 namespace dxvk {
   
   /**
@@ -10,6 +12,8 @@ namespace dxvk {
   class RcObject {
     
   public:
+
+    DXVK_LIVE_TAIL_ALLOCATION
     
     /**
      * \brief Increments reference count

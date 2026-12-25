@@ -88,7 +88,9 @@ namespace dxvk {
       // the existing behavior.
       const auto radiusScale = std::max(std::max(m_xScale, m_yScale), m_zScale);
 
-      return RtLight(RtSphereLight(m_position, calculateRadiance(), m_Radius * radiusScale, getLightShaping(m_zAxis), m_VolumetricRadianceScale, m_cachedHash));
+      RtSphereLight sphereLight(m_position, calculateRadiance(), m_Radius * radiusScale, getLightShaping(m_zAxis), m_VolumetricRadianceScale, m_cachedHash);
+      sphereLight.setFade(m_fade);
+      return RtLight(sphereLight);
     }
     case LightType::Rect:
     {
@@ -384,12 +386,14 @@ namespace dxvk {
     } else {
       output.m_Radius = LightManager::lightConversionSphereLightFixedRadius() * RtxOptions::sceneScale();
     }
-    output.m_Intensity = LightUtils::calculateIntensity(light, output.m_Radius);
+    // A game lamp keeps its colour: the shader fades it, and shapes its cone, as the game does.
+    output.m_fade = light.Fade;
+    output.m_Intensity = light.Fade.mode != 0u ? originalBrightness : LightUtils::calculateIntensity(light, output.m_Radius);
     output.m_Color = Vector3(light.Diffuse.x, light.Diffuse.y, light.Diffuse.z) / originalBrightness;
 
     XXH64_hash_t shapingHash = 0;
 
-    if (light.Type == RtxLegacyLightType_Spot) {
+    if (light.Type == RtxLegacyLightType_Spot && light.Fade.mode == 0u) {
       const Vector3 originalDirection { light.Direction.x, light.Direction.y, light.Direction.z };
 
       // Legacy spot light directions may not be normalized.

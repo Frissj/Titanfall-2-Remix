@@ -29,7 +29,10 @@
 #include <rtx_shaders/bloom_downsample.h>
 #include <rtx_shaders/bloom_upsample.h>
 #include <rtx_shaders/bloom_composite.h>
+#include <rtx_shaders/bloom_engine_blur.h>
+#include <rtx_shaders/bloom_engine_composite.h>
 #include "rtx_imgui.h"
+#include "rtx_engine_bloom.h"
 
 namespace dxvk {
   // Defined within an unnamed namespace to ensure unique definition across binary
@@ -75,8 +78,87 @@ namespace dxvk {
     };
 
     PREWARM_SHADER_PIPELINE(CompositeShader);
+
+    class BloomEngineBlurShader : public ManagedShader
+    {
+      SHADER_SOURCE(BloomEngineBlurShader, VK_SHADER_STAGE_COMPUTE_BIT, bloom_engine_blur)
+
+      PUSH_CONSTANTS(BloomEngineBlurArgs)
+
+      BEGIN_PARAMETER()
+        SAMPLER2D(BLOOM_ENGINE_BLUR_INPUT)
+        RW_TEXTURE2D(BLOOM_ENGINE_BLUR_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(BloomEngineBlurShader);
+
+    class BloomEngineCompositeShader : public ManagedShader
+    {
+      SHADER_SOURCE(BloomEngineCompositeShader, VK_SHADER_STAGE_COMPUTE_BIT, bloom_engine_composite)
+
+      PUSH_CONSTANTS(BloomEngineCompositeArgs)
+
+      BEGIN_PARAMETER()
+        RW_TEXTURE2D(BLOOM_ENGINE_COMPOSITE_COLOR_INPUT_OUTPUT)
+        SAMPLER2D(BLOOM_ENGINE_COMPOSITE_BLOOM)
+        SAMPLER2D(BLOOM_ENGINE_COMPOSITE_WIDE_BLOOM)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(BloomEngineCompositeShader);
   }
-  
+
+  EngineBloom& EngineBloom::get() {
+    static EngineBloom s_bloom;
+    return s_bloom;
+  }
+
+  static void dispatchEngineBlur(Rc<DxvkContext> ctx, const Rc<DxvkSampler>& linearSampler,
+                                 const Resources::Resource& input, const Resources::Resource& output, bool square) {
+    ScopedGpuProfileZone(ctx, "Engine Bloom Blur");
+    const VkExtent3D inputSize = input.image->info().extent;
+    const VkExtent3D outputSize = output.image->info().extent;
+
+    BloomEngineBlurArgs args = {};
+    args.inputSizeInverse = { 1.0f / float(inputSize.width), 1.0f / float(inputSize.height) };
+    args.outputSizeInverse = { 1.0f / float(outputSize.width), 1.0f / float(outputSize.height) };
+    args.outputSize = { outputSize.width, outputSize.height };
+    args.square = square ? 1u : 0u;
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    ctx->bindResourceView(BLOOM_ENGINE_BLUR_INPUT, input.view, nullptr);
+    ctx->bindResourceSampler(BLOOM_ENGINE_BLUR_INPUT, linearSampler);
+    ctx->bindResourceView(BLOOM_ENGINE_BLUR_OUTPUT, output.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, BloomEngineBlurShader::getShader());
+    const VkExtent3D workgroups = util::computeBlockCount(outputSize, VkExtent3D{ 16, 16, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  static void dispatchEngineComposite(Rc<DxvkContext> ctx, const Rc<DxvkSampler>& linearSampler, const EngineBloom::Params& glow,
+                                      const Resources::Resource& inOutColor, const Resources::Resource& bloom, const Resources::Resource& wideBloom) {
+    ScopedGpuProfileZone(ctx, "Engine Bloom Composite");
+    const VkExtent3D imageSize = inOutColor.image->info().extent;
+
+    BloomEngineCompositeArgs args = {};
+    args.imageSize = { imageSize.width, imageSize.height };
+    args.imageSizeInverse = { 1.0f / float(imageSize.width), 1.0f / float(imageSize.height) };
+    args.amount = glow.amount;
+    args.exponent = glow.exponent;
+    args.wideAmount = glow.wideAmount;
+    args.wideExponent = glow.wideExponent;
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    ctx->bindResourceView(BLOOM_ENGINE_COMPOSITE_COLOR_INPUT_OUTPUT, inOutColor.view, nullptr);
+    ctx->bindResourceView(BLOOM_ENGINE_COMPOSITE_BLOOM, bloom.view, nullptr);
+    ctx->bindResourceSampler(BLOOM_ENGINE_COMPOSITE_BLOOM, linearSampler);
+    ctx->bindResourceView(BLOOM_ENGINE_COMPOSITE_WIDE_BLOOM, wideBloom.view, nullptr);
+    ctx->bindResourceSampler(BLOOM_ENGINE_COMPOSITE_WIDE_BLOOM, linearSampler);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, BloomEngineCompositeShader::getShader());
+    const VkExtent3D workgroups = util::computeBlockCount(imageSize, VkExtent3D{ 16, 16, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
   DxvkBloom::DxvkBloom(DxvkDevice* device): RtxPass(device), m_vkd(device->vkd()) {
   }
   
@@ -114,6 +196,20 @@ namespace dxvk {
       &m_bloomBuffer[7],
     };
     static_assert(MaxBloomSteps == std::size(res) - 1);
+
+    const EngineBloom::Params glow = EngineBloom::get().read();
+    if (glow.amount > 0.0f || glow.wideAmount > 0.0f) {
+      // res[n] is 1/2^n of the picture. The game's glow is made at 1/4, its wide one at 1/16.
+      dispatchDownsampleStep(ctx, linearSampler, *res[0], *res[1], false);
+      dispatchDownsampleStep(ctx, linearSampler, *res[1], *res[2], false);
+      dispatchDownsampleStep(ctx, linearSampler, *res[2], *res[3], false);
+      dispatchEngineBlur(ctx, linearSampler, *res[3], *res[2], false);
+      dispatchEngineBlur(ctx, linearSampler, *res[3], *res[4], true);
+      dispatchDownsampleStep(ctx, linearSampler, *res[4], *res[5], false);
+      dispatchEngineBlur(ctx, linearSampler, *res[5], *res[4], false);
+      dispatchEngineComposite(ctx, linearSampler, glow, inOutColorBuffer, *res[2], *res[4]);
+      return;
+    }
 
     const int bloomDepth = std::clamp(steps(), 1, MaxBloomSteps);
 

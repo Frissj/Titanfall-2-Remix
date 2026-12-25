@@ -1004,6 +1004,12 @@ struct DrawCallTransforms {
   // (SceneManager::drawReplacements asserts on that identity), so both clear it.
   bool isFanoutBatch = false;
 
+  // NV-DXVK [NativeFeed]: every placement in this draw is in the engine's own
+  // static prop list, and that list submits the ones the engine did not draw. So
+  // the list decides how long the instance lives: a frame without it means the
+  // prop is out of range or on another detail level, never merely out of view.
+  bool isEngineListed = false;
+
   // NV-DXVK [fanout prev-transform identity] 2026-08-05: index-parallel to
   // instancesToObject — where each placement stood LAST frame, in the same
   // absolute world space, as reported by the engine's own per-instance struct

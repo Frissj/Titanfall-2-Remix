@@ -507,6 +507,7 @@ private:
 
   bool m_isHidden = false;
   bool m_isPlayerModel = false;
+  bool m_isEngineListed = false;   // see DrawCallTransforms::isEngineListed
   bool m_isWorldSpaceUI = false;
   bool m_isUnordered = false;
   bool m_isObjectToWorldMirrored = false;

@@ -737,9 +737,13 @@ namespace dxvk {
       rtOutput.m_raytraceArgs.enableObjectPicking,
       psrEnabled,
       usePipelineDefaultFeatureVariant);
+    // NV-DXVK [Perf.DecalPass]: with no decal in the scene this pass still
+    // traversed the unordered TLAS per pixel only to reject every candidate.
+    // Kept when a debug view is up: the pass also writes those.
     const bool deferUnorderedDecals =
       rtOutput.m_raytraceArgs.enableSeparateUnorderedApproximations &&
-      rtOutput.m_raytraceArgs.enableDecalMaterialBlending;
+      rtOutput.m_raytraceArgs.enableDecalMaterialBlending &&
+      (ctx->getSceneManager().getAccelManager().hasDecalSurfaces() || debugViewEnabled);
     const uint32_t decalPrepareVariantKey = getGbufferDecalPrepareVariantKey(
       debugViewEnabled,
       rtOutput.m_raytraceArgs.enableObjectPicking);
@@ -844,7 +848,8 @@ namespace dxvk {
                           // switched variant would otherwise be reported as the
                           // previous one for the rest of the session.
                           | (rayQueryFeatureVariant << 10)
-                          | (pipelineFeatureVariant << 16);
+                          | (pipelineFeatureVariant << 16)
+                          | (deferUnorderedDecals ? 1u << 31 : 0u);
 
       const uint32_t stopAfter = RtxOptions::perfGbStopAfter();
 
@@ -885,7 +890,8 @@ namespace dxvk {
           // variant name on the [Perf.Shader] cs= line.
           " rqFeatures=", rayQueryFeatureVariant,
           " rtFeatures=", pipelineFeatureVariant,
-          " gbStopAfter=", stopAfter));
+          " gbStopAfter=", stopAfter,
+          " decalPass=", (deferUnorderedDecals ? 1 : 0)));
       }
     }
 

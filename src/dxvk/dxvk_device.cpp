@@ -658,11 +658,16 @@ namespace dxvk {
     m_pipelineManager(device, &m_renderPassPool),
     m_eventPool(device),
     m_queryPool(device),
-    m_sceneManager(device),
-    m_rtResources(device),
+    m_bindlessBlock(device),
+    m_bindlessResourceManager(m_bindlessBlock.get()),
+    m_sceneBlock(device, m_bindlessResourceManager),
+    m_sceneManager(m_sceneBlock.get()),
+    m_rtResourcesBlock(device),
+    m_rtResources(m_rtResourcesBlock.get()),
     m_rtInitializer(device),
-    m_textureManager { std::make_unique<RtxTextureManager>(device) },
-    m_imgui(device),
+    m_textureManager { livetail::makeUnique<RtxTextureManager>(device) },
+    m_imguiBlock(device),
+    m_imgui(m_imguiBlock.get()),
     m_dummyResources(device),
     m_globalVolumetrics(device),
     m_sparseRendering(device),
@@ -706,6 +711,20 @@ namespace dxvk {
 
   RtxTextureManager& DxvkObjects::getTextureManager() {
     return *m_textureManager;
+  }
+
+  bool DxvkObjects::teardownScene() {
+    if (!m_rtInitializer.assetsLoaded())
+      return false;
+    m_sceneManager.clear(nullptr, false);
+    m_sceneManager.onDestroy();
+    m_sceneBlock.destroy();
+    return true;
+  }
+
+  void DxvkObjects::rebuildScene() {
+    m_sceneBlock.create(m_device, m_bindlessResourceManager);
+    m_rtInitializer.loadAssets();
   }
 
   void DxvkObjects::onDestroy() {

@@ -290,9 +290,15 @@ void resolveVertexFinalContinue<T : IBasePayloadState>(
   {
     // Note: This will cause slight floating point error along the ray as the origin is shifted around without updating the direction,
     // but it is likely fine. Ideally the tMin value instead could just be updated, but the hardware may not start the ray at tMin, resulting in excessive work.
-    // Note: Triangle normal always faces the viewer, so using it negated will always allow the ray to be pushed through the triangle hit. This is important to properly offset
+    // Note: The normal faces the viewer, so using it negated will always allow the ray to be pushed through the triangle hit. This is important to properly offset
     // the ray to allow it to continue, using the ray direction instead will not work on triangles at a grazing angle.
-    resolveVertexState.origin = rayOffsetSurfaceOriginHelper(surfaceInteraction, true);
+    // NV-DXVK [EngineCutoutNormal]: a cutout's authored normal can point anywhere, so step through its triangle instead.
+    SurfaceInteraction steppedThrough = surfaceInteraction;
+    if (any(surfaceInteraction.cutoutFacingNormal != 0.0f))
+    {
+      steppedThrough.geometryNormal = surfaceInteraction.cutoutFacingNormal;
+    }
+    resolveVertexState.origin = rayOffsetSurfaceOriginHelper(steppedThrough, true);
   }
 }
 
@@ -903,6 +909,16 @@ void resolveVertexUnorderedParticles<
 
   for (uint step = 0; step < kMaxUnorderedResolveSteps && rayQuery.Proceed(); step++)
   {
+    // NV-DXVK [Perf.SubLadder]: same rungs as resolveVertexUnordered below. The
+    // primary pass runs THIS function, so without them the ladder only ever
+    // measured the PSR and decal passes.
+#if REMIX_ENABLE_PERF_LADDERS
+    if (cb.perfUnorderedStopAfter == 1)
+    {
+      continue;
+    }
+#endif
+
     RayHitInfo rayHitInfo;
     RayInteraction rayInteraction;
     SurfaceInteraction surfaceInteraction;
@@ -1018,17 +1034,34 @@ void resolveVertexUnorderedParticles<
       surfaceInteraction.vertexColor = vertexColor;
     }
 
+    // Rung 8: hit info read, nothing loaded yet.
+#if REMIX_ENABLE_PERF_LADDERS
+    if (cb.perfUnorderedStopAfter == 8)
+    {
+      continue;
+    }
+#endif
+
     const Surface surface = surfaces[uint(rayInteraction.surfaceIndex)];
+
+    // Decals belong to the decal prepare pass. Rejected before the surface
+    // interaction is built: nothing below reads it for them.
+    if (isTriangle && surfaceIsDecal(surface))
+    {
+      continue;
+    }
 
     if (isTriangle)
     {
       surfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
     }
 
-    if (isTriangle && surfaceIsDecal(surface))
+#if REMIX_ENABLE_PERF_LADDERS
+    if (cb.perfUnorderedStopAfter == 2)
     {
       continue;
     }
+#endif
 
     if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, cb.camera, surfaceInteraction.position) || isSurfaceClipped(surface, surfaceInteraction))
     {
@@ -1074,6 +1107,13 @@ void resolveVertexUnorderedParticles<
       continue;
     }
 
+#if REMIX_ENABLE_PERF_LADDERS
+    if (cb.perfUnorderedStopAfter == 5)
+    {
+      continue;
+    }
+#endif
+
     const float softBlendFactor = saturate((ray.tMax - rayHitInfo.hitDistance) / (ray.tMax * uint16BitsToF32(cb.particleSoftnessFactor)));
     const float blendFactor = surface.isParticle ? softBlendFactor : 1.0f;
 
@@ -1094,9 +1134,19 @@ void resolveVertexUnorderedParticles<
 
     float alphaVal = saturate(1.f - currentRadianceAttenuation);
 
-    float3 Ci = src * alphaVal;
-    alphaColorSum  += Ci * w;
-    alphaWeightSum += alphaVal * w;
+    // src already carries its opacity (the ordered path adds it as it is), so a single layer comes
+    // out as exactly src. It used to be multiplied by alphaVal again, with a x4
+    // (wboitEnergyLossCompensation) to hide the loss: solid text came out 4 times too bright.
+    if (alphaVal > 0.0f)
+    {
+      alphaColorSum  += src * w;
+      alphaWeightSum += alphaVal * w;
+    }
+    else
+    {
+      // Pure light: added as it is. Averaging it by coverage would drop it.
+      emissiveRadiance += src;
+    }
     alphaTransProd *= (1.f - alphaVal);
 #else
     uint lowestIndex;
@@ -1142,7 +1192,7 @@ void resolveVertexUnorderedParticles<
   if (alphaWeightSum > 0.f)
   {
     float3 alphaAvg = alphaColorSum / alphaWeightSum;
-    float coverage = cb.wboitEnergyLossCompensation * saturate(1.0f - alphaTransProd);
+    float coverage = saturate(1.0f - alphaTransProd);
     emissiveRadiance += alphaAvg * coverage;
   }
 
@@ -1486,6 +1536,22 @@ void resolveVertexUnordered<
     // identical number of loads. Volume has never been cut here.
     REMIX_CLOCK_BEGIN(clkSurfaceLoad);
 
+    // Rung 8: hit info read, nothing loaded yet.
+#if REMIX_ENABLE_PERF_LADDERS
+    if (cb.perfUnorderedStopAfter == 8)
+    {
+      continue;
+    }
+#endif
+
+    // NV-DXVK [Perf.DecalPass]: without particles, only a decal can set
+    // handledInteraction below, so every other candidate would be shaded and
+    // dropped. Indexed separately so this reads the flag word, not the struct.
+    if (!ENABLE_PARTICLES && !(isTriangle && surfaceIsDecal(surfaces[perfSurfaceFetchIndex])))
+    {
+      continue;
+    }
+
     const Surface surface = surfaces[perfSurfaceFetchIndex];
 
     RayInteraction perfFetchInteraction = rayInteraction;
@@ -1743,10 +1809,16 @@ void resolveVertexUnordered<
       // Extinction-based alpha
       float alphaVal = saturate(1.f - currentRadianceAttenuation);
 
-      // premultiplied color
-      float3 Ci = src * alphaVal;
-      alphaColorSum  += Ci * w;
-      alphaWeightSum += alphaVal * w;
+      // src is premultiplied; see the other WBOIT accumulation above.
+      if (alphaVal > 0.0f)
+      {
+        alphaColorSum  += src * w;
+        alphaWeightSum += alphaVal * w;
+      }
+      else
+      {
+        emissiveRadiance += src;
+      }
       alphaTransProd *= (1.f - alphaVal);
 #else
      // Find the lowest item in the bins
@@ -1880,7 +1952,7 @@ void resolveVertexUnordered<
   if (alphaWeightSum > 0.f)
   {
     float3 alphaAvg = alphaColorSum / alphaWeightSum;
-    float coverage = cb.wboitEnergyLossCompensation * saturate(1.0f - alphaTransProd);
+    float coverage = saturate(1.0f - alphaTransProd);
     emissiveRadiance += alphaAvg * coverage;
   }
 

@@ -450,6 +450,12 @@ namespace dxvk {
         item.cp.forceNoSpecConstants = true;
         item.isRemixShader = true;
 
+        // NV-DXVK: create the (still empty) pipeline object now, with the flag set. The flag is not part
+        // of its key, so if rendering asked for it before a worker did, it was created without the flag,
+        // and every change in which inputs are bound rebuilt the whole shader while the game waited
+        // (15 s freezes after a live shader edit, 2026-12-24).
+        m_pipeManager->createComputePipeline(item.cp);
+
         addWorkerItem(item);
     } else {
       auto pipelines = m_pipelineMap.equal_range(key);

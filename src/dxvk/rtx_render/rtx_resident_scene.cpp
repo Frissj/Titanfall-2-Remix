@@ -17,6 +17,10 @@
 
 namespace dxvk {
 
+  namespace tf2 {
+    extern std::atomic<bool> g_engineCullingOff;   // rtx_camera_manager.cpp
+  }
+
   std::atomic<uint32_t> g_sceneEpoch { 0u };
 
   namespace {
@@ -977,6 +981,9 @@ namespace dxvk {
   bool ResidentScene::holdsInstance(const RtInstance* instance) const {
     if (instance == nullptr || instance->m_residentKey == 0ull) {
       return false;
+    }
+    if (tf2::g_engineCullingOff.load(std::memory_order_relaxed)) {
+      return false;   // nothing is culled, so undrawn means gone
     }
     // AN INSTANCE WHOSE ENTRY IS ALREADY GONE CANNOT HOLD GEOMETRY ALIVE, and
     // asking further questions about it reads freed memory.

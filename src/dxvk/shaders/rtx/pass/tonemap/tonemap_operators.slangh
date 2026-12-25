@@ -96,6 +96,13 @@ float3 applyForkTonemap(uint op, float3 color)
     // preset. A control is only a control if it is the unmodified thing.
     return agxToneMapping(color);
   }
+  if (op == tonemapOperatorTitanfall2)
+  {
+    // The game's own curve, read from its final post shader (CBufEnginePost PS,
+    // the branch taken while c_debugTonemapEnableTweaks is 0). Per channel.
+    const float3 x = max(color, 0.0f);
+    return saturate((x * (10.0f * x + 0.3f)) / (x * (10.0f * x + 0.5f) + 1.5f));
+  }
   // tonemapOperatorPerceptualTF2 is deliberately absent. PSDT is not a pure
   // function of one pixel - it needs the frame's adaptation state and the
   // multi-scale adaptation field - so it cannot satisfy this dispatcher's

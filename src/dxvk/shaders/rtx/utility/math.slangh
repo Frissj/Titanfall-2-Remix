@@ -506,6 +506,13 @@ void genTangSpace(vec2 uvs[3],
 
 vec3 getBentNormal(vec3 geometryNormal, vec3 shadingNormal, vec3 viewDirection)
 {
+  // NV-DXVK [EngineCutoutNormal]: a cutout seen from behind keeps its authored normal,
+  // which faces away. There is no visible hemisphere to bend into, so leave it.
+  if (dot(geometryNormal, viewDirection) > 0.0f)
+  {
+    return shadingNormal;
+  }
+
 #if USE_LEGACY_BENT_NORMAL
   // Smart bent normal for ray tracing
   // See appendix A.3 in https://arxiv.org/pdf/1705.01263.pdf

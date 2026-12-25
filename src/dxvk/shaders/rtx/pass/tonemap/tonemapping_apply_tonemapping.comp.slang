@@ -54,6 +54,9 @@ Sampler2D PsdtIlluminant;
 [[vk::binding(TONEMAPPING_APPLY_PSDT_STATE_INPUT)]]
 RWTexture1D<float> PsdtState;
 
+[[vk::binding(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT)]]
+Sampler3D<float4> EngineColorVolume;
+
 layout(push_constant)
 ConstantBuffer<ToneMappingApplyToneMappingArgs> cb;
 
@@ -202,6 +205,16 @@ float3 applyToneMapping(float3 color, uint2 pixelPosition)
   if (cb.colorGradingEnabled > 0)
   {
     color = colorGrading(color);
+  }
+
+  // The game's color correction, as its final post shader does it: a 32^3 volume
+  // addressed by the tonemapped colour in sRGB, holding linear results.
+  if (cb.engineColorCorrect > 0.0f)
+  {
+    color = saturate(color);
+    const float3 uvw = linearToSrgbExact(color) * (31.0f / 32.0f) + (0.5f / 32.0f);
+    color = color * saturate(1.0f - cb.engineColorCorrect)
+          + EngineColorVolume.SampleLevel(uvw, 0).rgb * cb.engineColorCorrect;
   }
 
   // sRGB conversion and dithering are now performed by the final output pass,

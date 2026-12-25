@@ -21,12 +21,19 @@
 */
 #include "rtx_context.h"
 #include "rtx_postFx.h"
+#include "rtx_scene_manager.h"
 #include "dxvk_device.h"
 #include "dxvk_scoped_annotation.h"
 #include "rtx_render/rtx_shader_manager.h"
 #include "rtx/pass/post_fx/post_fx.h"
 
 #include <rtx_shaders/post_fx.h>
+#include "rtx_engine_post_state.h"
+#include "rtx_game_particles.h"
+#include "rtx_engine_fog.h"
+#include <rtx_shaders/post_fx_engine_fog.h>
+#include <rtx_shaders/post_fx_game_particles.h>
+#include <rtx_shaders/post_fx_heat_haze.h>
 #include <rtx_shaders/post_fx_highlight.h>
 #include <rtx_shaders/post_fx_motion_blur.h>
 #include <rtx_shaders/post_fx_motion_blur_prefilter.h>
@@ -53,6 +60,55 @@ namespace dxvk {
     };
 
     PREWARM_SHADER_PIPELINE(PostFxShader);
+
+    class PostFxHeatHazeShader : public ManagedShader
+    {
+      SHADER_SOURCE(PostFxHeatHazeShader, VK_SHADER_STAGE_COMPUTE_BIT, post_fx_heat_haze)
+
+      PUSH_CONSTANTS(PostFxHeatHazeArgs)
+
+      BEGIN_PARAMETER()
+        SAMPLER2D(POST_FX_HEAT_HAZE_COLOR_INPUT)
+        TEXTURE2D(POST_FX_HEAT_HAZE_UV_INPUT)
+        TEXTURE2D(POST_FX_HEAT_HAZE_TINT_INPUT)
+        TEXTURE2D(POST_FX_HEAT_HAZE_DEPTH_INPUT)
+        TEXTURE2D(POST_FX_HEAT_HAZE_PRIMARY_LINEAR_VIEW_Z_INPUT)
+        RW_TEXTURE2D(POST_FX_HEAT_HAZE_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(PostFxHeatHazeShader);
+
+    class PostFxGameParticlesShader : public ManagedShader
+    {
+      SHADER_SOURCE(PostFxGameParticlesShader, VK_SHADER_STAGE_COMPUTE_BIT, post_fx_game_particles)
+
+      PUSH_CONSTANTS(PostFxGameParticlesArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(POST_FX_GAME_PARTICLES_LAYER_INPUT)
+        TEXTURE2D(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT)
+        RW_TEXTURE2D(POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT)
+        RW_TEXTURE2D(POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(PostFxGameParticlesShader);
+
+    class PostFxEngineFogShader : public ManagedShader
+    {
+      SHADER_SOURCE(PostFxEngineFogShader, VK_SHADER_STAGE_COMPUTE_BIT, post_fx_engine_fog)
+
+      PUSH_CONSTANTS(PostFxEngineFogArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT)
+        RW_TEXTURE2D(POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT)
+        TEXTURE2D(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(PostFxEngineFogShader);
 
     class PostFxMotionBlurShader : public ManagedShader
     {
@@ -255,6 +311,245 @@ namespace dxvk {
 
       return float2(scale.x * chromaticAberrationAmount, scale.y * chromaticAberrationAmount);
     }
+  }
+
+  HeatHaze& HeatHaze::get() {
+    // Never destroyed: the views must not outlive the device at exit.
+    static HeatHaze& s_haze = *new HeatHaze();
+    return s_haze;
+  }
+
+  GameParticles& GameParticles::get() {
+    // Never destroyed: the views must not outlive the device at exit.
+    static GameParticles& s_particles = *new GameParticles();
+    return s_particles;
+  }
+
+  void GameParticles::prepare(DxvkContext* ctx, VkExtent3D extent) {
+    extent.depth = 1;
+
+    if (layer == nullptr || layer->imageInfo().extent.width != extent.width || layer->imageInfo().extent.height != extent.height) {
+      const auto makeView = [&](VkFormat format, VkImageUsageFlags usage, VkImageUsageFlags viewUsage, VkImageAspectFlags aspect, const char* name) {
+        DxvkImageCreateInfo info;
+        info.type        = VK_IMAGE_TYPE_2D;
+        info.format      = format;
+        info.flags       = 0;
+        info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+        info.extent      = extent;
+        info.numLayers   = 1;
+        info.mipLevels   = 1;
+        info.usage       = usage;
+        info.stages      = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        info.access      = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+        info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+        DxvkImageViewCreateInfo view;
+        view.type      = VK_IMAGE_VIEW_TYPE_2D;
+        view.format    = format;
+        view.usage     = viewUsage;
+        view.aspect    = aspect;
+        view.minLevel  = 0;
+        view.numLevels = 1;
+        view.minLayer  = 0;
+        view.numLayers = 1;
+        const Rc<DxvkImage> image = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
+        return ctx->getDevice()->createImageView(image, view);
+      };
+      const VkImageUsageFlags target  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      layer       = makeView(VK_FORMAT_R16G16B16A16_SFLOAT, target, target, VK_IMAGE_ASPECT_COLOR_BIT, "game particles layer");
+      sceneDepth  = makeView(VK_FORMAT_R32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, storage, VK_IMAGE_ASPECT_COLOR_BIT, "game particles scene depth");
+      depthTarget = makeView(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "game particles depth");
+
+      DxvkBufferCreateInfo info = {};
+      info.size   = VkDeviceSize(extent.width) * extent.height * sizeof(float);
+      info.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      depthCopy = ctx->getDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "game particles depth copy");
+
+      // Nothing in front of the particles until the first frame has written its depth.
+      VkClearColorValue farAway = {};
+      farAway.float32[0] = 1.0f;
+      ctx->clearColorImage(sceneDepth->image(), farAway, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+      pending = false;
+    }
+
+    if (pending) {
+      return;
+    }
+    pending = true;
+
+    // The base class's clear: RtxContext's own takes every colour clear for the sky's.
+    VkClearValue clear = {};
+    clear.color.float32[3] = 1.0f;
+    ctx->DxvkContext::clearRenderTarget(layer, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+
+    // ponytail: last frame's depth, as this frame is traced after these draws. Edges trail by
+    // one frame while the camera moves; replaying the draws after the trace would cure that.
+    ctx->copyImageToBuffer(depthCopy, 0, 4u, 4u, sceneDepth->image(), { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent);
+    ctx->copyBufferToImage(depthTarget->image(), { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent, depthCopy, 0, 4u, 4u);
+  }
+
+  static void applyGameParticles(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput) {
+    GameParticles& particles = GameParticles::get();
+    if (particles.layer == nullptr) {
+      return;
+    }
+
+    ScopedGpuProfileZone(ctx, "PostFx Game Particles");
+    ctx->setFramePassStage(RtxFramePassStage::PostFX);
+
+    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    const VkExtent3D& imageSize = inOutColorTexture.image->info().extent;
+    const VkExtent3D& layerSize = particles.layer->imageInfo().extent;
+    const VkExtent3D& viewZSize = rtOutput.m_primaryLinearViewZ.image->info().extent;
+
+    PostFxGameParticlesArgs args = {};
+    args.imageSize    = { imageSize.width, imageSize.height };
+    args.layerSize    = { layerSize.width, layerSize.height };
+    args.viewZSize    = { viewZSize.width, viewZSize.height };
+    args.zNear        = particles.zNear;
+    args.viewportMaxZ = particles.viewportMaxZ;
+    args.hasParticles = particles.pending ? 1u : 0u;
+    particles.pending = false;
+
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_LAYER_INPUT, particles.layer, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT, particles.sceneDepth, nullptr);
+
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxGameParticlesShader::getShader());
+
+    const VkExtent3D covered = { std::max(imageSize.width, layerSize.width), std::max(imageSize.height, layerSize.height), 1 };
+    const VkExtent3D workgroups = util::computeBlockCount(covered, VkExtent3D { POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  EngineFog& EngineFog::get() {
+    static EngineFog s_fog;
+    return s_fog;
+  }
+
+  EngineFog& EngineFog::sky() {
+    static EngineFog s_fog;
+    return s_fog;
+  }
+
+  static void dispatchEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput, const EngineFog::Params& fog, bool sky);
+
+  static void applyEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput) {
+    const EngineFog::Params fog = EngineFog::get().read();
+    // [EngineFog.use]: a steady scene must read empty=0 or empty=calls, never in between.
+    static uint32_t s_fogCalls = 0, s_fogEmpty = 0;
+    s_fogEmpty += fog.k[0][3] > 0.0f ? 0 : 1;
+    if (++s_fogCalls == 200) {
+      Logger::info(str::format("[EngineFog.use] calls=200 empty=", s_fogEmpty, " k0=", fog.k[0][0], ",", fog.k[0][1], ",", fog.k[0][2], ",", fog.k[0][3], " k1=", fog.k[1][0], ",", fog.k[1][3]));
+      s_fogCalls = s_fogEmpty = 0;
+    }
+    dispatchEngineFog(ctx, rtOutput, fog, false);
+    // Every layer of the 3D skybox is fogged alike, down to the dome behind them all, so
+    // fogging the finished sky once comes to the same.
+    dispatchEngineFog(ctx, rtOutput, EngineFog::sky().read(), true);
+  }
+
+  static void dispatchEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput, const EngineFog::Params& fog, bool sky) {
+    if (!(fog.k[0][3] > 0.0f)) {
+      return;
+    }
+
+    ScopedGpuProfileZone(ctx, "PostFx Engine Fog");
+    ctx->setFramePassStage(RtxFramePassStage::PostFX);
+
+    const RtCamera& camera = ctx->getSceneManager().getCamera();
+    const auto cornerRay = [&](double x, double y) {
+      Vector4d view = camera.getProjectionToView() * Vector4d(x, y, 0.5, 1.0);
+      const double depth = std::abs(view.z);
+      const Vector4d ray = camera.getViewToWorld() * Vector4d(view.x / depth, view.y / depth, view.z / depth, 0.0);
+      return Vector3(float(ray.x), float(ray.y), float(ray.z));
+    };
+    const Vector3 topLeft = cornerRay(-1.0, 1.0);
+    const Vector3 right = cornerRay(1.0, 1.0) - topLeft;
+    const Vector3 down = cornerRay(-1.0, -1.0) - topLeft;
+
+    PostFxEngineFogArgs args = {};
+    static_assert(sizeof(args) == 128 && sizeof(fog) == 80);
+    std::memcpy(&args, &fog, sizeof(fog));
+    args.rayCorner = { topLeft.x, topLeft.y, topLeft.z, sky ? 0.0f : float(camera.getPosition().z) };
+    args.rayRight  = { right.x, right.y, right.z, 500000.0f };   // NRDContext::getNrdArgs puts misses one unit beyond this
+    args.rayDown   = { down.x, down.y, down.z, sky ? 1.0f : 0.0f };
+
+    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    ctx->pushConstants(0, sizeof(args), &args);
+    ctx->bindResourceView(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
+    ctx->bindResourceView(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxEngineFogShader::getShader());
+
+    const VkExtent3D workgroups = util::computeBlockCount(inOutColorTexture.image->info().extent, VkExtent3D { POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  void DxvkPostFx::dispatchHeatHaze(
+    Rc<RtxContext> ctx,
+    Rc<DxvkSampler> linearSampler,
+    const Resources::RaytracingOutput& rtOutput)
+  {
+    // In the game's order: the fog is part of its surfaces, the particles go over those, and
+    // the haze bends it all.
+    applyEngineFog(ctx, rtOutput);
+    applyGameParticles(ctx, rtOutput);
+
+    HeatHaze& haze = HeatHaze::get();
+    if (!haze.pending) {
+      return;
+    }
+    haze.pending = false;
+
+    ScopedGpuProfileZone(ctx, "PostFx Heat Haze");
+    ctx->setFramePassStage(RtxFramePassStage::PostFX);
+
+    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;
+    const VkExtent3D& hazeSize = haze.uv->imageInfo().extent;
+    const VkExtent3D& viewZSize = rtOutput.m_primaryLinearViewZ.image->info().extent;
+    const VkExtent3D workgroups = util::computeBlockCount(inputSize, VkExtent3D { POST_FX_TILE_SIZE , POST_FX_TILE_SIZE, 1 } );
+
+    PostFxHeatHazeArgs args = {};
+    args.imageSize = { (uint)inputSize.width, (uint)inputSize.height };
+    args.invImageSize = { 1.0f / (float) inputSize.width, 1.0f / (float) inputSize.height };
+    args.hazeSize = { (float) hazeSize.width, (float) hazeSize.height };
+    args.viewZSize = { (float) viewZSize.width, (float) viewZSize.height };
+    args.zNear = haze.zNear;
+    args.viewportMaxZ = haze.viewportMaxZ;
+
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_COLOR_INPUT, inOutColorTexture.view, nullptr);
+    ctx->bindResourceSampler(POST_FX_HEAT_HAZE_COLOR_INPUT, linearSampler);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_UV_INPUT, haze.uv, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_TINT_INPUT, haze.tint, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_DEPTH_INPUT, haze.depth, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(POST_FX_HEAT_HAZE_OUTPUT, rtOutput.m_postFxIntermediateTexture.view, nullptr);
+
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxHeatHazeShader::getShader());
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+
+    ctx->copyImage(
+      inOutColorTexture.image,
+      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      { 0, 0, 0 },
+      rtOutput.m_postFxIntermediateTexture.image,
+      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      { 0, 0, 0 },
+      inputSize);
   }
 
   void DxvkPostFx::dispatchMotionBlur(

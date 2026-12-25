@@ -211,6 +211,7 @@ GeometryResolverState geometryResolverStateCreateEmpty(u16vec2 pixelCoordinate)
   geometryResolverState.rayMask = uint8_t(0x0);
   geometryResolverState.portalSpace = PORTAL_SPACE_NONE;
   geometryResolverState.isViewModelSurface = false;
+  geometryResolverState.isSkyCameraSurface = false;
   geometryResolverState.accumulatedRotation = getIdentityQuaternion();
 
   geometryResolverState.continueResolving = true;
@@ -2589,6 +2590,8 @@ void geometryResolverVertex(
     geometryResolverState.isViewModelSurface = true;
   }
 
+  geometryResolverState.isSkyCameraSurface = surface.isSkyCamera;
+
   const bool writeFirstHitForPSRPrepare =
 #if GBUFFER_FEATURE_INLINE_PSR_SAMPLING
     push.usePSRPrepare &&
@@ -3614,6 +3617,8 @@ void geometryResolver(ivec2 pixelCoordinate) {
   geometryFlags.performPSTR = geometryResolverState.performPSTR;
   geometryFlags.performPSRR = geometryResolverState.performPSRR;
   geometryFlags.pomOpaqueSurfaceEncountered = geometryResolverState.pomOpaqueSurfaceEncountered;
+  // ponytail: not carried through glass, where the sky takes the level's fog; needs a bit in the PSR state.
+  geometryFlags.isSkyCamera = geometryResolverState.isSkyCameraSurface;
 
   // Output miss data for the secondary surface if it is not present
   // Note: Known to not be the selected surface in this case, hence why false is passed for this.

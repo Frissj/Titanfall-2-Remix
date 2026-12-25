@@ -61,12 +61,25 @@ struct DecodedPolymorphicLight
   uvec4 data3;
 };
 
+// A Titanfall 2 lamp's own fade (RtLampFade in rtx_cb_types.h).
+struct GameFade
+{
+  uint mode; // 0 when the light is not a game lamp
+  vec3 toLamp;
+  float spotBias;
+  float spotCurve;
+  float range;
+  float linear;
+  float quadratic;
+};
+
 struct SphereLight
 {
   vec3 position;
   float radius; // Note: Assumed to be >0 always to avoid point light case
-  vec3 radiance;
+  vec3 radiance; // Note: The lamp's colour instead when fade.mode is set
   LightShaping shaping;
+  GameFade fade;
 };
 
 struct RectLight

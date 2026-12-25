@@ -33,7 +33,15 @@ parser.add_argument('-force', action='store_true', dest='force')
 parser.add_argument('-parallel', action='store_true', dest='parallel')
 parser.add_argument('-binary', action='store_true', dest='binary')
 parser.add_argument('-debug', action='store_true', dest='debug')
+parser.add_argument('-only', required=False, type=str, dest='only',
+                    help='File listing the shader names to compile, one per line. Out of date shaders not in it are left out of date.')
 args = parser.parse_args()
+
+# Lower case, as the runtime looks these names up as file names and some differ from them in case.
+onlyShaders = None
+if args.only is not None:
+    with open(args.only, 'r') as file:
+        onlyShaders = {line.strip().lower() for line in file if line.strip()}
 
 # Set to True to generate Slang repro file when compiling shaders
 generateSlangRepro = False
@@ -105,6 +113,7 @@ class Task:
         return mostRecentInput > oldestOutput
 
     def build(self):
+        buildStart = time.time()
         allCommandOutputs = ''
         commandName = ''
 
@@ -130,6 +139,12 @@ class Task:
                 # Convert the process exit code from uint32 to int32
                 exitCode = ctypes.c_long(process.returncode).value
                 return (exitCode, allCommandOutputs, commandName)
+
+        # A source saved while this ran may not be in the outputs, so date them from the start.
+        # Otherwise they look newer than that source and stay out of date for good.
+        for output in self.outputs:
+            if os.path.exists(output):
+                os.utime(output, (buildStart, buildStart))
 
         return (0, allCommandOutputs, commandName)
 
@@ -733,6 +748,11 @@ def parseShaderVariants(inputFile):
 
 tasks = []
 
+if onlyShaders is not None:
+    # Names the source of a live reload in the log, see live_shader.py.
+    import live_shader
+    print(f'[ShaderSource] {live_shader.source_stamp(args.input)}', flush = True)
+
 for root, dirs, files in os.walk(args.input):
     for name in files:
         task = None
@@ -762,6 +782,12 @@ for root, dirs, files in os.walk(args.input):
                 task = createSlangTask(inputFile, variantSpec)
                 if task.needsBuild():
                     tasks.append(task)
+
+if onlyShaders is not None:
+    staleCount = len(tasks)
+    tasks = [task for task in tasks
+             if os.path.splitext(os.path.basename(task.outputs[0]))[0].lower() in onlyShaders]
+    print(f'Compiling {len(tasks)} of {staleCount} out of date shaders, the rest are not in use')
 
 if len(tasks):
     threads = []

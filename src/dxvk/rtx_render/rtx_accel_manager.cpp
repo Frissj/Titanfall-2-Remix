@@ -24,6 +24,7 @@
 #include <cfloat>
 // NV-DXVK [Perf.Report]: [Perf.Merge] is the largest component of the serial
 // once-per-frame chunk on dxvk-cs.
+#include "rtx_live_state.h"
 #include "rtx_perf_report.h"
 #include <cmath>
 #include <cstring>
@@ -93,7 +94,7 @@ namespace dxvk {
       const char* lastSite = "?";
     };
   }
-  static std::unordered_map<uint64_t, BulkPushStat> g_bulkPushTally;
+  static livestate::LiveCache<std::unordered_map<uint64_t, BulkPushStat>> g_bulkPushTally;
 
   static inline void tallyReorderedPush(RtInstance* instance, const char* site) {
     // NV-DXVK [perf] 2026-08-07: gated on rtx.logGeomDiag (default off), which
@@ -1274,14 +1275,27 @@ namespace dxvk {
       Logger::debug("DxvkRaytrace: Vulkan Transform Buffer Realloc");
     }
 
-    std::vector<VkTransformMatrixKHR> instanceTransforms;
+    // NV-DXVK [Perf.Merge] 2026-12-19: RETAINED, not reallocated every frame.
+    // At 5,600 instances these reserve ~270 KB + ~450 KB + ~45 KB and were freed
+    // at scope exit. In the 18:23 run, after the process heap had ballooned,
+    // setup= went 463 -> 5,000-8,400 us at the same instance count while the
+    // loops between did not move, and merge= grew a ~3.1 ms gap over the sum of
+    // its buckets -- time after the last mark, where these locals die.
+    // Plain-old-data only, and dxvk-cs is the only caller.
+    // FALSIFIER: if setup{alloc=} is ~0 and setup= is still in the thousands
+    // after an alt-tab, the cost is in slots= or omm=, not here.
+    const auto tSuAlloc = std::chrono::steady_clock::now();
+    static std::vector<VkTransformMatrixKHR> instanceTransforms;
+    static std::vector<VkAccelerationStructureBuildGeometryInfoKHR> blasToBuild;
+    static std::vector<VkAccelerationStructureBuildRangeInfoKHR*> blasRangesToBuild;
+    instanceTransforms.clear();
+    blasToBuild.clear();
+    blasRangesToBuild.clear();
     instanceTransforms.reserve(instances.size());
-
-    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> blasToBuild;
-    std::vector<VkAccelerationStructureBuildRangeInfoKHR*> blasRangesToBuild;
-
     blasToBuild.reserve(instances.size());
     blasRangesToBuild.reserve(instances.size());
+    const int64_t mrg_suAlloc = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - tSuAlloc).count();
 
     // NV-DXVK [SpawnGeomDiag.ReorderedSize] Suspect: m_reorderedSurfaces is
     // cleared here; if the function that owns this clear is re-entered
@@ -1313,9 +1327,12 @@ namespace dxvk {
     // RtInstance* and GC has just run, so a pointer carried over from last
     // frame could name a destroyed instance -- but the SLOTS persist, and the
     // run keys are integers, so nothing cross-frame can dangle.
+    const auto tSuSlots = std::chrono::steady_clock::now();
     m_surfaceSlotsCompacted = m_surfaceSlots.beginFrame(RtxOptions::GpuScene::compactSlack());
     m_reorderedSurfaces.assign(m_surfaceSlots.highWater(), nullptr);
     m_reorderedSurfacesFirstIndexOffset.assign(m_surfaceSlots.highWater(), 0u);
+    const int64_t mrg_suSlots = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - tSuSlots).count();
     if (++m_slotClaimWalk == 0u) {
       m_slotClaimWalk = 1u;
     }
@@ -1415,6 +1432,7 @@ namespace dxvk {
         "Surfaces beyond the limit will alias index 0.")));
     }
 
+    const auto tSuOmm = std::chrono::steady_clock::now();
     if (opacityMicromapManager) {
       opacityMicromapManager->onFrameStart(ctx);
       // If OMM options changed in a way that requires BLAS rebuilds (e.g. binding
@@ -1430,6 +1448,8 @@ namespace dxvk {
         opacityMicromapManager->processOmmCandidates(instanceManager, textures);
       }
     }
+    const int64_t mrg_suOmm = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - tSuOmm).count();
 
     // NV-DXVK [Perf.MergeP]: the buckets are now the PERSISTENT member --
     // on reuse frames they carry over untouched; on rebuild frames they are
@@ -2783,10 +2803,12 @@ namespace dxvk {
     m_reorderedSurfacesPrimitiveIDPrefixSumLastFrame = m_reorderedSurfacesPrimitiveIDPrefixSum;
     m_reorderedSurfacesPrimitiveIDPrefixSum.resize(m_reorderedSurfaces.size() + 1);
     m_reorderedSurfacesPrimitiveIDPrefixSum[0] = 0;
+    m_hasDecalSurfaces = false;
     for (uint32_t i = 0; i < m_reorderedSurfaces.size(); i++) {
       auto surface = m_reorderedSurfaces[i];
       int primitiveCount = 0;
       if (surface != nullptr) {  // [GpuScene] a hole contributes no primitives
+        m_hasDecalSurfaces |= surface->surface.alphaState.isDecal;
         for (const auto& buildRange: surface->getBlas()->buildRanges) {
           primitiveCount += buildRange.primitiveCount;
         }
@@ -2896,7 +2918,9 @@ namespace dxvk {
         double(mrg_setup + mrg_tail + mrg_tcFlush) / 1000.0);
 
       Logger::warn(str::format("[Perf.Merge] frame=", m_device->getCurrentFrameId(),
-        " setup=", mrg_setup, " loopInst=", mrg_loopInst, " loop=", mrg_loop, " (census=", mrg_census / 1000, ")",
+        " setup=", mrg_setup,
+        "{alloc=", mrg_suAlloc, " slots=", mrg_suSlots, " omm=", mrg_suOmm, "}",
+        " loopInst=", mrg_loopInst, " loop=", mrg_loop, " (census=", mrg_census / 1000, ")",
         " tcFlush=", mrg_tcFlush,
         " dynBlas=", mrg_dynBlas, " tail=", mrg_tail, " buildBlases=", mrg_buildBlases,
         " inst=", instances.size(), " uniqueBlas=", uniqueBlas.size(),
@@ -3364,18 +3388,12 @@ namespace dxvk {
 
       // NV-DXVK [Perf.MergedBucket] — Target A instrument for the merged path.
       //
-      // Note there is no skip branch above: every bucket is pushed to
-      // blasToBuild unconditionally, in BUILD or UPDATE mode. So the ~185
-      // instances routed to the merged BLAS pay a full rebuild or refit every
-      // frame regardless of whether any of their geometry changed — and unlike
-      // the dynamic path (which has bReuse) that cost never shows up as
-      // avoidable in any existing counter.
+      // mode=SKIP is canSkipBuild above: the pinned BLAS already holds this
+      // content and no GPU build was queued.
       //
       // changedGeo is the number of instances in this bucket whose BlasEntry
       // was re-cached this frame (frameLastUpdated == currentFrame, set by
-      // processGeometryInfo on kUpdateBVH/KBuildBVH). changedGeo=0 means the
-      // bucket's BLAS inputs are byte-identical to last frame's and the build
-      // recomputes a result it already has. Buckets can also change by
+      // processGeometryInfo on kUpdateBVH/KBuildBVH). Buckets can also change by
       // COMPOSITION (an instance entering or leaving), which changedGeo does
       // not capture — geoms/instances/prims are printed so a composition change
       // is visible as those counts moving.
@@ -3398,8 +3416,8 @@ namespace dxvk {
           " geoms=", bucket->geometries.size(),
           " instances=", instCount, " changedGeo=", changedGeo,
           " prims=", prims,
-          " mode=", (buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR ? "UPDATE" : "BUILD"),
-          (changedGeo == 0 ? "  <- FULLY STATIC: this build reproduces last frame's result" : "")));
+          " mode=", (canSkipBuild ? "SKIP"
+                    : buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR ? "UPDATE" : "BUILD")));
       }
       // NV-DXVK debug: merged-bucket BLASes don't have a single owning blasEntry,
       // but readback only reads gi==0, so stash the FIRST originalInstance's BlasEntry
@@ -4015,8 +4033,8 @@ namespace dxvk {
         bool operator<(const TlasEntry& o) const { return key < o.key; }
       };
 
-      static std::vector<TlasEntry> s_prevSet[Tlas::Count];
-      static std::vector<TlasEntry> s_curSet;
+      static livestate::LiveCache<std::vector<TlasEntry>> s_prevSet[Tlas::Count];
+      static livestate::LiveCache<std::vector<TlasEntry>> s_curSet;
 
       const uint32_t fid = m_device->getCurrentFrameId();
 
@@ -4172,8 +4190,8 @@ namespace dxvk {
           bool operator<(const PiEntry& o) const { return key < o.key; }
         };
 
-        static std::vector<PiEntry> s_prevPi;
-        static std::vector<PiEntry> s_curPi;
+        static livestate::LiveCache<std::vector<PiEntry>> s_prevPi;
+        static livestate::LiveCache<std::vector<PiEntry>> s_curPi;
 
         s_curPi.clear();
         s_curPi.reserve(m_pointInstancerBatches.size());
@@ -4714,7 +4732,7 @@ namespace dxvk {
         uint32_t    lastFrame;
       };
 
-      static std::unordered_map<uint64_t, PIWatchState> s_piWatch;
+      static livestate::LiveCache<std::unordered_map<uint64_t, PIWatchState>> s_piWatch;
       static uint32_t s_piWatchLastRun  = 0;
       // SEPARATE budgets per event class, not one shared pool. In the 18:28
       // run a bad key produced 86 appears + 86 vanishes every frame, which ate
@@ -5529,8 +5547,8 @@ namespace dxvk {
       static Rc<DxvkBuffer> sMergedStaging[kObjRingSize];
       static ObjMeta sPiMeta[kObjRingSize];
       static ObjMeta sMergedMeta[kObjRingSize];
-      static std::vector<ObjTask> sPiQueue;
-      static std::vector<ObjTask> sMergedQueue;
+      static livestate::LiveCache<std::vector<ObjTask>> sPiQueue;
+      static livestate::LiveCache<std::vector<ObjTask>> sMergedQueue;
 
       // Lazy-init staging buffers.
       for (uint32_t i = 0; i < kObjRingSize; ++i) {
@@ -6271,7 +6289,7 @@ namespace dxvk {
             uint32_t stagingBytes = 0;
             ObjMeta meta;
           };
-          static std::vector<AutoCapture> sAutoInFlight;
+          static livestate::LiveCache<std::vector<AutoCapture>> sAutoInFlight;
           static std::vector<std::pair<uint32_t, Rc<DxvkBuffer>>> sAutoPool;
           static uint64_t sAutoBytesAllocated = 0;
           static std::unordered_set<uint64_t> sAutoDumpedKeys;
@@ -6801,7 +6819,7 @@ namespace dxvk {
             uint32_t lastIndexCount = 0;
             bool everSeen = false;
           };
-          static std::unordered_map<uint64_t, MatState> sTraceState;
+          static livestate::LiveCache<std::unordered_map<uint64_t, MatState>> sTraceState;
           static bool sTraceEverMatched = false;
           static uint32_t sTraceNoMatchReport = 0;
           std::unordered_map<uint64_t, uint32_t> seenThisFrame;

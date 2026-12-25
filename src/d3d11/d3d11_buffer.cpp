@@ -198,6 +198,23 @@
 #define RTX_D3D11_CACHED_DYNAMIC_CONSTANT_BUFFERS true
 #endif
 
+#ifndef RTX_D3D11_CACHED_DEFAULT_CONSTANT_BUFFERS
+// NV-DXVK [perf/CachedDefaultCB] 2026-12-19: the case above, for the buffers it
+// missed. Its falsifier fired and [DrawSnapSrc] then named the source:
+//   default{wc=14195/5155ns}  dynamic{cached=6817/57ns}   (65-frame window)
+// Every slow fill is a DEFAULT cbuffer in write-combined BAR memory, ~218 a
+// frame at ~5.2 us = ~1.1 ms/frame on the frame thread. The cached half of the
+// same line is the proof that the memory type is the whole cost.
+//
+// Writes are unaffected in kind: UpdateSubresource reaches these through
+// UpdateMappedBuffer, a CPU memcpy into a renamed slice. Same GPU-side trade as
+// the DYNAMIC case (UI draws and vertex capture read them over PCIe).
+//
+// VERIFY: [DrawSnapSrc] default{wc=} goes to 0 and default{cached=} reads tens
+// of ns. FALSIFIER: default{cached=} in the thousands. WATCH [Perf.GpuPass].
+#define RTX_D3D11_CACHED_DEFAULT_CONSTANT_BUFFERS true
+#endif
+
 namespace dxvk {
 
   D3D11Buffer::D3D11Buffer(
@@ -425,7 +442,9 @@ namespace dxvk {
                       |  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
 
-        if (m_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) {
+        if ((m_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ)
+         || (RTX_D3D11_CACHED_DEFAULT_CONSTANT_BUFFERS
+          && (m_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER))) {
           memoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
           memoryFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         }

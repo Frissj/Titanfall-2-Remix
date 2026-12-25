@@ -142,6 +142,13 @@ namespace dxvk {
   }
 } // namespace dxvk
 
+namespace dxvk {
+  // The image the game draws its sky into, and the frame of the last sky draw.
+  // Only compared, never dereferenced; both belong to the CS thread.
+  static const DxvkImage* s_skyTarget = nullptr;
+  static uint32_t s_skyFrame = UINT32_MAX;
+}
+
 dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawParameters* originalParams,
                                                                     DrawCallState* originalDrawCallState) {
 
@@ -151,45 +158,32 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     return TryHandleSkyResult::SkipSubmit;
   }
 
-  // NV-DXVK [SubViewSkyProbe]: TF2 3D-skybox dome populates the SkyProbe
-  // cubemap.
-  //
-  // The dome is classified isSubViewSkybox at the d3d11 frontend and
-  // its cb2 snapshot lives in originalDrawCallState->skyProbeCubeCapture
-  // (captured at d3d11_rtx.cpp:~16450). The dome is NOT tagged Sky and
-  // does not have CameraType::Sky — SetSkyCategoryFromCb2 deliberately
-  // routes it as a regular emissive mesh in TLAS so the primary-ray
-  // visible sky still has geometric detail and parallax (a Sky-tagged
-  // cubemap would collapse 3D structure to a single direction).
-  //
-  // But the path tracer's secondary/shadow rays still need a populated
-  // environment cubemap. Emissive-in-TLAS only contributes when a ray
-  // happens to hit it (no NEE on emissive surfaces), so world geometry
-  // facing away from the sun gets zero skylight and renders black.
-  //
-  // Fix: when we see the dome's draw arrive at tryHandleSky, rasterize
-  // its actual VS+PS into the 6 cube faces by replaying through the
-  // existing rasterizeToSkyProbe machinery (it reads the cb2 snapshot
-  // and overrides the c_cameraRelativeToClip slot per face). Then fall
-  // through so the dome's normal TLAS submission still proceeds for
-  // primary-ray visible-sky rendering.
-  //
-  // Intentionally NOT calling rasterizeSky / rasterizeToSkyMatte: the
-  // matte path would composite a second copy of the sky behind the
-  // emissive TLAS dome, double-rendering visible-sky pixels. Probe-only
-  // is the right subset for this draw.
-  //
-  // Gated on cameraType != Sky so a hypothetically-Sky-tagged dome
-  // routes through the existing branch below instead of double-firing.
-  if (originalParams && originalDrawCallState
-      && originalDrawCallState->transformData.isSubViewSkybox
-      && originalDrawCallState->skyProbeCubeCapture.valid
-      && originalDrawCallState->cameraType != CameraType::Sky) {
+  // A sky draw at its own place in the frame: the game's sky shader, textures,
+  // buffers and render target are bound right now. This is the only moment the
+  // sky can be drawn. Every draw's geometry is committed at the end of the frame,
+  // when whatever the game drew last (its HUD) is bound instead, and replaying
+  // the sky there drew it with the HUD's shader: a black sky.
+  if (originalParams && originalDrawCallState && originalDrawCallState->skyProbeCubeCapture.valid) {
+    const bool isSky = originalDrawCallState->cameraType == CameraType::Sky;
+    // With reprojection on, only sky quads are drawn; the rest is ray traced.
+    if (m_state.om.renderTargets.color[0].view == nullptr
+        || (isSky && RtxOptions::skyReprojectToMainCameraSpace() && std::max(originalParams->indexCount, originalParams->vertexCount) > 6)) {
+      return TryHandleSkyResult::SkipSubmit;
+    }
 
-    // Mirror the resource init the cameraType==Sky branch does. The
-    // current draw's color RT format drives the SkyMatte / SkyProbe
-    // image formats. skyForceHDR forces B10G11R11_UFLOAT regardless.
-    m_skyRtColorFormat = m_state.om.renderTargets.color[0].view->image()->info().format;
+    // Start each frame's sky empty, once. After that only a clear of the sky's own
+    // target empties it (clearRenderTarget): the game clears other targets between
+    // its sky draws, and those used to wipe the background drawn so far.
+    if (s_skyFrame != m_device->getCurrentFrameId()) {
+      s_skyFrame = m_device->getCurrentFrameId();
+      m_skyClearDirty = true;
+    }
+    s_skyTarget = m_state.om.renderTargets.color[0].view->image().ptr();
+
+    // Draw in the format the game writes through: the view's, not the image's. The
+    // HDR scene is a typeless image, whose own format is a clamped 0..1 one.
+    m_skyRtColorFormat = m_state.om.renderTargets.color[0].view->info().format;
+    // Use sRGB (or linear for HDR formats) for image and sampling views -- to use in ray tracing
     m_skyColorFormat = TextureUtils::toSRGB(m_skyRtColorFormat);
     if (RtxOptions::skyForceHDR()) {
       m_skyRtColorFormat = m_skyColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -199,68 +193,36 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
       m_skyRtColorFormat);
     initSkyProbe();
 
-    // Save render-target + viewport state so the dome's subsequent TLAS
-    // submission sees the same bindings the d3d11 layer set up. Inside
-    // rasterizeToSkyProbe each cube face is bound as a render target
-    // and viewports are resized to the cube face size; the last face
-    // bound is what remains after the 6-face loop returns.
-    DxvkRenderTargets curRts = m_state.om.renderTargets;
-    const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
-    const DxvkViewportState curVp = m_state.vp;
-
-    // NV-DXVK [SubViewSkyboxProbeOnly]: in probe-only mode we ALSO rasterize
-    // the dome into the sky MATTE. The original code intentionally skipped the
-    // matte (comment above) because the emissive TLAS dome was the visible-sky
-    // source; since probe-only drops that dome, the matte must now carry the
-    // visible sky — mirroring what the cameraType==Sky path does via
-    // rasterizeSky(). Without this, primary-ray sky pixels would have no source
-    // and read as the clear/miss colour.
-    if (RtxOptions::subViewSkyboxProbeOnly()) {
-      rasterizeToSkyMatte(*originalParams, *originalDrawCallState);
-    }
-    rasterizeToSkyProbe(*originalParams, *originalDrawCallState);
-    m_skyClearDirty = false;
-
-    setViewports(curViewportCount, curVp.viewports.data(), curVp.scissorRects.data());
-    bindRenderTargets(curRts);
-
-    // NV-DXVK [SubViewSkyboxProbeOnly]: the probe is now populated with the
-    // HDRI sky (drives IBL/reflections). By default we now ALSO drop the dome
-    // from the TLAS: its baked-emissive ~25M-unit geometry is what stretches
-    // into the rainbow streaks (projected verts hit 26M units), and a flat
-    // fisheye HDRI has no real primary-view parallax worth keeping. Visible
-    // sky instead comes from the probe/matte path like any other sky.
-    // Set rtx.subViewSkyboxProbeOnly=False to restore the old emissive-dome-
-    // in-TLAS behaviour (fall-through). This only affects isSubViewSkybox
-    // (the AABB>5M sky dome) — real 3D-skybox terrain/ships are not classified
-    // isSubViewSkybox and keep their delayed TLAS reproject path below.
-    if (RtxOptions::subViewSkyboxProbeOnly()) {
+    if (isSky || RtxOptions::subViewSkyboxProbeOnly()) {
+      rasterizeSky(*originalParams, *originalDrawCallState);
       return TryHandleSkyResult::SkipSubmit;
     }
 
-    // Intentional fall-through. The dome continues into the regular
-    // non-Sky flow below: m_delayedRayTracedSky handling (no-op when
-    // empty) then return Default so the caller submits the dome to
-    // TLAS as emissive geometry for primary-ray visible sky.
+    // The 3D skybox dome is visible as ray traced geometry, so drawing it into
+    // the matte as well would show it twice. It only feeds the probe, which
+    // lights the rays that never reach the dome.
+    const DxvkRenderTargets curRts = m_state.om.renderTargets;
+    const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
+    const DxvkViewportState curVp = m_state.vp;
+    if (m_skyClearDirty) {   // nothing else empties the matte on a map whose sky is only the dome
+      DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, m_skyColorFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
+    }
+    rasterizeToSkyProbe(*originalParams, *originalDrawCallState);
+    m_skyClearDirty = false;
+    setViewports(curViewportCount, curVp.viewports.data(), curVp.scissorRects.data());
+    bindRenderTargets(curRts);
+    return TryHandleSkyResult::SkipSubmit;
+  }
+
+  // Probe-only: the dome is already in the matte and the probe, so keep its
+  // far-away geometry out of the ray traced scene.
+  if (originalDrawCallState && originalDrawCallState->transformData.isSubViewSkybox
+      && originalDrawCallState->cameraType != CameraType::Sky
+      && RtxOptions::subViewSkyboxProbeOnly()) {
+    return TryHandleSkyResult::SkipSubmit;
   }
 
   if (originalParams && originalDrawCallState && originalDrawCallState->cameraType == CameraType::Sky) {
-
-    // Initialize the sky render targets
-    {
-      // Use game render target format for sky render target views whether it is linear, HDR or sRGB -- to render into the images
-      m_skyRtColorFormat = m_state.om.renderTargets.color[0].view->image()->info().format;
-      // Use sRGB (or linear for HDR formats) for image and sampling views -- to use in ray tracing
-      m_skyColorFormat = TextureUtils::toSRGB(m_skyRtColorFormat);
-      if (RtxOptions::skyForceHDR()) {
-        m_skyRtColorFormat = m_skyColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-      }
-
-      getResourceManager().getCompatibleViewForView(
-        getResourceManager().getSkyMatte(this, m_skyColorFormat).view,
-        m_skyRtColorFormat);
-      initSkyProbe();
-    }
 
     auto l_forceRaster = [&]() {
       if (!RtxOptions::skyReprojectToMainCameraSpace()) {
@@ -281,8 +243,7 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     };
 
     if (l_forceRaster()) {
-      rasterizeSky(*originalParams, *originalDrawCallState);
-      return TryHandleSkyResult::Default;
+      return TryHandleSkyResult::Default;  // already drawn, at its own place in the frame
     }
 
     // But for 3D skybox (i.e. the objects that are rendered in sky camera space),

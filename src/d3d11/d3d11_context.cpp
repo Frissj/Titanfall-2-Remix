@@ -256,7 +256,8 @@ namespace dxvk {
     m_csFlags   (CsFlags),
     m_csChunk   (AllocCsChunk()),
     m_cmdData   (nullptr),
-    m_rtx       (this) {
+    m_rtxBlock  (this),
+    m_rtx       (m_rtxBlock.get()) {
 
   }
   

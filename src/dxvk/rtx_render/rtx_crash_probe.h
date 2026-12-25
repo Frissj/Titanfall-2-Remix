@@ -126,32 +126,134 @@ namespace dxvk::crashprobe {
     report("SIGABRT (abort)");
   }
 
-  inline void onInvalidParameter(const wchar_t*, const wchar_t*,
-                                 const wchar_t*, unsigned int, uintptr_t) {
+  inline _invalid_parameter_handler& previousInvalidParameterHandler() {
+    static _invalid_parameter_handler h = nullptr;
+    return h;
+  }
+
+  inline void onInvalidParameter(const wchar_t* expression, const wchar_t* function,
+                                 const wchar_t* file, unsigned int line, uintptr_t reserved) {
     // The CRT's default here is __fastfail, i.e. instant death with no
     // unwinding — so this hook is the only chance to say anything at all.
     report("CRT invalid parameter");
+    // Returning would make the CRT call carry on with an error code instead of
+    // ending the process. Keep whatever would have happened without the probe.
+    if (previousInvalidParameterHandler() != nullptr) {
+      previousInvalidParameterHandler()(expression, function, file, line, reserved);
+      return;
+    }
+    __fastfail(FAST_FAIL_INVALID_ARG);
+  }
+
+  // Opened at install, because opening a file allocates and the report below
+  // may be running on a corrupt heap.
+  inline HANDLE& crashFile() {
+    static HANDLE h = INVALID_HANDLE_VALUE;
+    return h;
+  }
+
+  // The module's own name from its export directory, or "" if it has none.
+  // GetModuleFileName allocates; this only reads the mapped image.
+  inline const char* moduleNameNoAlloc(const void* base) {
+    const auto* image = static_cast<const uint8_t*>(base);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+    const DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (rva == 0) {
+      return "";
+    }
+    const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image + rva);
+    return exports->Name != 0 ? reinterpret_cast<const char*>(image + exports->Name) : "";
+  }
+
+  // Appends one fault to rtx-remix/logs/remix-crash.txt. NO HEAP: stack buffer,
+  // snprintf of integers and strings, and a write to an already open handle.
+  // Not through Logger for the same reason.
+  inline void writeFaultNoAlloc(const EXCEPTION_RECORD* rec) {
+    if (crashFile() == INVALID_HANDLE_VALUE) {
+      return;
+    }
+
+    char buf[6144];
+    int len = 0;
+    const auto append = [&](const char* fmt, auto... args) {
+      if (len < int(sizeof(buf)) - 1) {
+        const int n = std::snprintf(buf + len, sizeof(buf) - size_t(len), fmt, args...);
+        if (n > 0) {
+          len = (len + n < int(sizeof(buf)) - 1) ? len + n : int(sizeof(buf)) - 1;
+        }
+      }
+    };
+    const auto appendAddress = [&](const void* address) {
+      void* base = nullptr;
+      if (RtlPcToFileHeader(const_cast<void*>(address), &base) != nullptr && base != nullptr) {
+        append("%.64s+0x%llx (base=0x%llx)", moduleNameNoAlloc(base),
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(base)),
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(base)));
+      } else {
+        append("<no-module> 0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address)));
+      }
+    };
+
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    append("[%02u:%02u:%02u.%03u] first-chance code=0x%08lx tid=%lu at ",
+           unsigned(now.wHour), unsigned(now.wMinute), unsigned(now.wSecond), unsigned(now.wMilliseconds),
+           static_cast<unsigned long>(rec->ExceptionCode), static_cast<unsigned long>(GetCurrentThreadId()));
+    appendAddress(rec->ExceptionAddress);
+    for (DWORD i = 0; i < rec->NumberParameters && i < 4; ++i) {
+      append(" p%lu=0x%llx", static_cast<unsigned long>(i),
+             static_cast<unsigned long long>(rec->ExceptionInformation[i]));
+    }
+    append("\r\n");
+
+    void* frames[48] = {};
+    const USHORT n = RtlCaptureStackBackTrace(1, 48, frames, nullptr);
+    for (USHORT i = 0; i < n; ++i) {
+      append("    #%02u ", unsigned(i));
+      appendAddress(frames[i]);
+      append("\r\n");
+    }
+
+    DWORD written = 0;
+    WriteFile(crashFile(), buf, static_cast<DWORD>(len), &written, nullptr);
+    FlushFileBuffers(crashFile());
   }
 
   inline LONG CALLBACK onVectoredException(EXCEPTION_POINTERS* info) {
-    const DWORD code = info->ExceptionRecord->ExceptionCode;
-    // Access violations only. First-chance handlers see a lot of ordinary
+    // Fatal codes only. First-chance handlers see a lot of ordinary
     // exceptions (C++ throws, debugger notifications) that are handled
     // perfectly well downstream; logging those would bury the real fault.
-    if (code == EXCEPTION_ACCESS_VIOLATION) {
-      const auto* rec = info->ExceptionRecord;
-      const char* op = rec->NumberParameters >= 2
-        ? (rec->ExceptionInformation[0] == 1 ? "write" : "read") : "?";
-      report("ACCESS_VIOLATION", str::format(
-        " ", op, " addr=0x", std::hex,
-        static_cast<uint64_t>(rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0),
-        " at=0x", reinterpret_cast<uintptr_t>(rec->ExceptionAddress), std::dec));
+    constexpr DWORD kHeapCorruption = 0xC0000374;
+    switch (info->ExceptionRecord->ExceptionCode) {
+      case kHeapCorruption:
+        // ntdll hands this one straight to error reporting, so the unhandled
+        // exception filter never sees it. Not budgeted: it is always the end.
+        writeFaultNoAlloc(info->ExceptionRecord);
+        break;
+      case EXCEPTION_ACCESS_VIOLATION:
+      case EXCEPTION_IN_PAGE_ERROR:
+      case EXCEPTION_ILLEGAL_INSTRUCTION:
+      case EXCEPTION_PRIV_INSTRUCTION: {
+        // Some of these are caught and handled by whoever raised them, so one
+        // report is not enough to be sure of including the fatal one. Read the
+        // LAST entry in the file.
+        static std::atomic<uint32_t> s_count { 0 };
+        if (s_count.fetch_add(1, std::memory_order_relaxed) < 64) {
+          writeFaultNoAlloc(info->ExceptionRecord);
+        }
+        break;
+      }
+      default:
+        break;
     }
     // Never swallow. This probe reports; it must not alter behaviour.
     return EXCEPTION_CONTINUE_SEARCH;
   }
 
-  inline void ensureInstalled() {
+  // faultFilePath: where first-chance faults are appended. Without it only the
+  // Logger-based hooks report.
+  inline void ensureInstalled(const char* faultFilePath = nullptr) {
     static std::atomic<bool> installed { false };
     bool expected = false;
     if (!installed.compare_exchange_strong(expected, true)) {
@@ -159,9 +261,14 @@ namespace dxvk::crashprobe {
     }
     std::set_terminate(&onTerminate);
     std::signal(SIGABRT, &onAbort);
-    _set_invalid_parameter_handler(&onInvalidParameter);
+    previousInvalidParameterHandler() = _set_invalid_parameter_handler(&onInvalidParameter);
+    if (faultFilePath != nullptr) {
+      crashFile() = CreateFileA(faultFilePath, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     AddVectoredExceptionHandler(1 /*first*/, &onVectoredException);
-    Logger::warn("[CrashProbe] installed (terminate / SIGABRT / CRT-invalid-param / AV)");
+    Logger::warn(str::format("[CrashProbe] installed (terminate / SIGABRT / CRT-invalid-param / fatal exceptions). Faults go to ",
+                             crashFile() != INVALID_HANDLE_VALUE ? faultFilePath : "<nowhere: no fault file>"));
   }
 
 }

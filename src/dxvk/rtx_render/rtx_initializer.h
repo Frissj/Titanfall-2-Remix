@@ -20,6 +20,8 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #pragma once
+#include <atomic>
+
 #include "../../util/rc/util_rc_ptr.h"
 #include "rtx_option.h"
 #include "rtx_common_object.h"
@@ -51,11 +53,16 @@ namespace dxvk {
       return m_warmupComplete;
     }
 
-  private:
-    bool m_warmupComplete = false;
-    bool m_assetsLoaded = false;
+    bool assetsLoaded() const {
+      return m_assetsLoaded;
+    }
 
     void loadAssets();
+
+  private:
+    bool m_warmupComplete = false;
+    std::atomic<bool> m_assetsLoaded = false;
+
     void startPrewarmShaders();
 
     dxvk::thread m_asyncAssetLoadThread;

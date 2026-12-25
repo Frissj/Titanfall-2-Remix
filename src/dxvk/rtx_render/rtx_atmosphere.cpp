@@ -226,19 +226,12 @@ AtmosphereArgs RtxAtmosphere::getAtmosphereArgs() const {
         args.sunAngularRadius = std::acos(cosHalf);
       }
 
-      // [SkyTint] Per-map sky tint = c_skyColor * c_envMapLightScale.
-      // Hillaire IBL is multiplied by this at the consumer (
-      // geometry_resolver.slangh + integrator_indirect.slangh) so
-      // bounces/reflections receive sky illumination matching the
-      // artist's authoring. envMapLightScale defaults to 1 if missing,
-      // skyColor defaults to (1,1,1), so absent capture yields the
-      // pure-physics result.
-      const float ems = (snap.envMapLightScale > 0.0f) ? snap.envMapLightScale : 1.0f;
-      args.skyTint = Vector3 {
-        snap.skyColor.x * ems,
-        snap.skyColor.y * ems,
-        snap.skyColor.z * ems
-      };
+      // [SkyTint] c_skyColor, exactly as TF2's lit shaders use it: diffuse
+      // sky light is albedo * c_skyColor * visibility. c_envMapLightScale is
+      // not part of it -- the engine applies that to its reflection cubemaps
+      // only, and rtx_context folds it into skyBrightness for those.
+      // Defaults to (1,1,1) when nothing was captured.
+      args.skyTint = snap.skyColor;
 
       // [SkyTune.fog] TF2 fog: fogParam0.rgb is the authored colour
       // (HDR linear), multiplied by c_fogColorFactor for some

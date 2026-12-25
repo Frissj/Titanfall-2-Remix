@@ -142,7 +142,10 @@ void main(int2 threadIndex : SV_DispatchThreadID)
   sparams.samplingRadius = 30;
   sparams.normalThreshold = 0.5;
   sparams.depthThreshold = 0.1;
-  sparams.screenResolution = cb.camera.resolution;
+  // RTXDI only uses this to clamp neighbours into the screen, which made every pixel within 30 of
+  // the edge copy the same edge pixel's light: white horizontal streaks. Unclamped, they come back
+  // from RAB_GetGBufferSurface as empty and are skipped.
+  sparams.screenResolution = int2(0x7fffffff);
 
   RTXDI_Reservoir result = RTXDI_SpatialResampling(
     pixelCoordinate,

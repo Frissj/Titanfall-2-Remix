@@ -40,6 +40,13 @@ namespace dxvk {
     DxvkPostFx(DxvkDevice* device);
     ~DxvkPostFx();
 
+    // Bends m_finalOutput where the game drew heat haze this frame (EnginePostState::haze).
+    // Runs before bloom, like the game's own haze draws.
+    void dispatchHeatHaze(
+      Rc<RtxContext> ctx,
+      Rc<DxvkSampler> linearSampler,
+      const Resources::RaytracingOutput& rtOutput);
+
     // Motion blur phase. Runs before tonemapping while the image is still in linear HDR space.
     // Reads m_finalOutput, writes back to m_finalOutput (via intermediate texture).
     void dispatchMotionBlur(

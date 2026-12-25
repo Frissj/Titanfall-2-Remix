@@ -28,6 +28,11 @@ float sphereLightCalcPositionalWeight(SphereLight sphereLight, vec3 position, in
 {
   lightVector = sphereLight.position - position;
 
+  if (sphereLight.fade.mode != 0)
+  {
+    return calcBt709Luminance(sphereLight.radiance) * sphereLightCalcGameFade(sphereLight, lightVector) * pi;
+  }
+
   const float lightDistance2 = squareLength(lightVector);
 
   // Note: Treat the light as a point light and get the incoming luminance to the viewer
@@ -65,7 +70,40 @@ SphereLight sphereLightCreate(DecodedPolymorphicLight decodedPolymorphicLight)
   sphereLight.radiance = decodedPolymorphicLight.radiance;
   sphereLight.shaping = decodedPolymorphicLight.shaping;
 
+  const u16vec2 data30 = unpack16(decodedPolymorphicLight.data3.x);
+  const u16vec2 data31 = unpack16(decodedPolymorphicLight.data3.y);
+  sphereLight.fade.mode = (decodedPolymorphicLight.data3.w >> 1) & 0x7;
+  sphereLight.fade.toLamp = uintBitsToFloat(decodedPolymorphicLight.data2.xyz);
+  sphereLight.fade.spotBias = uintBitsToFloat(decodedPolymorphicLight.data2.w);
+  sphereLight.fade.range = uint16BitsToF32(data30.x);
+  sphereLight.fade.spotCurve = uint16BitsToF32(data30.y);
+  sphereLight.fade.linear = uint16BitsToF32(data31.x);
+  sphereLight.fade.quadratic = uint16BitsToF32(data31.y);
+
   return sphereLight;
+}
+
+// What is left of a game lamp's colour at the other end of lightVector (from there to the
+// lamp's centre), as Titanfall 2's lit pixel shader computes it. The game lights diffuse
+// with albedo * colour * this * N.L, with no 1/pi.
+float sphereLightCalcGameFade(SphereLight sphereLight, vec3 lightVector)
+{
+  const GameFade fade = sphereLight.fade;
+  const float distance2 = squareLength(lightVector);
+  const float x = min(distance2 / square(fade.range), 1.0f);
+
+  // Mode bits: 1 any game lamp, 2 inverse square, 4 spot
+  float result = (fade.mode & 2) != 0
+    ? square(1.0f - x * x) / (distance2 + 1.0f)
+    : max(1.0f + sqrt(x) * fade.linear + x * fade.quadratic, 0.0f);
+
+  if ((fade.mode & 4) != 0)
+  {
+    const float spot = saturate(fade.spotBias + dot(fade.toLamp, lightVector / sqrt(max(distance2, lightWeightEpsilon))));
+    result *= spot + fade.spotCurve * (spot * spot - spot);
+  }
+
+  return result;
 }
 
 float sphereLightCalcSurfaceArea(SphereLight sphereLight)
@@ -175,6 +213,13 @@ LightSample sphereLightSampleArea(SphereLight sphereLight, vec2 sampleCoordinate
   lightSample.normal = sphereNormalSample;
   lightSample.radiance = sphereLight.radiance * lightShaping;
   lightSample.solidAnglePdf = solidAnglePdf;
+
+  // Spread over the sphere's solid angle (1 / pdf) and divided by pi in the diffuse
+  // BRDF, this comes out as exactly colour * fade, whatever the distance and radius.
+  if (sphereLight.fade.mode != 0)
+  {
+    lightSample.radiance = sphereLight.radiance * (sphereLightCalcGameFade(sphereLight, lightVector) * pi * solidAnglePdf);
+  }
 
   return lightSample;
 }

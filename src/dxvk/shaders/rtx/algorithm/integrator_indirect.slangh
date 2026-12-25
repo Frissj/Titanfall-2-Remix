@@ -267,6 +267,49 @@ bool sampleLightNeeCache(inout RAB_RandomSamplerState rtxdiRNG, inout RNG random
   return false;
 }
 
+// NV-DXVK [EngineSkyLight]: TF2 lights a surface with albedo * c_skyColor times how
+// much sky it sees; the painted 3D skybox is only ever looked at, never a light.
+// True for a bounce spread at least as widely as a cosine lobe (pdf up to 1/pi);
+// anything narrower is a reflection and keeps the painting.
+bool isEngineSkyLit(PathState pathState)
+{
+  return (cb.skyMode == 1 || cb.skyMode == 2) && abs(float(pathState.solidAnglePdf)) <= 1.001f / pi;
+}
+
+// Baked sky light ignores cutout foliage, but HBAO on top of it does not: leaves
+// within r_hbaoRadius (1 m, in 1-inch units) still shade each other. A bounce first
+// sees cutouts; once one of them lets it through it goes on without them. The
+// spare sign bit of solidAnglePdf records that, and sampling a new direction clears it.
+static const float kEngineHbaoRadius = 39.37f;
+
+// HBAO weighs an occluder by 1 - (distance / radius)^2, so let that share be blocked.
+// It works from the depth buffer, so a leaf the camera cannot see never occludes:
+// counting those too left the inside of a canopy with no light at all.
+bool passesNearFoliage(IndirectPathTextures indirectPathTextures, PathState pathState, vec3 hitPosition)
+{
+  // Its own leaf: a ray along an authored normal can start behind the triangle.
+  if (pathState.segmentHitDistance < 1.0f)
+    return true;
+
+  ivec2 pixelCoordinate = ivec2(0, 0);
+  if (!calculateScreenBoundedPixelCoordinate(cb.camera.worldToProjectionJittered, hitPosition, pixelCoordinate))
+    return true;
+  // 4 units (10 cm): the leaf's own pixel, allowing for the pixel's footprint.
+  const vec3 seen = minimalSurfaceInteractionReadFromGBuffer(pixelCoordinate, indirectPathTextures.PrimaryWorldPositionWorldTriangleNormal).position;
+  if (distance(seen, hitPosition) > 4.0f)
+    return true;
+
+  // Offset 15: the last slot of this bounce's block of 16, unused by its other samples.
+  RNG randomState = createRNG(pathState.pixelCoordinate, cb.frameIdx, pathState.calculateRNGOffset(15));
+  const float reach = pathState.segmentHitDistance / kEngineHbaoRadius;
+  return reach * reach > getNextSampleBlueNoise(randomState);
+}
+
+bool isPastNearFoliage(PathState pathState)
+{
+  return pathState.solidAnglePdf < 0.0f;
+}
+
 bool useNeeCacheOnThisBounce(uint bounce, bool enableNeeCacheAfterFirstBounce)
 {
   return  (bounce == 1 && cb.neeCacheArgs.enableOnFirstBounce) ||
@@ -392,6 +435,9 @@ void integratePathVertex(
   bool isStochasticAlphaBlend = false; // note: not used here
   uint8_t firstRayPortal = invalidRayPortalIndex;
 
+  const vec3 attenuationBeforeHit = radianceAttenuation;
+  const vec3 emissiveBeforeHit = emissiveRadiance;
+
   resolveVertex<PathState>(
     resolveMode,
     rayHitInfo, pathState,
@@ -404,6 +450,41 @@ void integratePathVertex(
     isStochasticAlphaBlend, firstRayPortal,
     pomOpaqueSurfaceEncountered,
     isRaytracedRenderTarget);
+
+  // NV-DXVK [EngineSkyLight]: a diffuse bounce that reaches an unlit backdrop has
+  // reached the sky. Make it a miss, so the miss path below adds c_skyColor. A
+  // see-through backdrop (the 3D skybox's cloud sheets) counts as well: it is only
+  // painted there, so what it covered or glowed on the way is dropped too.
+  if (isEngineSkyLit(pathState) && rayInteractionHasHit(rayInteraction))
+  {
+    const MemoryPolymorphicSurfaceMaterial hitMaterial = surfaceMaterials[uint(rayInteraction.surfaceIndex)];
+    if (hitMaterial.isOpaque() && (hitMaterial.data[0].x & OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE) != 0u)
+    {
+      rayInteraction.hitDistance = kMissHitDistance;
+      radianceAttenuation = attenuationBeforeHit;
+      emissiveRadiance = emissiveBeforeHit;
+      pathState.continueResolving = false;
+    }
+  }
+
+  // A see-through texel (continueResolving) counts as well: the next segment is
+  // measured from there, so waiting for a solid leaf would call a far one near.
+  if (isEngineSkyLit(pathState) && !isPastNearFoliage(pathState)
+      && rayInteractionHasHit(rayInteraction)
+      && !surface.isFullyOpaque && passesNearFoliage(indirectPathTextures, pathState, surfaceInteraction.position))
+  {
+    accumulateRadiance(pathState, emissiveRadiance);
+    accumulateThroughput(pathState, radianceAttenuation);
+    pathState.origin = surfaceInteraction.position;
+    // Never a plain negate: a pdf that rounded to 0 cannot hold the sign, the mark
+    // is lost, and the ray re-hits this leaf forever (driver reset, 2026-12-24).
+    pathState.solidAnglePdf = -max(pathState.solidAnglePdf, float16_t(1e-4f));
+    pathState.continueResolving = false;
+    pathState.continuePath = true;
+    // Same vertex, longer ray: undo the integrator loop's increment.
+    --pathState.bounceIteration;
+    return;
+  }
 
   // We can encounter a POM surface during resolving (as it's a shared function).  But if POM is disabled in indirect cases
   //  we must also handle that case and ensure nothing tries to use POM elsewhere.
@@ -468,6 +549,13 @@ void integratePathVertex(
     if (cb.domeLightArgs.active)
     {
       skyRadiance = cb.domeLightArgs.radiance * sampleDomeLightTexture(LinearWrapSampler, pathState.direction, cb.domeLightArgs.textureIndex, cb.domeLightArgs.worldToLightTransform);
+    }
+    // Outside the #ifdef: a ray stopped by a painted backdrop gets here in the hit
+    // shader, which has no atmosphere and used to take the dim probe below instead.
+    else if (isEngineSkyLit(pathState))
+    {
+      // skyTint is the captured c_skyColor; same units as the engine's lights.
+      skyRadiance = cb.atmosphereArgs.skyTint;
     }
 #ifdef ATMOSPHERE_AVAILABLE
     // NV-DXVK [SkyIBL.hybrid]: extended from skyMode==1 to (1||2) so that
@@ -659,7 +747,7 @@ void integratePathVertex(
     float misWeight = 1.0;
     if (lightSelectionPDF > 0.0)
     {
-      misWeight = NEECacheUtils.calculateBRDFSampleMISWeight(surfaceInteraction, pathState.direction, pathState.segmentHitDistance, lightSelectionPDF, pathState.solidAnglePdf);
+      misWeight = NEECacheUtils.calculateBRDFSampleMISWeight(surfaceInteraction, pathState.direction, pathState.segmentHitDistance, lightSelectionPDF, abs(pathState.solidAnglePdf));
     }
 
     const vec3 emissiveLightRadiance = emissiveLight * misWeight;
@@ -1544,7 +1632,11 @@ void integrateIndirectPath(
     // If we're inside a solid translucent object, we can't use backface culling
     // (otherwise we don't hit the other side of the object)
     uint flags = pathState.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-    flags |= RAY_FLAG_FORCE_OPAQUE;
+    // NV-DXVK [EngineSkyLight]: the game's baked sky light passes cutout foliage
+    // (objects whose baked sun visibility is 0 still see 84-94% of the sky under
+    // a forest canopy), so diffuse bounces do too, past the near field.
+    // The sun is still blocked by it.
+    flags |= isPastNearFoliage(pathState) ? RAY_FLAG_CULL_NON_OPAQUE : RAY_FLAG_FORCE_OPAQUE;
 
     RESOLVE_RAY_TRACE(
       indirectPathTextures, secondaryRay, flags, indirectSbtOffset,

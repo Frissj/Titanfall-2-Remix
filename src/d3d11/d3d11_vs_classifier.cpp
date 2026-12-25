@@ -1,4 +1,5 @@
 #include "d3d11_vs_classifier.h"
+#include "../dxvk/rtx_render/rtx_live_state.h"
 #include "d3d11_shader.h"
 #include "d3d11_input_layout.h"
 
@@ -89,7 +90,7 @@ namespace dxvk {
              ^ (reinterpret_cast<size_t>(k.sems) >> 4);
       }
     };
-    static thread_local std::unordered_map<MemoKey, D3D11VsClassification, MemoKeyHash> sMemo;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<MemoKey, D3D11VsClassification, MemoKeyHash>> sMemo;
     const MemoKey memoKey{ commonShader, &semantics };
     // NV-DXVK PERF (2026-08-08d, xt_cls): single-entry front cache ahead of
     // the map. Draws batch by (VS, layout), so two pointer compares serve

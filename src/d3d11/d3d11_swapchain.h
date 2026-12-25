@@ -145,6 +145,9 @@ namespace dxvk {
 
     void SynchronizePresent();
 
+    // The reload point for live C++ patching. See the definition.
+    void RecycleReloadableState();
+
     void RecreateSwapChain(
             BOOL                      Vsync);
 

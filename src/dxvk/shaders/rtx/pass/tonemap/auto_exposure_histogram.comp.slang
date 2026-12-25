@@ -36,7 +36,10 @@ groupshared uint g_localData[EXPOSURE_HISTOGRAM_SIZE];
 
 uint inputToHistogramBucket(const float3 inputColor)
 {
-  const float inputLuminance = calcBt709Luminance(inputColor);
+  // NV-DXVK: in mean mode, weighted as in Titanfall 2's exposure_logluminance shader.
+  const float inputLuminance = cb.averageMode == 0
+    ? dot(inputColor, float3(0.299f, 0.587f, 0.114f))
+    : calcBt709Luminance(inputColor);
 
   // Count nearly black pixels in the 0th bucket
   const float kEpsilon = 0.00001f;
@@ -75,7 +78,11 @@ void main(uint2 threadId : SV_DispatchThreadID, uint linearIndex : SV_GroupIndex
   uint2 dimensions;
   InColorBuffer.GetDimensions(dimensions.x, dimensions.y);
   
-  if (all(threadId < dimensions))
+  // Mean mode is Titanfall 2's rule: only the middle 80% counts (c_spotMeteringScreenRatio).
+  const float2 fromCenter = abs((float2(threadId) + 0.5f) / float2(dimensions) - 0.5f);
+  const bool counted = cb.averageMode != 0 || all(fromCenter <= 0.4f);
+
+  if (all(threadId < dimensions) && counted)
   {
     const float3 inputColor = InColorBuffer[threadId].xyz;
 

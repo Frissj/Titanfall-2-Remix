@@ -560,6 +560,7 @@
     <ClCompile Include="src\dxvk\rtx_render\rtx_objectpicking.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_opacity_micromap_manager.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_option.cpp" />
+    <ClCompile Include="src\dxvk\rtx_render\rtx_live_tweak.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_options.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_option_layer.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_option_layer_gui.cpp" />
@@ -33838,6 +33839,8 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_opacity_micromap_manager.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_option.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_options.h" />
+    <ClInclude Include="src\dxvk\rtx_render\rtx_live_state.h" />
+    <ClInclude Include="src\dxvk\rtx_render\rtx_live_tweak.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_option_constants.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_option_layer.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_option_layer_gui.h" />
@@ -66162,6 +66165,7 @@
     <ClInclude Include="src\util\sync\sync_ticketlock.h" />
     <ClInclude Include="src\util\thread.h" />
     <ClInclude Include="src\util\util_active.h" />
+    <ClInclude Include="src\util\util_live_tail.h" />
     <ClInclude Include="src\util\util_atomic_queue.h" />
     <ClInclude Include="src\util\util_bit.h" />
     <ClInclude Include="src\util\util_blueNoise_128x128x64.h" />

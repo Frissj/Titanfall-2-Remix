@@ -4,6 +4,7 @@
 #include "../dxvk/dxvk_cs.h"
 #include "../dxvk/dxvk_device.h"
 #include "../dxvk/dxvk_staging.h"
+#include "../dxvk/rtx_render/rtx_live_state.h"
 
 #include "d3d11_device_lock.h"
 
@@ -711,7 +712,9 @@ namespace dxvk {
     D3D11ContextState           m_state;
     D3D11CmdData*               m_cmdData;
 
-    D3D11Rtx                    m_rtx;
+    // Rebuilt in place around a live patch, so m_rtx never moves.
+    livestate::ReloadBlock<D3D11Rtx, 1024 * 1024> m_rtxBlock;
+    D3D11Rtx&                   m_rtx;
     
     void ApplyInputLayout();
     

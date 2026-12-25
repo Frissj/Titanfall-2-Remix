@@ -57,6 +57,7 @@
 #include "rtx_render/rtx_srgb_dither.h"
 #include "rtx_render/rtx_initializer.h"
 #include "rtx_render/rtx_scene_manager.h"
+#include "rtx_render/rtx_live_state.h"
 #include "rtx_render/rtx_reflex.h"
 #include "rtx_render/rtx_game_capturer.h"
 #include "rtx_render/rtx_dust_particles.h"
@@ -342,6 +343,12 @@ namespace dxvk {
 
     void onDestroy();
 
+    // Around a live patch, with every thread that touches the scene drained.
+    // teardownScene returns false, having done nothing, while assets are loading.
+    bool teardownScene();
+    void rebuildScene();
+    size_t sceneSize() const { return m_sceneBlock.size(); }
+
     void setWindowHandle(const HWND hwnd) {
       m_lastKnownWindowHandle.store(hwnd);
     }
@@ -373,11 +380,19 @@ namespace dxvk {
     Lazy<AssetExporter>               m_exporter;
 
     // RTX Management
-    SceneManager       m_sceneManager;
-    Resources          m_rtResources;
+    // The bindless tables outlive the scene: every shader holds their layouts.
+    // Never rebuilt, only given room to grow: see util_live_tail.h.
+    livestate::ReloadBlock<BindlessResourceManager, 4096> m_bindlessBlock;
+    BindlessResourceManager& m_bindlessResourceManager;
+    // Rebuilt in place around a live patch, so m_sceneManager never moves.
+    livestate::ReloadBlock<SceneManager, 1024 * 1024> m_sceneBlock;
+    SceneManager&      m_sceneManager;
+    livestate::ReloadBlock<Resources, 4096> m_rtResourcesBlock;
+    Resources&         m_rtResources;
     RtxInitializer     m_rtInitializer;
     std::unique_ptr<RtxTextureManager> m_textureManager;
-    ImGUI              m_imgui;
+    livestate::ReloadBlock<ImGUI, 4096> m_imguiBlock;
+    ImGUI&             m_imgui;
     Rc<GameCapturer>   m_capturer;
 
     // RTX Shaders

@@ -180,6 +180,9 @@ public:
   // buffer and every shader bound is sized exactly as before. Callers that
   // dereference entries must skip nullptr.
   uint32_t getSurfaceCount() const { return m_reorderedSurfaces.size(); }
+  // NV-DXVK [Perf.DecalPass]: whether any surface in this frame's table carries
+  // the decal bit. False = the deferred decal pass can only reject candidates.
+  bool hasDecalSurfaces() const { return m_hasDecalSurfaces; }
   const std::vector<RtInstance*>& getOrderedInstances() const { return m_reorderedSurfaces; }
 
   // [GpuScene] read side, for SceneManager's surface-material table (which is
@@ -444,6 +447,7 @@ private:
   bool validateUpdateMode(const VkAccelerationStructureBuildGeometryInfoKHR& oldInfo, const VkAccelerationStructureBuildGeometryInfoKHR& newInfo);
 
   std::vector<RtInstance*> m_reorderedSurfaces;
+  bool m_hasDecalSurfaces = true;  // conservative until the first table walk
   std::vector<uint32_t> m_reorderedSurfacesFirstIndexOffset;
   // NV-DXVK [Perf.MergeP] 2026-08-08f: persistent-bucket cache. The buckets
   // themselves persist in m_persistBuckets (aliased as `blasBuckets` inside

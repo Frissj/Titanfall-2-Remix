@@ -252,13 +252,23 @@ void RtSphereLight::writeGPUData(unsigned char* data, std::size_t& offset) const
 
   m_shaping.writeGPUData(data, offset);
 
-  writeGPUPadding<24>(data, offset);
+  // Decoded by sphereLightCreate. Direction and bias are full floats because a
+  // narrow spot scales both up and subtracts them.
+  writeGPUHelper(data, offset, m_fade.toLamp.x);
+  writeGPUHelper(data, offset, m_fade.toLamp.y);
+  writeGPUHelper(data, offset, m_fade.toLamp.z);
+  writeGPUHelper(data, offset, m_fade.spotBias);
+  writeGPUHelper(data, offset, glm::packHalf1x16(std::min(m_fade.range, FLOAT16_MAX)));
+  writeGPUHelper(data, offset, glm::packHalf1x16(m_fade.spotCurve));
+  writeGPUHelper(data, offset, glm::packHalf1x16(m_fade.linear));
+  writeGPUHelper(data, offset, glm::packHalf1x16(m_fade.quadratic));
 
   writeGPUDataVolumetricRadianceScale(data, oldOffset, offset, m_volumetricRadianceScale);
 
   // Note: Sphere light type (0) + shaping enabled flag
   uint32_t flags = lightTypeSphere << 29; // Light Type at bits 29,30,31.
   flags |= m_shaping.getEnabled() ? 1 << 0 : 0 << 0; // Shaping enabled flag at bit 0
+  flags |= m_fade.mode << 1; // RtLampFade mode at bits 1,2,3.
   writeGPUHelper(data, offset, flags);
 
   assert(offset - oldOffset == kLightGPUSize);

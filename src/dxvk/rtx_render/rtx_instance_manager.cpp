@@ -29,6 +29,7 @@
 #include <algorithm>
 // NV-DXVK [Perf.Report]: [Perf.SceneObj]'s four estMsPerFrame values feed the
 // dxvk-cs half of the assembled breakdown.
+#include "rtx_live_state.h"
 #include "rtx_perf_report.h"
 #include <chrono>
 
@@ -47,6 +48,7 @@
 
 #include "rtx_cb_types.h"
 #include "rtx_matrix_helpers.h"
+#include "rtx_uv_distortion.h"
 #include "dxvk_scoped_annotation.h"
 
 #include "rtx/pass/common_binding_indices.h"
@@ -144,6 +146,7 @@ namespace dxvk {
     extern std::atomic<uint32_t> g_dropAreaN;
     extern std::atomic<uint32_t> g_dropAreas[48];
     extern std::atomic<uint32_t> g_cullOffAbMode;
+    extern std::atomic<bool> g_engineCullingOff;
     extern std::atomic<float> g_dispProbeFc000X;
     extern std::atomic<float> g_dispProbeFc000Y;
     extern std::atomic<float> g_dispProbeFc000Z;
@@ -801,6 +804,7 @@ namespace dxvk {
     m_previousSurfaceCount = src.m_previousSurfaceCount;
     m_isHidden = src.m_isHidden;
     m_isPlayerModel = src.m_isPlayerModel;
+    m_isEngineListed = src.m_isEngineListed;
     m_isWorldSpaceUI = src.m_isWorldSpaceUI;
     m_isUnordered = src.m_isUnordered;
     m_isObjectToWorldMirrored = src.m_isObjectToWorldMirrored;
@@ -3530,6 +3534,7 @@ namespace dxvk {
 
       const bool enableGarbageCollection =
         !RtxOptions::AntiCulling::isObjectAntiCullingEnabled() || // It's always True if anti-culling is disabled
+        tf2::g_engineCullingOff.load(std::memory_order_relaxed) || // nothing is culled, so undrawn means gone
         (pInstance->m_isInsideFrustum) ||
         // NV-DXVK: guarded for the reason [ReapBlasUAF] below documents -- an
         // unlinked-for-GC instance still points at the BlasEntry that
@@ -3543,6 +3548,7 @@ namespace dxvk {
         (!pInstance->isUnlinkedForGC() && pInstance->getBlas() != nullptr
          && pInstance->getBlas()->input.getSkinningState().numBones > 0) ||
         (pInstance->m_isAnimated) ||
+        (pInstance->m_isEngineListed) ||
         (pInstance->m_isPlayerModel);
 
       // NV-DXVK [GcKeep2904]: log every VS_2904d2 instance evaluated at GC,
@@ -3694,7 +3700,7 @@ namespace dxvk {
       // they had already drifted -- neither excluded skipUnsafe, which only
       // stopped mattering because the touch refused those records separately.
       bool residencyHolds = false;
-      if (RtxOptions::ResidentScene::enable() && !forceGarbageCollection) {
+      if (RtxOptions::ResidentScene::enable() && !forceGarbageCollection && !pInstance->m_isEngineListed) {
         residencyHolds = m_residentScene.holdsInstance(pInstance);
       }
 
@@ -5088,7 +5094,7 @@ namespace dxvk {
       std::unordered_set<uint64_t> curBasis;
       std::unordered_set<uint64_t> prevBasis;
     };
-    static thread_local std::unordered_map<uint64_t, FsState> sFs;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, FsState>> sFs;
     FsState& st = sFs[vsHash];
 
     // Frame rollover happens HERE, before the placement loop, so the loop can test
@@ -6964,6 +6970,19 @@ namespace dxvk {
         drawMaterialData.textureAlphaArg2Source == RtTextureArgSource::TFactor &&
         (drawMaterialData.tFactor >> 24) == 0xff) {
       blendEnabled = false;
+    }
+
+    // TF2's sheets of running water (rtx_uv_distortion.h) are lit, rippled and mirror the room, but
+    // are drawn blended. Blended surfaces get no reflections here, so only what is behind them
+    // showed (2026-12-25, pebbles instead of the water wall in the training lobby).
+    // ponytail: c_opacity (0.75 there) is dropped, so what is behind the water no longer shows through.
+    if (blendEnabled && blendType == BlendType::kAlpha && !invertedBlend &&
+        !drawMaterialData.hasScreenSpaceEmissive &&
+        drawMaterialData.screenSpaceEmissiveMaskTexture.isValid() &&
+        drawMaterialData.normalTexture.isValid()) {
+      // A layer-blend sheet is clear except for its foam: what is behind it is most of the picture.
+      const UvDistortion* const flow = UvDistortion::find(uint32_t(drawMaterialData.screenSpaceEmissiveUv1RotScaleX.x));
+      blendEnabled = flow != nullptr && flow->intensity2[1] == -1024.0f;
     }
 
     if (blendEnabled) {
@@ -9754,6 +9773,16 @@ namespace dxvk {
     }
   }
 
+  // Flowing liquids move their texture and work out their opacity in the shader (rtx_uv_distortion.h);
+  // a map baked from the texture's own alpha would freeze them solid. A function of its own because
+  // an `if` in updateInstance renames its thread_locals, which a live patch cannot do.
+  static CategoryFlags withoutBakedOpacity(CategoryFlags flags, bool isFlowingLiquid) {
+    if (isFlowingLiquid) {
+      flags.set(InstanceCategories::IgnoreOpacityMicromap);
+    }
+    return flags;
+  }
+
   void InstanceManager::updateInstance(RtInstance& currentInstance,
                                        const CameraManager& cameraManager,
                                        const BlasEntry& blas,
@@ -9784,7 +9813,8 @@ namespace dxvk {
     // means: once any draw this frame tagged the instance as sub-view,
     // it stays tagged for the whole frame's GC pass.
     const CategoryFlags prevFlags = currentInstance.m_categoryFlags;
-    currentInstance.m_categoryFlags = drawCall.getCategoryFlags();
+    currentInstance.m_categoryFlags = withoutBakedOpacity(drawCall.getCategoryFlags(),
+      !drawCall.getMaterialData().hasScreenSpaceEmissive && drawCall.getMaterialData().screenSpaceEmissiveMaskTexture.isValid());
     if (prevFlags.test(InstanceCategories::IgnoreAntiCulling)) {
       currentInstance.m_categoryFlags.set(InstanceCategories::IgnoreAntiCulling);
     }
@@ -9939,6 +9969,7 @@ namespace dxvk {
 
     // These can change in the Runtime UI so need to check during update
     currentInstance.m_isHidden = currentInstance.testCategoryFlags(InstanceCategories::Hidden);
+    currentInstance.m_isEngineListed = drawCall.getTransformData().isEngineListed;
     currentInstance.m_isPlayerModel = currentInstance.testCategoryFlags(InstanceCategories::ThirdPersonPlayerModel);
     currentInstance.m_isWorldSpaceUI = currentInstance.testCategoryFlags(InstanceCategories::WorldUI);
 
@@ -10394,6 +10425,7 @@ namespace dxvk {
           }
         }
         currentInstance.surface.isAnimatedWater = currentInstance.testCategoryFlags(InstanceCategories::AnimatedWater);
+        currentInstance.surface.isSkyCamera = currentInstance.testCategoryFlags(InstanceCategories::IgnoreAntiCulling);
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());
         currentInstance.surface.isTextureFactorBlend = drawCall.getMaterialData().isTextureFactorBlend;
         currentInstance.surface.isVertexColorBakedLighting = drawCall.getMaterialData().isVertexColorBakedLighting;
@@ -10833,7 +10865,7 @@ namespace dxvk {
           // whichever probe ran first define "last frame" for the other.
           struct MvSeen { uint32_t frame; float x, y, z; };
           static std::mutex sMvMtx;
-          static thread_local std::unordered_map<uint64_t, MvSeen> sMvSeen;
+          static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, MvSeen>> sMvSeen;
           int   fslMv = -1;
           float repMv = -1.0f, pmlMv = -1.0f;
           {
@@ -10916,7 +10948,7 @@ namespace dxvk {
             const uint64_t instId = currentInstance.getId();
             struct LastSeen { uint32_t frame; float x, y, z; };
             static std::mutex sMtnMtx;
-            static thread_local std::unordered_map<uint64_t, LastSeen> sLastSeen;
+            static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, LastSeen>> sLastSeen;
             int      fsl = -1;
             float    rep = -1.0f, pml = -1.0f;
             {

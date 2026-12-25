@@ -468,6 +468,112 @@ void storeSamplerFeedback(uint32_t samplerFeedbackStamp, SurfaceInteraction surf
   }
 }
 
+// One distortion texture of a flowing liquid, stored as an extension-buffer entry by
+// trackUvDistortion in rtx_scene_manager.cpp. Returns its offset, and the coordinates it
+// was sampled at (without translate the matrix also maps the gradients).
+vec2 sampleUvDistortionLayer(
+  const uint16_t     layerIndex,
+  const uint16_t     samplerIndex,
+  SurfaceInteraction surfaceInteraction,
+  const vec2         relativeCoordinates,
+  out vec2           layerCoordinates,
+  out vec2           layerGradientX,
+  out vec2           layerGradientY)
+{
+  const SubsurfaceMaterial layer = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(layerIndex)]);
+  const vec2 rowX = vec2(layer.volumetricAttenuationCoefficient.xy);
+  const vec2 rowY = vec2(layer.volumetricAttenuationCoefficient.z, layer.singleScatteringAlbedo.x);
+
+  layerCoordinates = vec2(dot(relativeCoordinates, rowX), dot(relativeCoordinates, rowY))
+                   + vec2(layer.singleScatteringAlbedo.yz) * cb.screenSpaceEmissiveTime;
+  layerGradientX = vec2(dot(surfaceInteraction.textureGradientX, rowX), dot(surfaceInteraction.textureGradientX, rowY));
+  layerGradientY = vec2(dot(surfaceInteraction.textureGradientY, rowX), dot(surfaceInteraction.textureGradientY, rowY));
+
+  surfaceInteraction.textureCoordinates = layerCoordinates;
+  surfaceInteraction.textureGradientX = layerGradientX;
+  surfaceInteraction.textureGradientY = layerGradientY;
+
+  vec4 distortion = vec4(0.5f);   // no texture: no offset
+  surfaceMaterialInteractionTextureReadHelper(layer.subsurfaceTransmittanceTextureIndex, samplerIndex, surfaceInteraction, distortion);
+  return (distortion.xy * 2.0f - 1.0f) * vec2(layer.volumetricAnisotropy, layer.maxSampleRadius);
+}
+
+// The game's flowing liquids; the formula is in rtx_uv_distortion.h. textureCoordinates comes
+// in as uv1 with its translate added once (textureTransform), and leaves as the game's uv1.
+bool hasUvDistortion(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) == 0 &&
+         opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex != BINDING_INDEX_INVALID;
+}
+
+// captureUnlitSheet in d3d11_rtx.cpp; the fields are listed in rtx_uv_distortion.h.
+bool isUnlitSheet(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -2048.0f;
+}
+
+void applyUvDistortion(
+  const OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  inout SurfaceInteraction    surfaceInteraction,
+  inout vec2                  specCoordinates,
+  inout vec2                  specGradientX,
+  inout vec2                  specGradientY,
+  out bool                    isLayerBlend,
+  out float                   layerOpacity)
+{
+  isLayerBlend = false;
+  layerOpacity = 1.0f;
+  if (!hasUvDistortion(opaqueSurfaceMaterial))
+  {
+    return;
+  }
+
+  const vec2 translate = vec2(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate);
+  const vec2 relativeCoordinates = surfaceInteraction.textureCoordinates - translate;
+
+  vec2 unusedCoordinates, unusedGradientX, unusedGradientY;
+  vec2 offset = sampleUvDistortionLayer(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
+    surfaceInteraction, relativeCoordinates, unusedCoordinates, unusedGradientX, unusedGradientY);
+  const vec2 offset2 = sampleUvDistortionLayer(opaqueSurfaceMaterial.cloudMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
+    surfaceInteraction, relativeCoordinates, specCoordinates, specGradientX, specGradientY);
+
+  // -1024 marks a layer-blend sheet (rtx_uv_distortion.h): the second texture is not a distortion but says where the foam is.
+  const SubsurfaceMaterial layer2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+  isLayerBlend = layer2.maxSampleRadius == -1024.0f;
+  if (layer2.maxSampleRadius == -2048.0f)
+  {
+    // An unlit sheet: no flow, the second texture is its opacity mask. The isUnlitSheet branch below does the rest.
+    vec4 mask = vec4(1.0f);
+    SurfaceInteraction maskInteraction = surfaceInteraction;
+    maskInteraction.textureCoordinates = specCoordinates;
+    maskInteraction.textureGradientX = specGradientX;
+    maskInteraction.textureGradientY = specGradientY;
+    surfaceMaterialInteractionTextureReadHelper(layer2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, maskInteraction, mask);
+    layerOpacity = mask.x;
+    offset = vec2(0.0f);
+  }
+  else
+  {
+    offset += isLayerBlend ? vec2(0.0f) : offset2;
+  }
+
+  specCoordinates += offset * vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow1);
+  surfaceInteraction.textureCoordinates = relativeCoordinates + translate * cb.screenSpaceEmissiveTime
+                                        + offset * vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow0);
+  if (isLayerBlend)
+  {
+    vec4 blend = vec4(1.0f);
+    surfaceMaterialInteractionTextureReadHelper(layer2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, blend);
+    const float ramp = layer2.volumetricAnisotropy;
+    layerOpacity = 1.0f - saturate(ramp * (blend.x - 1.0f) + (ramp + 1.0f) * surfaceInteraction.vertexColor.a);
+    // Only the blend map is read at uv1.
+    surfaceInteraction.textureCoordinates = specCoordinates;
+    surfaceInteraction.textureGradientX = specGradientX;
+    surfaceInteraction.textureGradientY = specGradientY;
+  }
+}
+
 void overrideMaterialInteractionForEye(
   inout OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
   const OpaqueSurfaceMaterial            opaqueSurfaceMaterial,
@@ -783,6 +889,14 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   }
 #endif
 
+  // The spec map of a flowing liquid has its own coordinates; everything else samples at uv1.
+  vec2 specCoordinates = surfaceInteraction.textureCoordinates;
+  vec2 specGradientX = surfaceInteraction.textureGradientX;
+  vec2 specGradientY = surfaceInteraction.textureGradientY;
+  bool isLayerBlend;
+  float layerOpacity;
+  applyUvDistortion(opaqueSurfaceMaterial, surfaceInteraction, specCoordinates, specGradientX, specGradientY, isLayerBlend, layerOpacity);
+
   // Sample from each Opaque Surface Material texture
 
   vec4 albedoOpacitySample;
@@ -798,6 +912,26 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // it - otherwise the probe changes how many resolve iterations run and stops
   // measuring texture cost. Every other read below is suppressible.
   const bool albedoOpacityLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, albedoOpacitySample, materialLodBias, true);
+
+  if (isLayerBlend)
+  {
+    albedoOpacitySample.a *= layerOpacity * float(surface.tFactor >> 24) / 255.0f;   // c_opacity
+  }
+
+  const vec2 mainCoordinates = surfaceInteraction.textureCoordinates;
+  const vec2 mainGradientX = surfaceInteraction.textureGradientX;
+  const vec2 mainGradientY = surfaceInteraction.textureGradientY;
+  // Running water (PS dc9fe386, the only blended flowing shader with a normal map) reads its
+  // normal and gloss maps at the spec coordinates too.
+  const bool isRunningWater = hasUvDistortion(opaqueSurfaceMaterial)
+    && opaqueSurfaceMaterial.normalTextureIndex != BINDING_INDEX_INVALID
+    && (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_PREMULTIPLIED) != 0u;
+  if (isRunningWater)
+  {
+    surfaceInteraction.textureCoordinates = specCoordinates;
+    surfaceInteraction.textureGradientX = specGradientX;
+    surfaceInteraction.textureGradientY = specGradientY;
+  }
   bool normalLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.normalTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, normalSample, materialLodBias);
 
   bool secondNormalLoaded = false;
@@ -819,7 +953,14 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   const bool tangentLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.tangentTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, tangentSample, materialLodBias);
   const bool roughnessLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.roughnessTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, roughnessSample, materialLodBias);
+
+  surfaceInteraction.textureCoordinates = specCoordinates;
+  surfaceInteraction.textureGradientX = specGradientX;
+  surfaceInteraction.textureGradientY = specGradientY;
   const bool metallicLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.metallicTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, metallicSample, materialLodBias);
+  surfaceInteraction.textureCoordinates = mainCoordinates;
+  surfaceInteraction.textureGradientX = mainGradientX;
+  surfaceInteraction.textureGradientY = mainGradientY;
 
   // NV-DXVK [Perf.MatLadder] rung 1: POM plus the main material texture reads
   // have run; nothing has been decoded or composited. rtx.perfSkipMaterialTextures
@@ -1112,7 +1253,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     // Detail textures are typically encoded around 0.5 gray; lerp so a
     // mid-gray sample = no change, brighter/darker texels nudge albedo
     // around the identity.
-    if (detailLoaded && !cb.disableDetailOverlay)
+    // On a flowing liquid this slot carries detailNormalTexture instead (see Load Normal).
+    if (detailLoaded && !cb.disableDetailOverlay && !hasUvDistortion(opaqueSurfaceMaterial))
     {
       albedo *= detailSample.rgb * f16vec3(2.0h);
     }
@@ -1782,8 +1924,15 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     }
     else // Decode encoded normal sample
     {
-      // Note: Using f16 from texture to decode from is fine as the original texture is only 8 bits of precision.
-      tangentNormal = unsignedOctahedralToHemisphereDirection(vec2(normalSample.xy), cb.opaqueMaterialArgs.normalIntensity);
+      // The game's maps are slopes, not octahedral: every one of its bump-mapped pixel shaders does
+      // normalize((xy * 2.86766 - 1.43945) . (T, B) + N). Flowing liquids add a second map's slopes.
+      // ponytail: Remix's own octahedral maps (replacement assets) would need a material flag here.
+      vec2 slope = vec2(normalSample.xy) * 2.86766f - 1.43945f;
+      if (detailLoaded && hasUvDistortion(opaqueSurfaceMaterial))
+      {
+        slope += vec2(detailSample.xy) * 2.86766f - 1.43945f;
+      }
+      tangentNormal = normalize(vec3(slope * cb.opaqueMaterialArgs.normalIntensity, 1.0f));
     }
     
     const f16mat3 tangentToWorld = transpose(worldToTangent);
@@ -1868,47 +2017,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   float metallic = opaqueSurfaceMaterial.metallicConstant;
 
-  // NV-DXVK: TF2/Source-engine spec/gloss workflow. Texture forwarded to the
-  // metallicTexture slot is actually a Schlick F0 RGB color map (`specTexture`
-  // in TF2). Verified via fxc dump line 310/433 of FS_7a6e4c5725a53e07*:
-  //   r4.xyz = sample(t3); … add r11.xyz, -r4.xyzx, l(1,1,1,0)   ; (1 - F0)
-  // i.e. F0 is consumed directly as a per-pixel RGB Fresnel base, NOT as a
-  // metalness mask.
-  // Reproject into the metallic-roughness BRDF such that the BRDF's
-  // F0_eff = lerp(0.04, albedo, metallic) ≈ F0_actual:
-  //   metallic = saturate((luminance(F0) - 0.04) / 0.96)
-  //   albedo'  = lerp(albedo, F0, metallic)
-  // Result: dielectrics (F0 ≈ 0.04) → metallic = 0, albedo unchanged;
-  // metals (F0 high & coloured) → metallic = 1, albedo = F0 → BRDF F0 = F0;
-  // smooth blend in between preserves Phong-style coloured-spec tint that
-  // raw metallic-roughness can't otherwise represent.
-  // NV-DXVK: hardcoded — see roughness branch above for rationale.
-  if (metallicLoaded)
-  {
-    // NV-DXVK: undo the sampler's sRGB->linear decode when the spec map came in
-    // through an sRGB-format view. F0 is linear reflectance, so the stored 8-bit
-    // number IS the value wanted here and the decode is pure loss: it pushes the
-    // median TF2 spec texel from F0 = 0.125 down to 0.0144, under the 0.04
-    // dielectric floor the reprojection below subtracts, which clamps metallic to
-    // exactly zero on 79% of texels (measured across all 108 spec maps). The
-    // result is a flat 0.04 base reflectivity almost everywhere - no metal
-    // anywhere in the game, and an achromatic specular wash over every surface.
-    f16vec3 f0 = f16vec3(metallicSample.rgb);
-
-    // linearToSrgbExact, not linearToGamma: the sampler applied the exact
-    // piecewise sRGB curve, and cancelling it with the x^2.2 approximation would
-    // leave ~16% error concentrated in the darks - which is precisely where the
-    // 0.04 threshold below sits, so the approximation would decide metallic for a
-    // band of texels on its own rounding.
-    if (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_METALLIC_IS_SRGB)
-    {
-      f0 = f16vec3(linearToSrgbExact(vec3(f0)));
-    }
-
-    const float16_t f0Lum = dot(f0, f16vec3(0.299h, 0.587h, 0.114h));
-    metallic = saturate((f0Lum - float16_t(0.04h)) * float16_t(1.0416667h)); // /0.96
-    albedo = lerp(albedo, f0, metallic);
-  }
+  // NV-DXVK [EngineSpecular]: in TF2 this slot holds specTexture, an RGB base
+  // reflectivity. The engine's lit shaders use the sample as it comes, for specular only:
+  //   out = albedo * diffuseLight + specular(F0)
+  // so the two stay separate. Folding F0 into the albedo as a metalness, as this did,
+  // painted every leaf with the bright yellow of its specular map.
 
   metallic = saturate(metallic * cb.opaqueMaterialArgs.metallicScale + cb.opaqueMaterialArgs.metallicBias);
   // NV-DXVK [Coverage]: stage-E snapshot. Post metallic-F0 lerp. region 8
@@ -1946,11 +2059,26 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // base reflectivity path mirrors the same bypass.
   const bool isPremultSource =
     (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_PREMULTIPLIED) != 0u;
+  // A blended sheet of running water, traced as solid (calculateAlphaState, rtx_instance_manager.cpp).
+  // The game multiplies its light by texture alpha * painted vertex alpha * c_opacity (tFactor.a).
+  float sheetAlpha = 1.0f;
+  if (isPremultSource && isRunningWater)
+  {
+    // A layer-blend sheet has it all in the sample already.
+    sheetAlpha = albedoOpacitySample.a * (isLayerBlend ? 1.0f : surfaceInteraction.vertexColor.a * tFactor.a);
+    albedo *= sheetAlpha;
+  }
   opaqueSurfaceMaterialInteraction.albedo = surface.isMatte ? vec3(0)
     : (isPremultSource ? albedo : albedoToAdjustedAlbedo(albedo, metallic, opacity));
   opaqueSurfaceMaterialInteraction.baseReflectivity = surface.isMatte ? vec3(0)
     : (isPremultSource ? mix(materialBaseReflectivityDielectric, albedo, metallic)
                        : calcBaseReflectivity(albedo, metallic, opacity));
+  if (metallicLoaded && !surface.isMatte)
+  {
+    opaqueSurfaceMaterialInteraction.albedo = isPremultSource ? albedo : albedoToAdjustedAlbedo(albedo, 0.0f, opacity);
+    // Metalness 1 makes the reflectivity its colour argument.
+    opaqueSurfaceMaterialInteraction.baseReflectivity = isPremultSource ? metallicSample.rgb * sheetAlpha : calcBaseReflectivity(metallicSample.rgb, 1.0f, opacity);
+  }
    
   // Note: Roughness loaded from texture is a perceptual roughness value (for optimal encoding), so this works as intended.
   calcRoughness(roughness, opaqueSurfaceMaterial.anisotropy,
@@ -2011,6 +2139,62 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     return opaqueSurfaceMaterialInteraction;
   }
 #endif
+
+  if (surfaceIsEngineAdditive(surface))
+  {
+    const vec3 cameraPosition = transpose(cb.camera.viewToWorld)[3].xyz;
+    const float fade = engineAdditiveFade(surface.tFactor,
+      surfaceInteraction.position - cameraPosition, surfaceInteraction.geometryNormal);
+    // Engine: texture * vertexColour^2.2, times both alphas, times the fades. All light, no cover.
+    const vec3 tint = pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
+    const float alpha = albedoOpacityLoaded ? float(albedoOpacitySample.a) : 1.0f;
+    opaqueSurfaceMaterialInteraction.emissiveRadiance =
+      vec3(covPostGamma) * tint * (alpha * float(surfaceInteraction.vertexColor.a) * fade);
+    // Holograms (PS ead00c02) have the same fades, but glow with their scan lines and are tinted:
+    //   (min(albedo * detail * 2 * c_albedoTint, c_maxLightingValue) + scan lines * mask * c_emissiveTint) * alpha * fade
+    // ponytail: c_emissiveTint stands in for c_albedoTint, equal on every hologram seen, and the
+    // detail is read at the mesh's own coordinates; plumb c_albedoTint and c_uv2* if one looks off.
+    if (emissiveColorLoaded && !hasUvDistortion(opaqueSurfaceMaterial)
+        && (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) != 0u)
+    {
+      const vec3 detail = detailLoaded ? vec3(detailSample.rgb) * 2.0f : vec3(1.0f);
+      const vec3 hologramTint = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_TINT_FROM_CONSTANT) != 0u
+        ? vec3(opaqueSurfaceMaterial.emissiveColorConstant) : vec3(1.0f);
+      const vec3 body = (albedoOpacityLoaded ? vec3(albedoOpacitySample.rgb) : vec3(1.0f)) * detail * hologramTint;
+      const float maxLighting = max(cb.tf2FogMisc.y, 1.0f);
+      const float brightest = max(body.r, max(body.g, body.b));
+      opaqueSurfaceMaterialInteraction.emissiveRadiance =
+        (body * (maxLighting / max(brightest, maxLighting)) + vec3(emissiveColor) * float(opaqueSurfaceMaterial.emissiveIntensity)) * (alpha * fade);
+    }
+    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.opacity = 0.0f;
+    return opaqueSurfaceMaterialInteraction;
+  }
+
+  if (isUnlitSheet(opaqueSurfaceMaterial))
+  {
+    const SubsurfaceMaterial sheet = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
+    const SubsurfaceMaterial sheet2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+    const vec3 cameraToSurface = surfaceInteraction.position - transpose(cb.camera.viewToWorld)[3].xyz;
+    const float viewDistance = length(cameraToSurface);
+    const float edge = saturate(1.0f - abs(dot(cameraToSurface, surfaceInteraction.geometryNormal)) / max(viewDistance, 1e-3f));
+    const float edgeFade = max(0.0f, lerp(float(sheet.maxSampleRadius), float(sheet2.volumetricAnisotropy), pow(edge, float(sheet.volumetricAnisotropy))));
+    const float distanceFade = saturate(viewDistance * float(sheet.singleScatteringAlbedo.y) + float(sheet.singleScatteringAlbedo.z));
+    const float sheetOpacity = saturate((albedoOpacityLoaded ? float(albedoOpacitySample.a) : 1.0f) * layerOpacity
+                             * float(surfaceInteraction.vertexColor.a) * distanceFade * edgeFade);
+    // As for the additive sheets: the engine's vertex colours are gamma encoded.
+    const vec3 vertexTint = pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
+    const vec3 body = vec3(covPostGamma) * vec3(sheet.volumetricAttenuationCoefficient) * vertexTint;
+    const float maxLighting = max(cb.tf2FogMisc.y, 1.0f);
+    const float brightest = max(body.r, max(body.g, body.b));
+    const vec3 glow = emissiveColorLoaded ? vec3(emissiveColor) * float(opaqueSurfaceMaterial.emissiveIntensity) : vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = (body * (maxLighting / max(brightest, maxLighting)) + glow) * sheetOpacity;
+    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.opacity = sheetOpacity;
+    return opaqueSurfaceMaterialInteraction;
+  }
 
   if (surface.isVgui)
   {
@@ -2460,6 +2644,15 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   return opaqueSurfaceMaterialInteraction;
 }
 
+// NV-DXVK [EngineCutoutNormal]: diffuse light on a cutout seen from behind is the same as
+// from the front (see surface_interaction.slangh). Specular is not: the engine keeps the
+// real half vector, which all but removes it. Every other normal faces the viewer already.
+vec3 viewFromFront(vec3 tangentOutputDirection)
+{
+  tangentOutputDirection.z = abs(tangentOutputDirection.z);
+  return tangentOutputDirection;
+}
+
 SurfaceMaterialInteractionLobeInformation opaqueSurfaceMaterialInteractionGetLobeInformation(
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction)
 {
@@ -2495,7 +2688,7 @@ bool opaqueSurfaceMaterialInteractionCalcLobeProbability(
   // microfacet normal on surfaces with low roughness (identical at 0), but will become more and more potentially inaccurate
   // as roughness increases.
   const float /* n.v */ normalDotOutputDirection =
-    dot(opaqueSurfaceMaterialInteraction.shadingNormal, viewDirection);
+    abs(dot(opaqueSurfaceMaterialInteraction.shadingNormal, viewDirection));
 
   // Compute material-related quantities
 
@@ -2632,7 +2825,7 @@ SurfaceMaterialInteractionSample opaqueSurfaceMaterialInteractionCalcDiffuseRefl
 
   // Set up relevant input vectors in tangent space
 
-  const vec3 outputDirection = quaternionTransformVector(worldToTangentSpaceQuaternion, minimalRayInteraction.viewDirection);
+  const vec3 outputDirection = viewFromFront(quaternionTransformVector(worldToTangentSpaceQuaternion, minimalRayInteraction.viewDirection));
 
   // Sample a new input direction based on a cosine weighted hemisphere
 
@@ -3302,10 +3495,10 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcApprox
   vec3 inputDirection)
 {
   const vec3 microfacetNormal = normalize(inputDirection + minimalRayInteraction.viewDirection);
-  const float /* n.h */ normalDotMicrofacetNormal = dot(opaqueSurfaceMaterialInteraction.shadingNormal, microfacetNormal);
+  const float /* n.h */ normalDotMicrofacetNormal = max(dot(opaqueSurfaceMaterialInteraction.shadingNormal, microfacetNormal), 0.0f);
   const float /* v.h */ outputDirectionDotMicrofacetNormal = dot(minimalRayInteraction.viewDirection, microfacetNormal);
   const float /* n.l */ normalDotInputDirection = dot(inputDirection, opaqueSurfaceMaterialInteraction.shadingNormal);
-  const float /* n.v */ normalDotOutputDirection = dot(minimalRayInteraction.viewDirection, opaqueSurfaceMaterialInteraction.shadingNormal);
+  const float /* n.v */ normalDotOutputDirection = abs(dot(minimalRayInteraction.viewDirection, opaqueSurfaceMaterialInteraction.shadingNormal));
 
   // Load Subsurface Material
   const SubsurfaceMaterial subsurfaceMaterial = subsurfaceMaterialCreate(opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction);
@@ -3388,13 +3581,13 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjec
   const float /* v.h */ outputDirectionDotMicrofacetNormal = dot(tangentOutputDirection, microfacetNormal);
   const float /* t.v */ tangentDotOutputDirection = tangentOutputDirection.x;
   const float /* b.v */ bitangentDotOutputDirection = tangentOutputDirection.y;
-  const float /* n.v */ normalDotOutputDirection = tangentOutputDirection.z;
+  const float /* n.v */ normalDotOutputDirection = viewFromFront(tangentOutputDirection).z;
   const float /* t.l */ tangentDotInputDirection = tangentInputDirection.x;
   const float /* b.l */ bitangentDotInputDirection = tangentInputDirection.y;
   const float /* n.l */ normalDotInputDirection = tangentInputDirection.z;
   const float /* t.h */ tangentDotMicrofacetNormal = microfacetNormal.x;
   const float /* b.h */ bitangentDotMicrofacetNormal = microfacetNormal.y;
-  const float /* n.h */ normalDotMicrofacetNormal = microfacetNormal.z;
+  const float /* n.h */ normalDotMicrofacetNormal = max(microfacetNormal.z, 0.0f);
   const float /*-n.l */ transmissionNormalDotInputDirection = -tangentInputDirection.z;
 
   // Load Subsurface Material
@@ -3459,10 +3652,13 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcProjec
   // which makes it non-trivial to modify. This should be fine though as the thin film will only add a small bit of extra reflection in some cases (due to having two Fresnel layers),
   // or attenuate the reflected signal due to destructive interference, nothing major enough that'd majorly change the amount of transmitted light to make the diffuse contribution look very
   // wrong, though it may be slightly the wrong color in some instances, assuming that transmitted light interferes in the same way.
+  // NV-DXVK [EngineCutoutNormal]: diffuse takes the front view throughout. Hammon divides by
+  // n.h, which is 0 for the real half vector of a cutout seen from behind.
+  const vec3 frontOutputDirection = viewFromFront(tangentOutputDirection);
   const vec3 diffuseReflectionWeight = evalHammonDiffuse(
     opaqueSurfaceMaterialInteraction.albedo, opaqueSurfaceMaterialInteraction.isotropicRoughness,
-    inputDirectionDotOutputDirection, normalDotInputDirection,
-    normalDotOutputDirection, normalDotMicrofacetNormal);
+    dot(tangentInputDirection, frontOutputDirection), normalDotInputDirection,
+    normalDotOutputDirection, normalize(tangentInputDirection + frontOutputDirection).z);
   const vec3 specularReflectionWeight = min(finalFresnel * normalDistributionFunction * visibility, vec3(float16Max));
 
   // Create a split weight

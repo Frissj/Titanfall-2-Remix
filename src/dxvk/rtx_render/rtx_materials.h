@@ -190,6 +190,7 @@ struct RtSurface {
     flags1 |= isMotionBlurMaskOut ?           (1 << 28) : 0;
     flags1 |= skipSurfaceInteractionSpritesheetAdjustment ? (1 << 29) : 0;
     flags1 |= isPreservePath ?                (1u << 30) : 0;
+    flags1 |= isSkyCamera ?                   (1u << 31) : 0;
 
     writeGPUHelper(data, offset, flags1);
 
@@ -618,6 +619,9 @@ struct RtSurface {
   // flags0 bits 5..15 by writeGPUData and rendered by
   // DEBUG_VIEW_VERTEX_SHADER_ID; the [VsColor] log maps id -> VS hash -> RGB.
   uint16_t vsDebugId = 0;
+  // Drawn by the game's 3D skybox camera (InstanceCategories::IgnoreAntiCulling). Sits here
+  // to use the padding in front of the next uint32_t.
+  bool isSkyCamera = false;
   uint32_t objectPickingValue = 0; // NOTE: a value to fill GBUFFER_BINDING_PRIMARY_OBJECT_PICKING_OUTPUT
   uint32_t decalSortOrder = 0; // see: InstanceManager::m_decalSortOrderCounter
 

@@ -3948,8 +3948,8 @@ namespace dxvk {
                "When enginePostForward is on, drive Remix's exposure (rtx.tonemap.exposureBias / auto-exposure) from the game's exposureTexture / c_forceExposure.");
     RTX_OPTION("rtx", bool, enginePostForwardTonemap, true,
                "When enginePostForward is on, reproduce the game's filmic toe/mid/shoulder tone curve (c_debugTonemap*) inside Remix's apply-tonemapping shader. Disables Remix's own tone curve for those frames to avoid double tonemapping.");
-    RTX_OPTION("rtx", bool, enginePostForwardColorCorrect, true,
-               "When enginePostForward is on, sample the game's 3D color-correction LUT volume (ColorCorrectionVolumeTexture0, weighted by c_colorCorrectionVolumeWeights) on Remix's tonemapped output.");
+    RTX_OPTION("rtx", bool, enginePostForwardColorCorrect, false,
+               "When enginePostForward is on, sample the game's 3D color-correction LUT volume (ColorCorrectionVolumeTexture0, weighted by c_colorCorrectionVolumeWeights) on Remix's tonemapped output. Default off: the volume is a steep contrast grade made for the game's own lighting, and on path-traced light it clips highlights and turns shade yellow-brown.");
     RTX_OPTION("rtx", bool, enginePostForwardDof, true,
                "When enginePostForward is on, apply depth-of-field on Remix's composite output, recomputing circle-of-confusion from the path-traced depth using the game's c_dof params (Route B). No-op on frames where the game's DoF is inactive.");
     // NV-DXVK [tf2StableBackfaceCull]: the RT front/back (FLIP_FACING) decision

@@ -3053,7 +3053,10 @@ namespace dxvk {
 
     // Decide whether to use the CPU path.  The input raster buffers must be host-visible
     // and not pending GPU write.  For small meshes the CPU path avoids GPU dispatch overhead.
-    const bool mustUseGPU = input.indexBuffer.mapPtr() == nullptr || input.positionBuffer.mapPtr() == nullptr;
+    // NV-DXVK: it also reads positions as plain floats, which TF2's packed R32G32_UINT ones are not.
+    const VkFormat positionFormat = input.positionBuffer.vertexFormat();
+    const bool mustUseGPU = input.indexBuffer.mapPtr() == nullptr || input.positionBuffer.mapPtr() == nullptr
+      || (positionFormat != VK_FORMAT_R32G32B32_SFLOAT && positionFormat != VK_FORMAT_R32G32B32A32_SFLOAT);
     const bool pendingGpuWrite = input.positionBuffer.isPendingGpuWrite() || input.indexBuffer.isPendingGpuWrite();
 
     const uint32_t kMaxTrianglesForCPU = 512;

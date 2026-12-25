@@ -162,6 +162,16 @@ namespace dxvk {
   static constexpr RtxOptionLayerKey kRtxOptionLayerDerivedKey     = { 6,          "Derived Settings" };  // OnChange callbacks when no menu is open
   static constexpr RtxOptionLayerKey kRtxOptionLayerUserKey        = { 0xFFFFFFFE, "User Settings" };
   static constexpr RtxOptionLayerKey kRtxOptionLayerQualityKey     = { 0xFFFFFFFF, "Quality Presets" };  // Highest priority when preset is not Custom
+  // Live tweak (see rtx_live_tweak.h) must override every other source so that a value
+  // put in its config file is the value that renders, without first having to work out
+  // whether user.conf or a quality preset also names that option.
+  // 0xFFFFFFFF is the ceiling for a uint32_t priority, so this shares the top priority
+  // with Quality Presets and wins on the name tie-break: operator< above orders equal
+  // priorities by `name < other.name`, the map therefore yields the lexicographically
+  // smaller name first, and resolveValue walks layers highest priority first and stops
+  // at the first with a blend strength of 1.0. "Live Tweak" < "Quality Presets", so it
+  // resolves first. Renaming either layer would silently invert this.
+  static constexpr RtxOptionLayerKey kRtxOptionLayerLiveTweakKey   = { 0xFFFFFFFF, "Live Tweak" };
 
 }  // namespace dxvk
 

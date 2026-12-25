@@ -19,6 +19,7 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include "rtx_live_state.h"
 #include "rtx_camera_manager.h"
 
 #include <atomic>
@@ -615,6 +616,13 @@ namespace dxvk { namespace tf2 {
   // many actually dispatched. a20 reaching listLen and staying there across a
   // full pitch/yaw sweep is what "the area layer is fully open" looks like.
   std::atomic<uint32_t> g_cullOffAbMode{ 0 };
+
+  // True while every culling patch cullOffUpdate wants is really in place. The
+  // game then draws each object every frame, so an object that is not drawn is
+  // gone. Residency and anti-culling exist to keep culled objects, and with
+  // nothing culled all they keep is stale copies: a moving object left one at
+  // each place it had been (2026-12-24, robot debris hanging in the air).
+  std::atomic<bool> g_engineCullingOff{ false };
 
   // NV-DXVK [Ed480Probe]: sub_1802ED480 is the DYNAMIC area enqueue —
   // dword_1811FF91C[a1] = rec; ++dword_1811FC0D8 — reached only through fn-ptr
@@ -1535,7 +1543,7 @@ namespace dxvk {
         uint32_t type; int vw; int vh; int sxBucket; int syBucket;
         uint64_t vsHash; int tX; int tY; int tZ;
       };
-      static std::vector<Key> seen;
+      static livestate::LiveCache<std::vector<Key>> seen;
       static uint32_t sLogCount = 0;
       const Matrix4& p = viewToProjection;
       const float Sx = p[0][0];

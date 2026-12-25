@@ -25,6 +25,7 @@
 #include <unordered_set>
 // NV-DXVK [Perf.Report]: [ProcDCS], [Perf.PrepScene] and [MatChurn] all emit
 // from this file and are the dxvk-cs body plus the hygiene gate.
+#include "rtx_live_state.h"
 #include "rtx_perf_report.h"
 #include <vector>
 #include <atomic>
@@ -68,6 +69,7 @@
 
 #include "../util/util_global_time.h"
 #include "../util/util_struct_hash.h"
+#include "rtx_uv_distortion.h"
 
 #include "rtx/pass/particles/particle_system_common.h"
 
@@ -230,7 +232,7 @@ namespace dxvk {
         &ExternalDrawIdentityHashData::textureTransform>(data);
   }
 
-  SceneManager::SceneManager(DxvkDevice* device)
+  SceneManager::SceneManager(DxvkDevice* device, BindlessResourceManager& bindlessResourceManager)
     : CommonDeviceObject(device)
     , m_instanceManager(device, this)
     , m_accelManager(device)
@@ -239,7 +241,7 @@ namespace dxvk {
     , m_rayPortalManager(device, this)
     , m_drawCallCache(device)
     , m_drawCallTracker(device)
-    , m_bindlessResourceManager(device)
+    , m_bindlessResourceManager(bindlessResourceManager)
     , m_pReplacer(new AssetReplacer())
     , m_terrainBaker(new TerrainBaker())
     , m_cameraManager(device)
@@ -596,7 +598,9 @@ namespace dxvk {
         const XXH64_hash_t vsHash = iter->second.input.getTransformData().vertexShaderHash;
         const size_t linkedCount  = iter->second.getLinkedInstances().size();
         if (sceneGcInGameplay) {
-          static thread_local uint32_t sBlasDestProbe = 0;
+          // Not thread_local: the compiler renames this lambda's when the file changes,
+          // which Live++ cannot patch. Scene GC runs on one thread.
+          static uint32_t sBlasDestProbe = 0;
           if (sBlasDestProbe < 64 || (sBlasDestProbe & 0x3FF) == 0) {
             Logger::info(str::format(
               "[BlasDestroyed] #", sBlasDestProbe,
@@ -1364,6 +1368,22 @@ namespace dxvk {
       }
     }
 
+    // NV-DXVK: a cutout's depth pass draws the lit pass's mesh through a vertex layout
+    // without NORMAL, and shares its entry ([ShaderSplitMerge]). It must not replace the
+    // authored normals the lit pass already put there with generated ones.
+    if (!isNew
+        && result != ObjectCacheState::KBuildBVH
+        && !inOutGeometry.pendingSrcBake
+        && !input.normalBuffer.defined()
+        && !input.boneBaseBuffer.defined()
+        && inOutGeometry.normalBuffer.defined()
+        && !inOutGeometry.smoothNormalsApplied
+        && !drawCallState.testCategoryFlags(InstanceCategories::SmoothNormals)
+        && input.hashes[HashComponents::VertexPosition] == inOutGeometry.hashes[HashComponents::VertexPosition]
+        && drawCallState.getSkinningState().boneHash == inOutGeometry.lastBoneHash) {
+      return ObjectCacheState::kUpdateInstance;
+    }
+
     // Smooth-normals state flip (added or removed) promotes to kUpdateBVH so the
     // vertex data is re-interleaved and the dispatch runs (or originals return).
     if (drawCallState.shouldGenerateSmoothNormals() != inOutGeometry.smoothNormalsApplied
@@ -1465,7 +1485,7 @@ namespace dxvk {
         drawCallState.getTransformData().vertexShaderHash);
       struct ReskinStat { uint64_t draws, changed, reskinned, zeroHash; };
       static dxvk::mutex sReskinMu;
-      static std::unordered_map<uint64_t, ReskinStat> sReskin;
+      static livestate::LiveCache<std::unordered_map<uint64_t, ReskinStat>> sReskin;
       // NV-DXVK: report every 10 frames.
       //
       // The old gate was 120 frames. Under RTX injection TF2 runs at ~2-3 fps
@@ -4916,7 +4936,7 @@ namespace dxvk {
     // rather than a member because processDrawCallState is reached from the
     // draw-submission path and the instance manager's own probes already assume
     // per-thread state.
-    static thread_local std::vector<RtInstance*> sFanoutInstances;
+    static thread_local livestate::LiveTlsCache<std::vector<RtInstance*>> sFanoutInstances;
 
     // Note: The material data can be modified in instance manager
     const auto tPdcsInst0 = std::chrono::steady_clock::now();
@@ -5013,7 +5033,7 @@ namespace dxvk {
         if (after.n == 0u || after.n != before.n) {
           s_csAuditLost.fetch_add(1u, std::memory_order_relaxed);
         } else {
-          static thread_local std::vector<const RtInstance*> sProdSetCs;
+          static thread_local livestate::LiveTlsCache<std::vector<const RtInstance*>> sProdSetCs;
           sProdSetCs.clear();
           for (const RtInstance* inst : sFanoutInstances) {
             if (inst != nullptr) {
@@ -5130,7 +5150,7 @@ namespace dxvk {
         // Same shape and same reason as [RsGroup]'s t_groups: a diagnostic map,
         // bounded rather than swept, where a stale slot costs one wrong "did it
         // change" answer and nothing else.
-        static thread_local std::unordered_map<uint64_t, PlaceSlot> t_places;
+        static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, PlaceSlot>> t_places;
         if (t_places.size() > 20000u) {
           t_places.clear();
         }
@@ -5490,7 +5510,7 @@ namespace dxvk {
     // Per-BLAS shards: item indices in arena order. thread_local so capacity is
     // reused frame-to-frame — this runs only on the game thread.
     static thread_local std::vector<std::vector<uint32_t>> sShards;
-    static thread_local std::unordered_map<BlasEntry*, uint32_t> sShardOf;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<BlasEntry*, uint32_t>> sShardOf;
     for (auto& s : sShards) { s.clear(); }
     sShardOf.clear();
     uint32_t liveShards = 0;
@@ -5584,7 +5604,7 @@ namespace dxvk {
     // until the next call.
     static thread_local std::vector<uint8_t> sServable;
     sServable.assign(batch.size(), 0u);
-    static thread_local std::vector<ResidentScene::ServeAudit> sServeAudit;
+    static thread_local livestate::LiveTlsCache<std::vector<ResidentScene::ServeAudit>> sServeAudit;
     sServeAudit.assign(batch.size(), ResidentScene::ServeAudit {});
     // The first instance's objectToWorld at the BEFORE snapshot, so an o2w fail
     // can say what moved and by how much rather than only that a hash differs.
@@ -6055,7 +6075,7 @@ namespace dxvk {
     //            only when BEFORE equals the placements, a fail of this kind is
     //            the full path diverging from its own inputs, not serving doing so.
     uint32_t realOwnedElsewhere = 0, realFullDrift = 0;
-    static thread_local std::unordered_map<const RtInstance*, uint32_t> sProducedBy;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<const RtInstance*, uint32_t>> sProducedBy;
     sProducedBy.clear();
     if (nServable != 0u) {
       for (const ShardedDrawBatchItem& it : batch) {
@@ -6105,8 +6125,8 @@ namespace dxvk {
         }
         int32_t setFail = 0;   // 0 none, 1 under, 2 over, 3 member
         {
-          static thread_local std::vector<const RtInstance*> sRecSet;
-          static thread_local std::vector<const RtInstance*> sProdSet;
+          static thread_local livestate::LiveTlsCache<std::vector<const RtInstance*>> sRecSet;
+          static thread_local livestate::LiveTlsCache<std::vector<const RtInstance*>> sProdSet;
           sRecSet.clear();
           sProdSet.clear();
           if (const ResidentScene::Record* rec = rs.find(dcs.residentKey)) {
@@ -6306,7 +6326,7 @@ namespace dxvk {
     uint32_t g7MatDistinct = 0u, g7InstRes = 0u, g7InstDistinct = 0u;
     {
       static thread_local std::unordered_set<XXH64_hash_t> sG7Mat;
-      static thread_local std::unordered_set<const RtInstance*> sG7Inst;
+      static thread_local livestate::LiveTlsCache<std::unordered_set<const RtInstance*>> sG7Inst;
       sG7Mat.clear();
       sG7Inst.clear();
       for (const ShardedDrawBatchItem& it : batch) {
@@ -6618,7 +6638,7 @@ namespace dxvk {
     t_shardPhase.allowMiss = false;
     t_shardPhase.currentOps = nullptr;
 
-    static thread_local std::vector<RtInstance*> sShardInstances;
+    static thread_local livestate::LiveTlsCache<std::vector<RtInstance*>> sShardInstances;
     sShardInstances.clear();
 
     const DrawCallTransforms& tf = dcs.getTransformData();
@@ -6726,6 +6746,55 @@ namespace dxvk {
     ONCE_IF_FALSE(isNew, Logger::warn(
       "Found multiple draw calls with the same \'objectPickingValue\'. "
       "Ignoring further MetaInfo-s, some objects might be not be available through object picking"));
+  }
+
+  // [UvDistortion] Hands a flowing liquid's parameters (rtx_uv_distortion.h) to
+  // applyUvDistortion in opaque_surface_material_interaction.slangh.
+  //
+  // Each distortion texture becomes one entry of the material extension buffer, written
+  // through RtSubsurfaceMaterial because its eight free halves and one texture are exactly
+  // a layer: 2x2 matrix, translate, intensity. The matrices are relative to uv1, which the
+  // surface's textureTransform has already applied. The two texture fields then hold the
+  // entries' numbers, and the textures move to secondary/height, which this material does
+  // not read, because only those are reference counted.
+  template<typename Cache>
+  static void trackUvDistortion(Cache& cache, bool hasScreenSpaceEmissive,
+                                uint32_t& distortionIndex, uint32_t& distortion2Index,
+                                uint32_t& secondaryTextureIndex, uint32_t& heightTextureIndex,
+                                float& displaceIn, float& displaceOut,
+                                Vector2& row0, Vector2& row1, Vector2& translate) {
+    if (hasScreenSpaceEmissive || distortionIndex == kSurfaceMaterialInvalidTextureIndex) {
+      return;
+    }
+    const uint32_t texture = distortionIndex;
+    const uint32_t texture2 = distortion2Index;
+    const UvDistortion* d = UvDistortion::find(uint32_t(row0.x));
+    distortionIndex = distortion2Index = kSurfaceMaterialInvalidTextureIndex;
+    if (d == nullptr) {
+      return;
+    }
+    const float det = d->uv1X[0] * d->uv1Y[1] - d->uv1X[1] * d->uv1Y[0];
+    const auto addLayer = [&](uint32_t textureIndex, const float (&x)[2], const float (&y)[2],
+                              const float (&t)[2], const float (&intensity)[2]) {
+      return uint32_t(cache.track(RtSubsurfaceMaterial {
+        textureIndex, kSurfaceMaterialInvalidTextureIndex, kSurfaceMaterialInvalidTextureIndex,
+        Vector3((x[0] * d->uv1Y[1] - x[1] * d->uv1Y[0]) / det,
+                (x[1] * d->uv1X[0] - x[0] * d->uv1X[1]) / det,
+                (y[0] * d->uv1Y[1] - y[1] * d->uv1Y[0]) / det),
+        1.0f,
+        Vector3((y[1] * d->uv1X[0] - y[0] * d->uv1X[1]) / det, t[0], t[1]),
+        intensity[0],
+        1.0f,   // not negative: the vectors are written as they are
+        intensity[1] }));
+    };
+    distortionIndex  = addLayer(texture,  d->uv3X, d->uv3Y, d->uv3T, d->intensity);
+    distortion2Index = addLayer(texture2, d->uv2X, d->uv2Y, d->uv2T, d->intensity2);
+    secondaryTextureIndex = texture;
+    heightTextureIndex = texture2;
+    displaceIn = displaceOut = 0.0f;
+    row0 = Vector2(d->uv1X[0], d->uv1Y[1]);
+    row1 = Vector2(d->uv2X[0], d->uv2Y[1]);
+    translate = Vector2(d->uv1T[0], d->uv1T[1]);
   }
 
   const RtSurfaceMaterial& SceneManager::createSurfaceMaterial(const MaterialData& renderMaterialData,
@@ -7318,7 +7387,7 @@ namespace dxvk {
               Logger::info(str::format(
                 "[SubViewSkyboxEmissiveOverride] forcing BAKED_ALBEDO_AS_EMISSIVE for vsHash=0x",
                 std::hex, vsHashSkybox, std::dec,
-                " (isSubViewSkybox=1, world-AABB diag > 5M; routes albedo → emissive in shader)"));
+                " (isSubViewSkybox=1, unlit in the engine; routes albedo → emissive in shader)"));
             }
           }
         }
@@ -7511,6 +7580,13 @@ namespace dxvk {
         subsurfaceMaterialIndex = m_surfaceMaterialExtensionCache.track(subsurfaceMaterial);
       }
 
+      Vector2 uvRow0 = opaqueMaterialData.getScreenSpaceEmissiveMatRow0();
+      Vector2 uvRow1 = opaqueMaterialData.getScreenSpaceEmissiveMatRow1();
+      Vector2 uvTranslate = opaqueMaterialData.getScreenSpaceEmissiveTranslate();
+      trackUvDistortion(m_surfaceMaterialExtensionCache, opaqueMaterialData.getHasScreenSpaceEmissive(),
+        screenSpaceEmissiveMaskTextureIndex, cloudMaskTextureIndex, secondaryTextureIndex, heightTextureIndex,
+        displaceIn, displaceOut, uvRow0, uvRow1, uvTranslate);
+
       const RtOpaqueSurfaceMaterial opaqueSurfaceMaterial{
         albedoOpacityTextureIndex, normalTextureIndex,
         tangentTextureIndex, heightTextureIndex, roughnessTextureIndex,
@@ -7544,9 +7620,9 @@ namespace dxvk {
         // UV using the matrix+translate below, and (if maskTextureIndex is
         // valid) multiplies by the mask sampled at mesh UV.
         opaqueMaterialData.getHasScreenSpaceEmissive(),
-        opaqueMaterialData.getScreenSpaceEmissiveMatRow0(),
-        opaqueMaterialData.getScreenSpaceEmissiveMatRow1(),
-        opaqueMaterialData.getScreenSpaceEmissiveTranslate(),
+        uvRow0,
+        uvRow1,
+        uvTranslate,
         screenSpaceEmissiveMaskTextureIndex,
         // NV-DXVK: albedo texture bound with an sRGB-format view — shader
         // skips its software gammaToLinear() to avoid a double sRGB decode.
@@ -8282,12 +8358,20 @@ namespace dxvk {
       }
     }
 
+    // [Perf.PrepScene] setup1{}: preserve walk / bindless tables / the rest.
+    // setup1 went 140 -> 1,300-4,400 us across the 2026-12-19 alt-tab.
+    const auto tSu1Preserve = std::chrono::steady_clock::now();
+
     m_graphManager.applySceneOverrides(ctx);
 
     m_terrainBaker->prepareSceneData(ctx);
+    const auto tSu1Bindless = std::chrono::steady_clock::now();
 
     auto& textureManager = m_device->getCommon()->getTextureManager();
     m_bindlessResourceManager.prepareSceneData(ctx, textureManager.getTextureTable(), getBufferTable(), getSamplerTable());
+    const auto tSu1End = std::chrono::steady_clock::now();
+    const int64_t ps_su1Preserve = std::chrono::duration_cast<std::chrono::microseconds>(tSu1Preserve - tPs).count();
+    const int64_t ps_su1Bindless = std::chrono::duration_cast<std::chrono::microseconds>(tSu1End - tSu1Bindless).count();
 
     // NV-DXVK [MatChurn]: emitted here because everything it reports is now
     // final for this frame - all of this frame's draws have resolved their
@@ -8900,6 +8984,7 @@ namespace dxvk {
 
       Logger::warn(str::format("[Perf.PrepScene] frame=", m_device->getCurrentFrameId(),
         " lightMatch=", ps_lightMatch, " gc=", ps_gc, " setup1=", ps_setup1,
+        "{preserve=", ps_su1Preserve, " bindless=", ps_su1Bindless, "}",
         " instSetup=", ps_instSetup, " merge=", ps_merge,
         " accel=", ps_accel, " light=", ps_light,
         " surfMat=", ps_surfMat, " cull=", ps_cull, " tlas=", ps_tlas, " tail=", ps_tail,

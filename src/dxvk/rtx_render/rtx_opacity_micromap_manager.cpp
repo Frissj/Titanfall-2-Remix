@@ -1059,6 +1059,13 @@ namespace dxvk {
     }
 
     const RasterGeometry& geometryData = instance.getBlas()->input.getGeometryData();
+
+    // Wall text draws its letters in its own shader (vgui_evaluator.slangh), so its texture's alpha is not
+    // its opacity and a map baked from it cuts pieces out of the letters (2026-12-24).
+    if (geometryData.vguiLayoutEnable) {
+      return false;
+    }
+
     const uint32_t numTriangles = geometryData.calculatePrimitiveCount();
     const uint32_t numTrianglesModifiedGeometry = instance.getBlas()->modifiedGeometryData.calculatePrimitiveCount();
 

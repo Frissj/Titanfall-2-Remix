@@ -55,4 +55,28 @@ struct BloomCompositeArgs {
   float  intensity;
 };
 
+// The game's own glow, see rtx_engine_bloom.h
+#define BLOOM_ENGINE_BLUR_INPUT    0
+#define BLOOM_ENGINE_BLUR_OUTPUT   1
+
+#define BLOOM_ENGINE_COMPOSITE_COLOR_INPUT_OUTPUT 0
+#define BLOOM_ENGINE_COMPOSITE_BLOOM              1
+#define BLOOM_ENGINE_COMPOSITE_WIDE_BLOOM         2
+
+struct BloomEngineBlurArgs {
+  float2 inputSizeInverse;
+  float2 outputSizeInverse;
+  uint2  outputSize;
+  uint   square;          // blur the square of the input
+};
+
+struct BloomEngineCompositeArgs {
+  uint2  imageSize;
+  float2 imageSizeInverse;
+  float  amount;
+  float  exponent;
+  float  wideAmount;
+  float  wideExponent;
+};
+
 #endif  // BLOOM_H

@@ -128,7 +128,17 @@ void main(uint2 threadId : SV_DispatchThreadID, uint linearIndex : SV_GroupIndex
     // Map average luminance to middle grey
     const float middleGrey = 0.18f;
 
-    const float currentExposure = middleGrey / max(0.001f, currentLum * (1.0 - middleGrey));
+    float currentExposure = middleGrey / max(0.001f, currentLum * (1.0 - middleGrey));
+
+    // NV-DXVK: mean mode is Titanfall 2's own rule, from its exposure_adaptation shader. The
+    // grey it aims for falls with the scene's brightness, so dark places stay dark.
+    // ponytail: 0.5 and 2 are mat_autoexposure_min/max; a level's env_tonemap_controller can
+    // override them and add a bias, which would have to be read from the game's own draw.
+    if (cb.averageMode == 0)
+    {
+      const float lum = max(currentLum, 0.001f);
+      currentExposure = clamp((1.03f - 2.0f / (2.0f + log(lum + 1.0002f))) / lum, 0.5f, 2.0f);
+    }
 
     // Smooth out large exposure swings over time
     const float previousExposure = OutExposure[0];

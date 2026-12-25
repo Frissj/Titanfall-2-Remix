@@ -54,6 +54,37 @@ d3d11_shaders = files([
 
 d3d11_rtx_include_path = include_directories('../dxvk', '../../public/include')
 
+# Live C++ patching (d3d11_livepp.h). On when livepp_path.txt at the repo root,
+# which is git-ignored, holds the path of a Live++ installation. A file and not a
+# meson option: build-remixDx11-release.bat wipes the build directory when
+# `meson configure` rejects an option it does not know yet.
+#
+# Its own static library so that the define rebuilds one file, not all of d3d11.
+# The link flags are the ones Live++ documents; x64 needs no compiler flag
+# beyond the /Zi a release build already has.
+livepp_args = []
+livepp_inc = []
+livepp_link_args = []
+livepp_path_file = meson.project_source_root() / 'livepp_path.txt'
+if dxvk_is_msvc and fs.is_file(livepp_path_file)
+  livepp_path = fs.read(livepp_path_file).strip()
+  if not fs.is_file(livepp_path / 'API/x64/LPP_API_x64_CPP.h')
+    error('livepp_path.txt does not name a Live++ installation: ' + livepp_path)
+  endif
+  livepp_args = [ '-DREMIX_LIVEPP_PATH=L"' + livepp_path + '"' ]
+  livepp_inc = [ include_directories(livepp_path / 'API/x64') ]
+  # These override the /OPT:REF and /OPT:ICF from the release flags, hence
+  # /WX:NO. /DEBUG without /OPT:REF turns incremental linking on, hence the
+  # explicit /INCREMENTAL:NO.
+  livepp_link_args = [ '/DEBUG:FULL', '/FUNCTIONPADMIN', '/OPT:NOREF', '/OPT:NOICF', '/INCREMENTAL:NO', '/WX:NO' ]
+  message('Live++ code patching enabled: ' + livepp_path)
+endif
+
+d3d11_livepp_lib = static_library('d3d11_livepp', 'd3d11_livepp.cpp',
+  cpp_args            : livepp_args,
+  include_directories : [ dxvk_include_path ] + livepp_inc,
+  override_options    : ['cpp_std='+dxvk_cpp_std])
+
 d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_src,
     glsl_generator.process(d3d11_shaders), d3d11_res,
   name_prefix         : '',
@@ -63,7 +94,8 @@ d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_src,
   # only flag; gated on the compiler argument syntax so a non-MSVC
   # build (clang-cl / mingw) wouldn't see an unknown flag.
   cpp_args            : meson.get_compiler('cpp').get_argument_syntax() == 'msvc' ? ['/bigobj'] : [],
-  link_args           : [ usd_plugin_delay_load_args, '/DEPENDENTLOADFLAG:0x1100' ],
+  link_args           : [ usd_plugin_delay_load_args, '/DEPENDENTLOADFLAG:0x1100' ] + livepp_link_args,
+  link_with           : [ d3d11_livepp_lib ],
   dependencies        : [ lib_dxgi, dxbc_dep, dxvk_dep, aftermath_dep ],
   include_directories : [ dxvk_include_path, dxvk_shader_include_path, usd_include_paths, d3d11_rtx_include_path ],
   install             : true,

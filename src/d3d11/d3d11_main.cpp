@@ -18,6 +18,7 @@
 #include "../util/util_string.h"
 
 #include "GFSDK_Aftermath_GpuCrashDump.h"
+#include "../dxvk/rtx_render/rtx_crash_probe.h"
 
 namespace {
   // Previous filter (typically Windows' default WER filter). Chained from
@@ -213,6 +214,10 @@ extern "C" {
       util::RtxFileSys::init(exeDir.string());
       Logger::initRtxLog();
       util::RtxFileSys::print();
+
+      // As early as the log exists: a crash before the probe is installed leaves no trace.
+      crashprobe::ensureInstalled(
+        (util::RtxFileSys::path(util::RtxFileSys::Logs) / "remix-crash.txt").string().c_str());
 
       // d3d11.dll has its own per-DLL inline-static copies of every RtxOption<T> (see the macro
       // expansion at rtx_option.h:830 — `inline static RtxOption<type> name = ...`). Without

@@ -46,7 +46,22 @@ namespace dxvk {
     RtxLegacyLightType_Directional = 3,
   };
 
+  // How a Titanfall 2 lamp fades, as the game's lit pixel shader computes it
+  // (sphereLightCalcGameFade in sphere_light.slangh is the same code). mode 0 is
+  // any other light, which falls off with the square of the distance.
+  struct RtLampFade {
+    enum : uint32_t { Enabled = 1u, InverseSquare = 2u, Spot = 4u };
+    uint32_t mode = 0;
+    Vector3  toLamp = Vector3(0.0f);   // spotDir: points from what is lit TO the lamp, and is not unit length
+    float    spotBias = 0.0f;
+    float    spotCurve = 0.0f;         // spotExpSel
+    float    range = 0.0f;
+    float    linear = 0.0f;            // attenLinear and attenQuadratic, over distance / range
+    float    quadratic = 0.0f;
+  };
+
   struct RtxLegacyLight {
+    RtLampFade Fade;
     Vector4 Diffuse;
     Vector4 Specular;
     Vector4 Ambient;

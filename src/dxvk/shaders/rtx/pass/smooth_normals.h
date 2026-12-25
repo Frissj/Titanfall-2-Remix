@@ -242,7 +242,10 @@ void smoothNormalsAccumulate(uint triIdx,
 
   float3 edge1 = p1 - p0;
   float3 edge2 = p2 - p0;
-  float3 faceNormal = cross(edge1, edge2);
+  // NV-DXVK: Titanfall 2 winds front faces clockwise, so its outward side is edge2 x edge1
+  // (every static prop's authored normals agree). edge1 x edge2 pointed them all inwards,
+  // which cutouts, whose normals are never flipped to the viewer, showed as black leaves.
+  float3 faceNormal = cross(edge2, edge1);
 
   float faceLen = length(faceNormal);
   if (faceLen <= 1e-20f) return; // degenerate triangle

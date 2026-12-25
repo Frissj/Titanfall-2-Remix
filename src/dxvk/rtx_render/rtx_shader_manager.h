@@ -30,6 +30,14 @@
 #include "../spirv/spirv_code_buffer.h"
 #include "../spirv/spirv_compression.h"
 
+// NV-DXVK [ShaderLiveEdit] 2026-12-19: runtime shader recompilation, available in
+// every build of this fork. Upstream gates it on REMIX_DEVELOPMENT, which
+// dxvk_include.h defines only without NDEBUG, so a release build compiled it out
+// and rtx.shader.useLiveEditMode did nothing. Its own define rather than
+// REMIX_DEVELOPMENT: that one also pulls in resource-alias asserts and GPU crash
+// paths, which would change the build being measured.
+#define REMIX_SHADER_LIVE_EDIT
+
 // Note: Define Shader Classes within an unnamed namespace to avoid violating One Definition Rule 
 //  where multiple Shader Classes with same names could be defined across different cpp causing
 //  definition aliasing.
@@ -58,13 +66,13 @@ public: \
 
 #define BINDLESS_ENABLED() static const bool requiresGlobalExtraLayout() { return true; }
 
+// NV-DXVK [ShaderLiveEdit]: built by code, not held in a static: a live patch replaces code but
+// keeps the contents of existing statics, so an edited list would never take effect.
 #define BEGIN_PARAMETER() \
-private: \
-  inline static std::vector<dxvk::DxvkResourceSlot> resourceSlotList = {
-
-#define END_PARAMETER() }; \
 public: \
-  static std::vector<dxvk::DxvkResourceSlot> getResourceSlots() { return resourceSlotList; }
+  static std::vector<dxvk::DxvkResourceSlot> getResourceSlots() { return std::vector<dxvk::DxvkResourceSlot> {
+
+#define END_PARAMETER() }; }
 
 // Slang: RaytracingAccelerationStructure
 // GLSL: accelerationStructureEXT 
@@ -275,12 +283,20 @@ namespace dxvk {
         m_shaderMapLock.unlock();
         return info.m_shader.back();
       } else {
+#ifdef REMIX_SHADER_LIVE_EDIT
+        // A live C++ patch changed what the shader takes.
+        const std::vector<dxvk::DxvkResourceSlot> slots = T::getResourceSlots();
+        if (!hasInterface(pShaderPair->second, slots, T::getPushBufferSize())) {
+          changeInterface(pShaderPair->second, slots, T::getPushBufferSize());
+        }
+#endif
+        Rc<DxvkShader> shader = pShaderPair->second.m_shader.back();
         m_shaderMapLock.unlock();
-        return pShaderPair->second.m_shader.back();
+        return shader;
       }
     }
 
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     // Updates the Shader Manager, should be called every frame.
     void update();
 
@@ -332,7 +348,12 @@ namespace dxvk {
       return shader;
     }
 
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
+    // Whether the shader was created with these inputs and this push constant size.
+    static bool hasInterface(const ShaderInfo& info, const std::vector<dxvk::DxvkResourceSlot>& slots, uint32_t pushBufferSize);
+    // Recreates the shader with new inputs, from the newest SPIR-V on disk. The shader map lock must be held.
+    void changeInterface(ShaderInfo& info, const std::vector<dxvk::DxvkResourceSlot>& slots, uint32_t pushBufferSize);
+
     // Allocates a change notification to watch the shader directory for changes. This function can be called even if
     // the change notification is already allocated and no new allocation will be done. Returns true if the allocation
     // was successful or the change notification was already allocated, false otherwise.
@@ -383,9 +404,15 @@ namespace dxvk {
 
     // Runtime Shader Recompilation State
 
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     bool m_recompileShadersOnLaunch;
     HANDLE m_shaderChangeNotificationObject{ NULL };
+    // A change seen but not yet compiled. Held while a reload is in flight, so a
+    // save made during a compile is not lost.
+    bool m_shaderChangePending{ false };
+    // Latched when the watch could not be set up or re-armed. Cleared by turning
+    // rtx.shader.useLiveEditMode off and on again.
+    bool m_shaderWatchFailed{ false };
 
     // The current phase of the runtime shader recompilation system.
     ShaderReloadPhase m_shaderReloadPhase{ ShaderReloadPhase::Idle };

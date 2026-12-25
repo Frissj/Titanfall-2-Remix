@@ -5,6 +5,7 @@
 #include "com_include.h"
 
 #include "../util_likely.h"
+#include "../util_live_tail.h"
   
 namespace dxvk {
   
@@ -37,6 +38,8 @@ namespace dxvk {
   class ComObject : public Base {
     
   public:
+
+    DXVK_LIVE_TAIL_ALLOCATION
     
     virtual ~ComObject() { }
     

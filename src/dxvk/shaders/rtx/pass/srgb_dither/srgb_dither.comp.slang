@@ -43,11 +43,11 @@ void main(uint2 threadId : SV_DispatchThreadID)
   }
 
   const float3 inputColor = imageLoad(InOutColorBuffer, threadId).xyz;
-  const float3 gammaColor = (cb.performSRGBConversion > 0) ? linearToGamma(inputColor) : inputColor;
+  const float3 gammaColor = linearToGamma(max(inputColor, float3(0.0f)));
 
   // Apply dithering as the last step before output to break up banding artifacts.
-  // Dithering is performed in gamma space (when SRGB conversion is enabled) so the
-  // perceptual error is approximately one 8-bit unorm step.
+  // Dithering is performed in gamma space so the perceptual error is approximately one
+  // 8-bit unorm step, then undone when the target applies the curve itself.
   const float3 ditheredColor = ditherTo8Bit(
     gammaColor,
     threadId,
@@ -56,5 +56,6 @@ void main(uint2 threadId : SV_DispatchThreadID)
     cb.ditherMode == ditherModeSpatialTemporal
   );
 
-  InOutColorBuffer[threadId] = float4(saturate(ditheredColor), 1.0f);
+  const float3 displayColor = saturate(ditheredColor);
+  InOutColorBuffer[threadId] = float4((cb.performSRGBConversion > 0) ? displayColor : gammaToLinear(displayColor), 1.0f);
 }

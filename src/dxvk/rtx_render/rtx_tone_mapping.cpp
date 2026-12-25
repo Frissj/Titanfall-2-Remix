@@ -32,6 +32,7 @@
 #include "rtx_camera.h"
 #include "rtx_scene_manager.h"
 #include "rtx_auto_exposure_plus.h"
+#include "rtx_engine_post_state.h"
 
 #include <rtx_shaders/auto_exposure.h>
 #include <rtx_shaders/auto_exposure_histogram.h>
@@ -89,6 +90,7 @@ namespace dxvk {
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_SOURCE_INPUT)
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_ILLUM_INPUT)
         RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_PSDT_STATE_INPUT)
+        SAMPLER3D(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT)
       END_PARAMETER()
     };
 
@@ -185,6 +187,8 @@ namespace dxvk {
         "AgX at its reference configuration - no look transform, no contrast preset. The canonical\n"
         "controlled path to white, which is the interesting comparison for PSDT's hue trajectory\n"
         "rather than the easy one." },
+      { DxvkToneMapping::TonemapOperator::Titanfall2, "Titanfall 2 (game's own)",
+        "The curve from the game's final post shader." },
     } }
   };
 
@@ -1151,6 +1155,22 @@ namespace dxvk {
     // NV-DXVK [tonemap operators]: select the fork operator (0 = native curve).
     pushArgs.tonemapOperator = static_cast<uint32_t>(tonemapOperator());
 
+    // The game's color correction volume (see EnginePostState).
+    const EnginePostState& enginePost = EnginePostState::get();
+    const Rc<DxvkImageView> engineColorVolume = enginePost.getCcVolume();
+    if (engineColorVolume != nullptr && enginePost.ccActive.load(std::memory_order_relaxed)) {
+      pushArgs.engineColorCorrect = enginePost.ccWeights[0];
+    }
+    {
+      static float s_lastColorCorrect = -1.0f;
+      if (pushArgs.engineColorCorrect != s_lastColorCorrect) {
+        s_lastColorCorrect = pushArgs.engineColorCorrect;
+        Logger::info(str::format("[EngineColorCorrect] weight=", s_lastColorCorrect,
+          " volume=", engineColorVolume != nullptr ? engineColorVolume->imageInfo().extent.width : 0u,
+          " format=", engineColorVolume != nullptr ? uint32_t(engineColorVolume->info().format) : 0u));
+      }
+    }
+
     // NV-DXVK [tonemap operators]: report which operator is live and whether the
     // native ACES finalize can actually take effect. ACES finalize ONLY runs on
     // the native path (operator == None, not in tuning/debug mode); any selected
@@ -1196,6 +1216,9 @@ namespace dxvk {
       ctx->bindResourceSampler(TONEMAPPING_APPLY_PSDT_ILLUM_INPUT, mipSampler);
       ctx->bindResourceView(TONEMAPPING_APPLY_PSDT_STATE_INPUT, m_psdtState.view, nullptr);
     }
+
+    ctx->bindResourceView(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT, engineColorVolume, nullptr);
+    ctx->bindResourceSampler(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT, linearSampler);
 
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, ApplyTonemappingShader::getShader());
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);

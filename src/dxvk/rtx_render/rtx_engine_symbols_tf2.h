@@ -181,19 +181,22 @@ namespace dxvk {
       /* base         */ &kBuildRenderableRenderListsBody,
     };
 
-    // C_BaseAnimating::SetupBones. Uses "SetupBonesOnBaseAnimating" internally
-    // (a profiling/threading scope name), so we walk back from that reference
-    // to the enclosing function entry.
-    inline const SymbolDesc kSetupBones {
-      /* name         */ "client.C_BaseAnimating::SetupBones",
+    // C_BaseAnimating::SetupBones: the one function that fills the bone cache
+    // (this+4472, count at +4496). The literal "SetupBonesOnBaseAnimating" is NOT
+    // in it but in the pass that poses all entities at once by calling it; anchored
+    // there, the hook refused the entry bytes and was never installed on the
+    // shipped build (found 2026-12-24). Frame sizes are wildcarded; one match.
+    inline const SymbolDesc kSetupBonesEntry {
+      /* name         */ "client.C_BaseAnimating::SetupBones.entry",
       /* moduleName   */ "client.dll",
-      /* pattern      */ nullptr,
-      /* anchorString */ "SetupBonesOnBaseAnimating",
-      /* kind         */ SymbolKind::StringEnclosingFunction,
+      /* pattern      */ "44 89 44 24 18 48 89 54 24 10 55 53 56 48 8D AC 24 ?? ?? ?? ??"
+                         " B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 83 B9 ?? ?? ?? ?? FF",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::Function,
       /* addend       */ 0,
       /* dispOffset   */ 0,
       /* instrLength  */ 0,
-      /* searchBefore */ 0x1000,
+      /* searchBefore */ 0,
       /* searchAfter  */ 0,
     };
 
@@ -899,6 +902,130 @@ namespace dxvk {
     inline const SymbolDesc kStudioQueuedDraw {
       "studiorender.QueuedDrawEntry", "studiorender.dll", nullptr, nullptr,
       SymbolKind::Function, 0, 0, 0, 0, 0 };
+
+    // ------------------------------------------------------------------
+    // THE FRAME'S SHARED BONE BLOCK (growBoneBlock, d3d11_rtx.cpp).
+    //
+    // materialsystem_dx11 packs every model's bones for a frame into one buffer of
+    // 8,192, and gives a model that does not fit slot 0: another model's bones.
+    // `limit` is the allocator's compare. The two binds each index a table of views,
+    // one per 16 bones, 512 per buffer, three buffers in rotation; the table and
+    // buffer addresses are decoded from their operands. Offsets into these matches
+    // are named in d3d11_rtx.cpp and lie inside the verified bytes.
+    // ------------------------------------------------------------------
+    inline const SymbolDesc kBoneBlockLimit {
+      "matsys.boneBlock.limit", "materialsystem_dx11.dll",
+      "41 81 F9 00 20 00 00 76 ?? 44 89 0D", nullptr, SymbolKind::CodeSite, 0 };
+    inline const SymbolDesc kBoneBlockUpload {
+      "matsys.boneBlock.upload", "materialsystem_dx11.dll",
+      "49 8B 94 FF ?? ?? ?? ?? 48 89 44 24 20 41 FF 92 80 01 00 00", nullptr, SymbolKind::CodeSite, 0 };
+    inline const SymbolDesc kBoneBlockBindStart {
+      "matsys.boneBlock.bindStart", "materialsystem_dx11.dll",
+      "49 C1 E9 04 B8 AB AA AA AA 49 81 C1 ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ??"
+      " 41 F7 E0 D1 EA 8D 04 52 44 2B C0 41 8B D0 48 C1 E2 09"
+      " 4C 03 CA BA 1E 00 00 00 44 8D 42 E3 4E 8D 0C CE 41 FF 92 C8 00 00 00 44 8B 05 ?? ?? ?? ??"
+      " 40 84 FF 48 8B 7C 24 38 B8 AB AA AA AA 74 03 41 FF C8"
+      " 48 8B 0D ?? ?? ?? ?? 41 F7 E0 48 81 C6 ?? ?? ?? ?? 4C 8B 11 D1 EA 44 0F B7 CB 8D 04 52 49 C1 E9 04"
+      " BA 20 00 00 00 44 2B C0 41 8B C0 44 8D 42 E1 48 C1 E0 09", nullptr, SymbolKind::CodeSite, 0 };
+    inline const SymbolDesc kBoneBlockBindPalette {
+      "matsys.boneBlock.bindPalette", "materialsystem_dx11.dll",
+      "49 C1 E9 04 B8 AB AA AA AA 49 81 C1 ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ??"
+      " 41 F7 E0 D1 EA 8D 04 52 44 2B C0 41 8B D0 48 C1 E2 09"
+      " 4C 03 CA BA 1E 00 00 00 44 8D 42 E3 4E 8D 0C CE 41 FF 92 C8 00 00 00 44 8B 05 ?? ?? ?? ??"
+      " B8 AB AA AA AA 84 DB 74 03 41 FF C8"
+      " 48 8B 0D ?? ?? ?? ?? 41 F7 E0 48 81 C6 ?? ?? ?? ?? 4C 8B 11 D1 EA 44 0F B7 CF 8D 04 52 49 C1 E9 04"
+      " BA 20 00 00 00 44 2B C0 41 8B C0 44 8D 42 E1 48 C1 E0 09", nullptr, SymbolKind::CodeSite, 0 };
+
+    // ------------------------------------------------------------------
+    // THE ENGINE'S CULL BRANCHES, in the order of kCullOffSites (d3d11_rtx.cpp),
+    // which holds the bytes and the reasoning for each. `addend` is the patched
+    // instruction's offset inside the match. The name ends in the address those
+    // notes use; it is a label, not a location.
+    //
+    // 2026-12-24: all of these were hardcoded RVAs from another client.dll, so
+    // every patch failed its byte check and the game had been culling all along.
+    // Same code, moved by +0x1A0 / +0xE0 (client) and +0x500 (engine).
+    //
+    // RESOLVE ALL OF THEM BEFORE PATCHING ANY: some patterns cover a
+    // neighbouring site, which stops matching once that neighbour is patched.
+    // ------------------------------------------------------------------
+    inline const SymbolDesc kCullOffSymbols[] {
+      // frustum
+      { "client.cull.frustumMainCall.1A883D", "client.dll",
+        "EB 26 4D 8B C4 49 8B D5 48 8B CB E8 ?? ?? ?? ??", nullptr, SymbolKind::CodeSite, 11 },
+      { "client.cull.frustumSubView.1A8790", "client.dll",
+        "75 C3 8B CE B8 01 00 00 00 48 D3 E0", nullptr, SymbolKind::CodeSite, 0 },
+      { "client.cull.frustumSimd.1A9DB4", "client.dll",
+        "85 D2 0F 84 ?? ?? ?? ?? 41 8B C8 BA 01 00 00 00", nullptr, SymbolKind::CodeSite, 2 },
+      { "client.cull.frustumScalar.1A9E9B", "client.dll",
+        "75 C3 8B CF B8 01 00 00 00 48 D3 E0", nullptr, SymbolKind::CodeSite, 0 },
+      // distanceFade
+      { "client.cull.fadeReject.1A93B2", "client.dll",
+        "F3 0F 59 7C 24 20 0F 2F FE 0F 83 ?? ?? ?? ?? 41 8B 06", nullptr, SymbolKind::CodeSite, 9 },
+      { "client.cull.fadeBand.1A9419", "client.dll",
+        "76 54 0F 28 C6 41 0F 28 CE F3 0F 5C F7", nullptr, SymbolKind::CodeSite, 0 },
+      { "client.cull.fadeInline.1A972C", "client.dll",
+        "E8 ?? ?? ?? ?? 44 0F 2F E8 F3 0F 11 04 DF 76 10", nullptr, SymbolKind::CodeSite, 14 },
+      // visibilityMask
+      { "client.cull.visMaskC.1A867C", "client.dll",
+        "48 21 41 F8 8B 43 30 48 3B D0 75 E9 EB 2D", nullptr, SymbolKind::CodeSite, 0 },
+      { "client.cull.visMaskMain.1A86AB", "client.dll",
+        "48 21 41 F8 8B 43 30 48 3B D0 75 E9 F6 46 24 01", nullptr, SymbolKind::CodeSite, 0 },
+      // pvs
+      { "client.cull.pvsSeed.1A8470", "client.dll",
+        "0F 1F 40 00 4D 8B 02 4D 85 C0 74 57", nullptr, SymbolKind::CodeSite, 4 },
+      // staticPropFade
+      { "engine.cull.propFadeReject.1B2476", "engine.dll",
+        "0F 2F D8 0F 87 ?? ?? ?? ?? 0F 2F DA 41 0F 28 F2", nullptr, SymbolKind::CodeSite, 3 },
+      { "engine.cull.propFadeBand.1B248B", "engine.dll",
+        "41 0F 28 F2 44 88 B4 24 ?? ?? ?? ?? 76 23 0F 28 CA", nullptr, SymbolKind::CodeSite, 12 },
+      // staticPropFrustum
+      { "engine.cull.propFrustumMain.1B2F41", "engine.dll",
+        "48 D3 E2 48 F7 D2 48 23 C2 49 89 01", nullptr, SymbolKind::CodeSite, 9 },
+      { "engine.cull.propFrustumShadow.1B304B", "engine.dll",
+        "48 21 03 EB B5 48 8B 44 24 68 FF C5", nullptr, SymbolKind::CodeSite, 0 },
+      // worldFrustum: three node tests, then four leaf tests
+      { "client.cull.worldNodeDot.2E8FB0", "client.dll",
+        "A8 02 0F 85 ?? ?? ?? ?? 44 0F 28 25 ?? ?? ?? ?? 44 0F 28 1D ?? ?? ?? ??",
+        nullptr, SymbolKind::CodeSite, 2 },
+      { "client.cull.worldNode4.2E904E", "client.dll",
+        "0F 85 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 08 0F 85 ?? ?? ?? ?? 0F 28 05 ?? ?? ?? ?? "
+        "0F 28 2D ?? ?? ?? ?? 0F 28 15 ?? ?? ?? ?? 41 0F 59 C1 41 0F 59 D2",
+        nullptr, SymbolKind::CodeSite, 0 },
+      { "client.cull.worldNode8.2E90F1", "client.dll",
+        "0F 58 C8 0F 50 C1 85 C0 0F 85 ?? ?? ?? ?? 41 8B C1", nullptr, SymbolKind::CodeSite, 8 },
+      { "client.cull.worldLeafDot.2E9756", "client.dll",
+        "A8 02 0F 85 ?? ?? ?? ?? 41 0F 28 C0 41 0F 28 E9", nullptr, SymbolKind::CodeSite, 2 },
+      { "client.cull.worldLeaf4.2E97D6", "client.dll",
+        "0F 85 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 08 0F 85 ?? ?? ?? ?? 0F 28 05 ?? ?? ?? ?? "
+        "0F 28 2D ?? ?? ?? ?? 0F 28 15 ?? ?? ?? ?? 41 0F 59 C0 41 0F 59 D1",
+        nullptr, SymbolKind::CodeSite, 0 },
+      { "client.cull.worldLeaf8.2E9879", "client.dll",
+        "0F 50 C1 85 C0 0F 85 ?? ?? ?? ?? E9 ?? ?? ?? ?? 45 0F 57 E4", nullptr, SymbolKind::CodeSite, 5 },
+      { "client.cull.worldLeafPortal.2E9C9C", "client.dll",
+        "83 E0 02 75 51 4C 8B 5D 58 49 3B D5", nullptr, SymbolKind::CodeSite, 3 },
+      // worldPortal
+      { "client.cull.worldPortal.2E955C", "client.dll",
+        "48 8D 3D ?? ?? ?? ?? 1B C0 48 8D 1D ?? ?? ?? ?? 83 E0 02 0F 84 ?? ?? ?? ??",
+        nullptr, SymbolKind::CodeSite, 19 },
+      // areaPortal
+      { "client.cull.areaPortal.2EB9CF", "client.dll",
+        "44 23 8C CE ?? ?? ?? ?? 41 3B D2 75 E2 45 85 C9", nullptr, SymbolKind::CodeSite, 13 },
+      // areaClip
+      { "client.cull.areaClip.2EBCDC", "client.dll",
+        "85 C0 0F 84 ?? ?? ?? ?? 0F C2 F5 01 0F 50 C6 85 C0", nullptr, SymbolKind::CodeSite, 2 },
+      // areaDegen
+      { "client.cull.areaDegenEdges.2EC671", "client.dll",
+        "48 83 C1 02 49 3B CA 72 D0 49 83 FB 03", nullptr, SymbolKind::CodeSite, 9 },
+      { "client.cull.areaDegenPlanes.2EC67B", "client.dll",
+        "72 D0 49 83 FB 03 0F 82 ?? ?? ?? ?? 49 83 F9 03", nullptr, SymbolKind::CodeSite, 12 },
+      // areaSkipClip: ten bytes past areaClip, same match
+      { "client.cull.areaSkipClip.2EBCE6", "client.dll",
+        "85 C0 0F 84 ?? ?? ?? ?? 0F C2 F5 01 0F 50 C6 85 C0", nullptr, SymbolKind::CodeSite, 12 },
+      // areaMergeSalvage
+      { "client.cull.areaMerge.2EDDDD", "client.dll",
+        "41 83 FC 03 0F 82 ?? ?? ?? ?? 41 81 FC FF 00 00 00", nullptr, SymbolKind::CodeSite, 4 },
+    };
 
   } // namespace tf2sym
 } // namespace dxvk

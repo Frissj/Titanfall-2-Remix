@@ -23,6 +23,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+
+#include "../dxvk_image.h"
 
 // NV-DXVK [engine-post forward]: shared producer/consumer state for forwarding
 // the host game's final post-process composite (Titanfall2/Source "CBufEnginePost"
@@ -63,6 +66,16 @@ namespace dxvk {
     std::atomic<bool>  ccActive         { false };
     float ccWeights[3]      = { 0.0f, 0.0f, 0.0f }; // c_colorCorrectionVolumeWeights @32
     float fadeToBlack       = 0.0f;  // c_fadeToBlackFactor     @28
+    // ColorCorrectionVolumeTexture0 (t3). Written on the D3D11 thread, read on
+    // the CS thread, so only through these two.
+    void setCcVolume(const Rc<DxvkImageView>& view) {
+      std::lock_guard<std::mutex> lock(m_ccMutex);
+      m_ccVolume = view;
+    }
+    Rc<DxvkImageView> getCcVolume() const {
+      std::lock_guard<std::mutex> lock(m_ccMutex);
+      return m_ccVolume;
+    }
 
     // --- Depth of field (Route B). New CoC-from-RT-depth pass. ---
     std::atomic<bool>  dofActive        { false };
@@ -78,9 +91,26 @@ namespace dxvk {
     std::atomic<uint64_t> writtenFrame  { 0 };
 
     static EnginePostState& get() {
-      static EnginePostState s_state;
+      // Never destroyed: the view it holds must not outlive the device at exit.
+      static EnginePostState& s_state = *new EnginePostState();
       return s_state;
     }
+
+  private:
+    mutable std::mutex m_ccMutex;
+    Rc<DxvkImageView>  m_ccVolume;
+  };
+
+  // The game's heat haze. Written by D3D11Rtx::captureHeatHaze, read by
+  // DxvkPostFx::dispatchHeatHaze. CS thread only, on both sides.
+  struct HeatHaze {
+    Rc<DxvkImageView> uv, tint, depth;   // what the game's haze draws produced, screen sized
+    Rc<DxvkImageView> ramp, white;       // what they sample in place of the picture
+    float zNear        = 0.0f;           // c_zNear
+    float viewportMaxZ = 0.0f;           // c_viewportMaxZ
+    bool  pending      = false;          // drawn since the last time it was applied
+
+    static HeatHaze& get();              // rtx_postFx.cpp
   };
 
 }

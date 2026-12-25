@@ -1195,10 +1195,19 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
     normals[1] = safeNormalize(mul(surface.normalObjectToWorld, normals[1]), triangleNormal);
     normals[2] = safeNormalize(mul(surface.normalObjectToWorld, normals[2]), triangleNormal);
 
+    // NV-DXVK [EngineCutoutNormal]: none of TF2's pixel shaders reads SV_IsFrontFace, so
+    // the engine shades both sides of a leaf with the vertex normal as authored: seen from
+    // below, a leaf lit from above is as bright as from above. Flipping it here turned the
+    // whole underside of a canopy black.
+    const bool keepAuthoredNormal = !surface.isFullyOpaque && surface.isBlendingDisabled;
+
     // Really the only reason to flip this normal is for double-sided geometry.  Do not flip based on view vector!
-    normals[0] *= dot(normals[0], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
-    normals[1] *= dot(normals[1], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
-    normals[2] *= dot(normals[2], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+    if (!keepAuthoredNormal)
+    {
+      normals[0] *= dot(normals[0], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+      normals[1] *= dot(normals[1], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+      normals[2] *= dot(normals[2], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+    }
 
     const vec3 interpolatedNormal = safeNormalize(interpolateHitAttribute(normals, bary), triangleNormal);
 
@@ -1208,7 +1217,7 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
 #endif
 #endif
 
-    const vec3 geometryNormal = getBentNormal(flippedTriangleNormal, interpolatedNormal, ray.direction);
+    const vec3 geometryNormal = keepAuthoredNormal ? interpolatedNormal : getBentNormal(flippedTriangleNormal, interpolatedNormal, ray.direction);
 
     if (cb.shadowTerminatorArgs.enableOffset)
     {
@@ -1226,6 +1235,7 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
     }
 
     surfaceInteraction.geometryNormal = geometryNormal;
+    surfaceInteraction.cutoutFacingNormal = keepAuthoredNormal ? flippedTriangleNormal : vec3(0.0f);
   }
 
   // NV-DXVK [Perf.SICut] rung 3: + vertex normal decode, interpolation, the

@@ -267,6 +267,7 @@ namespace dxvk {
       // the gaps at 1, 2, 4 and 5 stay reserved for the RemixProjGroup fork.
       Reinhard = 9,
       AgX = 10,
+      Titanfall2 = 11, // The game's own curve, from its final post shader.
     };
 
     RTX_OPTION("rtx.tonemap", float, exposureBias, 0.f, "The exposure value to use for the global tonemapper when auto exposure is disabled, or a bias multiplier on top of the auto exposure's calculated exposure value.");
@@ -298,7 +299,7 @@ namespace dxvk {
     // highlight handling — default), 7 = GT7 (Gran Turismo 7, ICtCp chroma-
     // preserving). Set in rtx.conf, e.g. "rtx.tonemap.operator = 7" for GT7.
     RTX_OPTION("rtx.tonemap", TonemapOperator, tonemapOperator, TonemapOperator::Psycho17,
-               "Tonemap operator (set by number in rtx.conf). 0 = None (Remix native dynamic curve), 3 = HableFilmic (Uncharted 2, closest to Titanfall's native look), 6 = Psycho17 (perceptual vision-model, best bright/saturated handling; default), 7 = GT7 (Gran Turismo 7, SDR ICtCp chroma-preserving), 8 = PerceptualTF2 (PSDT - scene-adaptive perceptual display transform; see the rtx.tonemap.psdt.* group), 9 = Reinhard (extended, white point 4.0), 10 = AgX (reference configuration).\n"
+               "Tonemap operator (set by number in rtx.conf). 0 = None (Remix native dynamic curve), 3 = HableFilmic (Uncharted 2, closest to Titanfall's native look), 6 = Psycho17 (perceptual vision-model, best bright/saturated handling; default), 7 = GT7 (Gran Turismo 7, SDR ICtCp chroma-preserving), 8 = PerceptualTF2 (PSDT - scene-adaptive perceptual display transform; see the rtx.tonemap.psdt.* group), 9 = Reinhard (extended, white point 4.0), 10 = AgX (reference configuration), 11 = Titanfall 2 (the curve from the game's own final post shader).\n"
                "9 and 10 exist as scientific controls for PSDT rather than as recommendations: Reinhard has no shoulder and no colour management at all, and AgX is the canonical controlled path to white. Everything PSDT claims is measured against those two and against 6 and 7 in tools/psdt/.");
 
     // =====================================================================

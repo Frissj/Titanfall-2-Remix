@@ -164,7 +164,58 @@ namespace dxvk {
     createLayout();
   }
 
+  // The pipelines rendering has used, for recompileUsedRaytracingPipelines.
+  static dxvk::mutex s_usedPipelinesMutex;
+  static std::unordered_set<DxvkRaytracingPipeline*> s_usedPipelines;
+
+  // Compiles the pipelines in use that contain a replaced shader (old, new) in the background, with the new
+  // one in its place. Without this, rendering compiles them itself and the game stands still meanwhile.
+  void recompileUsedRaytracingPipelines(
+    DxvkPipelineManager& pipelineManager,
+    const std::vector<std::pair<Rc<DxvkShader>, Rc<DxvkShader>>>& replaced) {
+    std::vector<DxvkRaytracingPipelineShaders> toCompile;
+
+    {
+      std::lock_guard<dxvk::mutex> lock(s_usedPipelinesMutex);
+
+      for (const DxvkRaytracingPipeline* pipeline : s_usedPipelines) {
+        // Note: Not a copy of the whole struct, which would bring its cached hash along.
+        DxvkRaytracingPipelineShaders shaders;
+        shaders.groups = pipeline->shaders().groups;
+        shaders.pipelineFlags = pipeline->shaders().pipelineFlags;
+        shaders.debugName = pipeline->shaders().debugName;
+
+        bool isChanged = false;
+
+        for (auto& group : shaders.groups) {
+          for (Rc<DxvkShader>* shader : { &group.generalShader, &group.closestHitShader, &group.anyHitShader, &group.intersectionShader }) {
+            for (const auto& [oldShader, newShader] : replaced) {
+              if (*shader == oldShader) {
+                *shader = newShader;
+                isChanged = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (isChanged) {
+          toCompile.push_back(shaders);
+        }
+      }
+    }
+
+    for (const auto& shaders : toCompile) {
+      pipelineManager.registerRaytracingShaders(shaders);
+    }
+  }
+
   DxvkRaytracingPipeline::~DxvkRaytracingPipeline() {
+    {
+      std::lock_guard<dxvk::mutex> lock(s_usedPipelinesMutex);
+      s_usedPipelines.erase(this);
+    }
+
     if (m_pipeline != VK_NULL_HANDLE) {
       vkDestroyPipeline(m_vkd->device(), m_pipeline, nullptr);
     }
@@ -193,6 +244,11 @@ namespace dxvk {
   }
 
   VkPipeline DxvkRaytracingPipeline::getPipelineHandle() {
+    {
+      std::lock_guard<dxvk::mutex> lock(s_usedPipelinesMutex);
+      s_usedPipelines.insert(this);
+    }
+
     // Shortcut w/o locking
     if (m_isCompiled) {
       return m_pipeline;

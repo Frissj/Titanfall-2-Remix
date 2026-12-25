@@ -100,6 +100,10 @@ if dxvk_is_msvc
   if get_option('buildtype') == 'release'
     add_global_arguments('/Zi', language : 'cpp')
     add_global_arguments('/FS', language : 'cpp')
+    # Live C++ patching: past 32767 sections the ordinary object format holds section
+    # numbers that Live++ misreads, and per-thread variables get a wild address
+    # (rtx_scene_manager.cpp, crash of 2026-12-24).
+    add_global_arguments('/bigobj', language : 'cpp')
     add_global_link_arguments('/DEBUG', language : 'cpp')
     add_global_link_arguments('/OPT:REF', language : 'cpp')
     add_global_link_arguments('/OPT:ICF', language : 'cpp')

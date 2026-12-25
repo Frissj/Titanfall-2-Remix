@@ -188,6 +188,13 @@ struct Surface
     set { data2.w = newValue ? packedFlagSet(data2.w, 1 << 30) : packedFlagUnset(data2.w, 1 << 30); }
   }
 
+  // Drawn by the game's 3D skybox camera, which has a fog of its own. RtSurface::isSkyCamera.
+  property bool isSkyCamera
+  {
+    get { return packedFlagGet(data2.w, 1u << 31); }
+    set { data2.w = newValue ? packedFlagSet(data2.w, 1u << 31) : packedFlagUnset(data2.w, 1u << 31); }
+  }
+
   // Matrices
 
   property mat4x3 prevObjectToWorld
@@ -644,6 +651,9 @@ struct MinimalSurfaceInteraction
 
 struct SurfaceInteraction : MinimalSurfaceInteraction
 {
+  // NV-DXVK [EngineCutoutNormal]: the triangle's own viewer-facing normal, set only when
+  // geometryNormal is an authored one that says nothing about the triangle's plane.
+  vec3 cutoutFacingNormal = 0.f;
 #ifdef GBUFFER_FEATURE_DEBUG_VIEW
 #if GBUFFER_FEATURE_DEBUG_VIEW
   vec3 debugTriangleNormal = 0.f;

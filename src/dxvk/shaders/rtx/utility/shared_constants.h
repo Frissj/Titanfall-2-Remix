@@ -116,6 +116,9 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 // structural classifier, no hash list) via rtx_scene_manager.cpp.
 #define OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE (1 << COMMON_MATERIAL_FLAG_TYPE_OFFSET(11))
 
+// GeometryFlags::isSkyCamera, for passes that cannot include geometry_flags.slangh.
+#define GEOMETRY_FLAGS_SKY_CAMERA (1 << 10)
+
 // NV-DXVK: the metallic/spec slot is bound with an sRGB-format view, so the
 // hardware sampler applied an sRGB->linear decode on the way in.
 //

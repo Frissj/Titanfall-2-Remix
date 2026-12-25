@@ -1,5 +1,7 @@
 #include "d3d11_rtx.h"
 #include <array>
+#include <map>
+#include <set>
 #include <atomic>
 #include <cstdio>
 #include <cstdarg>   // NV-DXVK: perfAppend's va_list, for the clamped log builders
@@ -24,6 +26,7 @@
 // NV-DXVK [Perf.Report]: most frame-thread instruments emit from this file, so
 // most publish() calls live here too.
 #include "../dxvk/rtx_render/rtx_perf_report.h"
+#include "../dxvk/rtx_render/rtx_live_state.h"
 #include "../dxbc/dxbc_util.h"
 #include "../dxbc/dxbc_common.h"
 // NV-DXVK [SubViewSkyTexDump]: AssetExporter::dumpImageToFile is called
@@ -1289,6 +1292,7 @@ namespace dxvk { namespace tf2 {
   extern std::atomic<uint32_t> g_dropAreaN;
   extern std::atomic<uint32_t> g_dropAreas[48];
   extern std::atomic<uint32_t> g_cullOffAbMode;
+  extern std::atomic<bool> g_engineCullingOff;
   extern std::atomic<float> g_pilotEyeX;
   extern std::atomic<float> g_pilotEyeY;
   extern std::atomic<float> g_pilotEyeZ;
@@ -1371,6 +1375,10 @@ namespace dxvk { namespace tf2 {
 #include "../dxvk/rtx_render/rtx_light_manager.h"
 #include "../dxvk/rtx_render/rtx_bloom.h"
 #include "../dxvk/rtx_render/rtx_engine_post_state.h"
+#include "../dxvk/rtx_render/rtx_game_particles.h"
+#include "../dxvk/rtx_render/rtx_engine_fog.h"
+#include "../dxvk/rtx_render/rtx_engine_bloom.h"
+#include "../dxvk/rtx_render/rtx_uv_distortion.h"
 #include "../dxvk/rtx_render/rtx_matrix_helpers.h"
 
 #include <cstring>
@@ -2439,7 +2447,9 @@ namespace dxvk {
     // hitting could ride one region result indefinitely. Now nothing survives
     // a frame boundary.
     struct VqRegion { uintptr_t start, end; };
-    static constexpr size_t kVqWays = 8;
+    // 32, was 8: a syscall costs ~74 us here (measured 2026-12-19, the walk is
+    // over the whole region) against ~1 ns per way compared.
+    static constexpr size_t kVqWays = 32;
     static thread_local VqRegion t_regions[kVqWays] {};
     static thread_local size_t   t_nextWay = 0;
     static thread_local uint32_t t_vqEpoch = UINT32_MAX;
@@ -2455,6 +2465,9 @@ namespace dxvk {
     if (n > std::numeric_limits<uintptr_t>::max() - addr)
       return false;
     const uintptr_t spanEnd = addr + n;
+    // Outside x64 user space nothing is ever readable: no syscall needed.
+    if (addr < 0x10000ull || spanEnd > 0x7FFFFFFF0000ull)
+      return false;
 
     const uint32_t vqEpochNow = vqprobe::g_vqEpoch.load(std::memory_order_relaxed);
     if (vqEpochNow != t_vqEpoch) {
@@ -2726,6 +2739,19 @@ namespace dxvk {
   // pattern the other engine hooks here already use.
   // ============================================================
   std::atomic<uint32_t> g_remixFrameId { 0 };   // published from EndFrame
+
+  // The instanced character draws add COLOR1.y to every bone index: where this
+  // character's bones start in the shared buffer. Read it as the draw is issued.
+  // The game reuses that vertex buffer within the frame, so the value is another
+  // draw's by the time Remix skins, and DxvkBuffer::mapPtr lags behind the game
+  // (the CS thread moves it), which is why an earlier read of it returned garbage.
+  static bool readBoneBase(ID3D11DeviceContext* ctx, D3D11Buffer* buf, size_t at, uint32_t& base) {
+    const DxvkBufferSliceHandle live = buf->GetMappedSlice();
+    if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || live.mapPtr == nullptr || at + 2u > live.length)
+      return false;
+    base = *reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(live.mapPtr) + at);
+    return true;
+  }
 
   // ============================================================
   // NV-DXVK [Join] -- SLICE A OF THE ENUMERATION-DRIVEN RESIDENT SCENE.
@@ -5575,6 +5601,14 @@ namespace dxvk {
                               uint64_t a6, int16_t a7, uint64_t a8, uint32_t a9, int a10, char a11) {
     const uint64_t ret = g_de10Orig
       ? g_de10Orig(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) : 0;
+    // GATED BEFORE THE GATHER. Everything below feeds the [De10] line and the
+    // diag-only [SkinAABB] name, and tagDenied() is false in diag mode, so it
+    // covers both readers. With the tag denied the name scan still probed 16
+    // candidate pointers per model, mostly garbage that no region cache can
+    // serve: 8.6 ms/frame of VirtualQuery on the game thread (2026-12-19).
+    static const bool kDe10Denied = Logger::tagDenied("[De10]");
+    if (kDe10Denied)
+      return ret;
     // identity = a1[3] (body/mesh data ptr); meshCount = *(a1[3]+236); drawn = ret.
     uintptr_t body = 0; int meshCount = -1;
     if (a1 != 0 && studioMemReadable(reinterpret_cast<const uint8_t*>(a1) + 24, 8)) {
@@ -5769,8 +5803,10 @@ namespace dxvk {
     // f=699, before the freeze. The cap check now sits directly on the
     // [SetupBoneMask] block instead so the event tracker keeps running.
 
+    // Everything below only logs, on the game's animation threads: it took the
+    // training level from 74 to 180 ms a frame (2026-12-24).
     const uint8_t* self = reinterpret_cast<const uint8_t*>(thisptr);
-    if (thisptr == 0)
+    if (!kDiagLogs || thisptr == 0)
       return ret;
 
     // Computed bone array (matrix3x4, 48B/bone) at *(this+4472).
@@ -6064,10 +6100,7 @@ namespace dxvk {
     if (cl == nullptr)
       return false;                                  // retry until client.dll is loaded
 
-    // C_BaseAnimating::SetupBones, located through the "SetupBonesOnBaseAnimating"
-    // literal it uses internally rather than by RVA. The old 0xFE780 reads
-    // `2B E0 83 ..` -- mid-instruction -- on the shipped build.
-    const uintptr_t fn = EngineSymbols::resolve(tf2sym::kSetupBones);
+    const uintptr_t fn = EngineSymbols::resolve(tf2sym::kSetupBonesEntry);
     if (fn == 0)
       return true;                                   // disabled, logged once
 
@@ -8311,7 +8344,9 @@ namespace dxvk {
     static_cast<uint32_t>(sizeof(kCullOffSites) / sizeof(kCullOffSites[0]));
 
   static bool    g_cullOffApplied[kCullOffSiteCount] = {};
-  static bool    g_cullOffRejected[kCullOffSiteCount] = {};   // byte mismatch; never retry
+  static bool    g_cullOffFailed[kCullOffSiteCount] = {};   // not found or byte mismatch; never retry
+  static_assert(std::size(tf2sym::kCullOffSymbols) == kCullOffSiteCount,
+                "kCullOffSymbols must match kCullOffSites row for row");
 
   // Write `src` over the site. Caller has already decided direction; this only
   // does the verify + VirtualProtect + FlushInstructionCache dance.
@@ -9028,6 +9063,129 @@ namespace dxvk {
 
   // Called once per frame from EndFrame. Reconciles the live patch state with the
   // options, so any flag can be flipped at runtime and the engine code follows.
+  // THE FRAME'S SHARED BONE BLOCK, MADE BIGGER.
+  //
+  // The engine packs every model's bones for a frame into one 8,192-bone buffer and
+  // gives a model that does not fit slot 0, i.e. some other model's bones. With
+  // engine culling that never happens. With it off the training room asks for
+  // 10,528, so the player's body, arms and gun, drawn last, were posed with
+  // Lastimosa's skeleton. Give the engine a 32,768-bone buffer instead: the same
+  // objects it creates itself, put in its own tables, plus a longer view table for
+  // the two places that index it. A start slot is a uint16, so 65,535 is the ceiling.
+  static constexpr uint32_t kBoneBlockOld   = 8192u;
+  static constexpr uint32_t kBoneBlockBones = 32768u;
+  static constexpr uint32_t kBoneBlockBytes = kBoneBlockBones * 48u;
+
+  // True while the engine is using the bigger block. Called every frame from EndFrame,
+  // the thread the engine binds and uploads on; past the first time it is one compare,
+  // which also catches the engine re-creating its own buffers.
+  static bool growBoneBlock(ID3D11DeviceContext* ctx) {
+    constexpr uint32_t kViews    = kBoneBlockBones / 16u;   // per buffer, was 512
+    constexpr uint32_t kOldViews = kBoneBlockOld / 16u;
+    static ID3D11Buffer**             s_bufs   = nullptr;   // the engine's three buffers
+    static ID3D11ShaderResourceView** s_oldTab = nullptr;   // the engine's view table
+    static ID3D11ShaderResourceView** s_newTab = nullptr;
+    static ID3D11Buffer*              s_mine   = nullptr;
+    static bool                       s_failed = false;
+    if (s_failed) return false;
+    if (s_mine != nullptr && (s_bufs[0] == s_mine || s_bufs[0] == nullptr)) return true;
+
+    static uintptr_t s_limit = 0, s_bind[2] = {};
+    // Offsets into the two bind matches: view index, view shift, table address, shift.
+    static constexpr uint32_t kIndex = 12u, kShift1 = 40u;
+    static constexpr uint32_t kTable[2] = { 102u, 96u }, kShift2[2] = { 140u, 134u };
+    auto fail = [](const char* why) {
+      s_failed = true;
+      Logger::warn(str::format("[BoneBlock] ", why, " -- the engine keeps its 8192-bone block"));
+      return false;
+    };
+    auto i32 = [](uintptr_t at) { int32_t v; std::memcpy(&v, reinterpret_cast<const void*>(at), 4); return v; };
+    if (s_bufs == nullptr) {
+      EngineSymbols::ModuleView view;
+      if (!EngineSymbols::queryModule("materialsystem_dx11.dll", view)) return false;   // retry next frame
+      s_limit   = EngineSymbols::resolve(tf2sym::kBoneBlockLimit);
+      s_bind[0] = EngineSymbols::resolve(tf2sym::kBoneBlockBindStart);
+      s_bind[1] = EngineSymbols::resolve(tf2sym::kBoneBlockBindPalette);
+      const uintptr_t upload = EngineSymbols::resolve(tf2sym::kBoneBlockUpload);
+      if (!s_limit || !s_bind[0] || !s_bind[1] || !upload) return fail("engine code not found");
+      // Both binds hold the globals' base in rsi, and name the table twice each.
+      const uintptr_t base = s_bind[0] + 23u + i32(s_bind[0] + 19u);
+      const uintptr_t tab  = base + i32(s_bind[0] + kTable[0]);
+      if (base != s_bind[1] + 23u + i32(s_bind[1] + 19u) || tab != base + i32(s_bind[1] + kTable[1])
+          || tab != base + intptr_t(i32(s_bind[0] + kIndex)) * 8 || tab != base + intptr_t(i32(s_bind[1] + kIndex)) * 8
+          || (base & 7u) != 0 || !studioMemReadable(reinterpret_cast<void*>(tab), kOldViews * 3u * 8u)
+          || !studioMemReadable(reinterpret_cast<void*>(base + i32(upload + 4u)), 24u))
+        return fail("tables do not agree");
+      s_bufs   = reinterpret_cast<ID3D11Buffer**>(base + i32(upload + 4u));
+      s_oldTab = reinterpret_cast<ID3D11ShaderResourceView**>(tab);
+    }
+    if (!s_bufs[0] || !s_bufs[1] || !s_bufs[2]) return false;                           // not created yet
+
+    D3D11_BUFFER_DESC desc = {};
+    s_bufs[0]->GetDesc(&desc);
+    if (desc.ByteWidth != kBoneBlockOld * 48u || desc.StructureByteStride != 48u) return fail("unexpected buffer");
+    desc.ByteWidth = kBoneBlockBytes;
+    Com<ID3D11Device> dev;
+    ctx->GetDevice(&dev);
+    Com<ID3D11Buffer> bufs[3];
+    std::vector<Com<ID3D11ShaderResourceView>> views(kViews * 3u);
+    for (uint32_t b = 0; b < 3u; ++b) {
+      if (FAILED(dev->CreateBuffer(&desc, nullptr, &bufs[b]))) return fail("buffer not created");
+      for (uint32_t v = 0; v < kViews; ++v) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};                                         // as the engine makes them
+        sd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.FirstElement = v * 16u;
+        sd.Buffer.NumElements  = kBoneBlockBones - v * 16u;
+        if (FAILED(dev->CreateShaderResourceView(bufs[b].ptr(), &sd, &views[b * kViews + v]))) return fail("view not created");
+      }
+    }
+
+    if (s_newTab == nullptr) {
+      // The binds reach the table by a 32-bit distance, so it has to sit near the module.
+      const uintptr_t base = s_bind[0] + 23u + i32(s_bind[0] + 19u);
+      void* mem = nullptr;
+      for (intptr_t step = 0x10000; step <= 0x40000000 && mem == nullptr; step += 0x10000)
+        for (int dir = 0; dir < 2 && mem == nullptr; ++dir)
+          mem = VirtualAlloc(reinterpret_cast<void*>(dir == 0 ? base - step : base + step), kViews * 3u * 8u,
+                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+      const intptr_t dist = reinterpret_cast<intptr_t>(mem) - intptr_t(base);
+      if (mem == nullptr || dist < -0x7FFF0000ll || dist > 0x7FFF0000ll) return fail("no memory near the module");
+      s_newTab = static_cast<ID3D11ShaderResourceView**>(mem);
+    }
+    // The old objects are left alone, not released: Remix looks views up by address, so
+    // a reused address would find the old answer. ponytail: 1.2 MB once per device.
+    for (uint32_t i = 0; i < kViews * 3u; ++i) s_newTab[i] = views[i].ref();
+    for (uint32_t b = 0; b < 3u; ++b) {
+      s_bufs[b] = bufs[b].ref();
+      for (uint32_t v = 0; v < kOldViews; ++v) s_oldTab[b * kOldViews + v] = views[b * kViews + v].ref();
+    }
+    s_mine = s_bufs[0];
+
+    static bool s_patched = false;
+    if (!s_patched) {
+      const uintptr_t base = s_bind[0] + 23u + i32(s_bind[0] + 19u);
+      const int32_t dist  = int32_t(reinterpret_cast<intptr_t>(s_newTab) - intptr_t(base));
+      const int32_t index = dist / 8;
+      const uint8_t shiftOld = 9u, shiftNew = 11u;
+      static_assert(kViews == 1u << 11);
+      auto put = [](uintptr_t at, const void* now, uint32_t len) {
+        uint8_t was[4]; std::memcpy(was, reinterpret_cast<const void*>(at), len);
+        return cullOffWrite(at, was, static_cast<const uint8_t*>(now), len);
+      };
+      bool ok = *reinterpret_cast<const uint8_t*>(s_bind[0] + kShift1) == shiftOld;
+      for (uint32_t i = 0; i < 2u; ++i)
+        ok = ok && put(s_bind[i] + kIndex, &index, 4u) && put(s_bind[i] + kShift1, &shiftNew, 1u)
+                && put(s_bind[i] + kTable[i], &dist, 4u) && put(s_bind[i] + kShift2[i], &shiftNew, 1u);
+      // The limit goes last: until then no start slot is past the old table's end.
+      s_patched = ok && put(s_limit + 3u, &kBoneBlockBones, 4u);
+      if (!s_patched) return fail("engine code not writable");
+    }
+    Logger::warn(str::format("[BoneBlock] the engine's bone block now holds ", kBoneBlockBones, " bones"));
+    return true;
+  }
+
+  static void nativePropGatherInstall(uintptr_t site);
+
   static void cullOffUpdate() {
     // [GapSampler] lazy start — one detached thread for the process lifetime,
     // created the first time the option reads true so a False conf costs
@@ -9072,13 +9230,20 @@ namespace dxvk {
     if (!master && !s_anyApplied && !g_cullOffRLodForced)
       return;
 
-    // Resolved fresh every frame, never cached — see CullOffModule. A site whose
-    // module is not loaded yet is simply skipped and retried next frame.
-    uintptr_t modBase[kCullOffModCount] = {};
-    for (uint32_t m = 0; m < static_cast<uint32_t>(kCullOffModCount); ++m)
-      modBase[m] = reinterpret_cast<uintptr_t>(GetModuleHandleA(kCullOffModuleNames[m]));
-    if (modBase[kCullOffModClient] == 0 && modBase[kCullOffModEngine] == 0)
-      return;                                    // nothing loaded yet; retry next frame
+    // Every site is found before any is patched, because some signatures cover a
+    // neighbouring site -- see tf2sym::kCullOffSymbols. An address of 0 means the
+    // resolver found no unique match, and that site stays off.
+    static uintptr_t s_siteAddr[kCullOffSiteCount] = {};
+    static bool      s_sitesResolved = false;
+    if (!s_sitesResolved) {
+      EngineSymbols::ModuleView view;
+      for (const char* name : kCullOffModuleNames)
+        if (!EngineSymbols::queryModule(name, view))
+          return;                                // not loaded yet; retry next frame
+      for (uint32_t i = 0; i < kCullOffSiteCount; ++i)
+        s_siteAddr[i] = EngineSymbols::resolve(tf2sym::kCullOffSymbols[i]);
+      s_sitesResolved = true;
+    }
 
     bool want[kCullOffGroupCount] = {};
     want[kCullOffFrustum]        = master && RtxOptions::CullOff::frustum();
@@ -9122,13 +9287,16 @@ namespace dxvk {
 
     for (uint32_t i = 0; i < kCullOffSiteCount; ++i) {
       const CullOffSite& s = kCullOffSites[i];
+      if (s.group == kCullOffStaticPropFade)   // both of its sites are in the engine's prop gather
+        nativePropGatherInstall(s_siteAddr[i]);
       const bool desired = want[s.group];
-      if (desired == g_cullOffApplied[i] || g_cullOffRejected[i])
+      if (desired == g_cullOffApplied[i] || g_cullOffFailed[i])
         continue;
-      const uintptr_t base = modBase[s.mod];
-      if (base == 0)
-        continue;                                // module not loaded yet
-      const uintptr_t addr = base + s.rva;
+      const uintptr_t addr = s_siteAddr[i];
+      if (addr == 0) {
+        g_cullOffFailed[i] = true;               // the resolver already said why
+        continue;
+      }
       const uint8_t* expect = desired ? s.orig  : s.patch;
       const uint8_t* write  = desired ? s.patch : s.orig;
       if (cullOffWrite(addr, expect, write, s.len)) {
@@ -9136,17 +9304,28 @@ namespace dxvk {
         if (desired)
           s_anyApplied = true;
         Logger::warn(str::format("[CullOff] ", (desired ? "ON  " : "OFF "),
-          kCullOffModuleNames[s.mod], "+0x", std::hex, s.rva,
-          " @0x", addr, std::dec, "  ", s.what));
+          tf2sym::kCullOffSymbols[i].name,
+          " @0x", std::hex, addr, std::dec, "  ", s.what));
       } else if (desired) {
         // Only a failed APPLY is fatal to the site — a failed restore is retried
         // next frame (the page may have been momentarily unreadable).
-        g_cullOffRejected[i] = true;
-        Logger::warn(str::format("[CullOff] byte mismatch in ", kCullOffModuleNames[s.mod],
-          " at +0x", std::hex, s.rva, " (@0x", addr, std::dec, ") (", s.what,
+        g_cullOffFailed[i] = true;
+        Logger::warn(str::format("[CullOff] byte mismatch at ", tf2sym::kCullOffSymbols[i].name,
+          " (@0x", std::hex, addr, std::dec, ") (", s.what,
           ") — site disabled for this run"));
       }
     }
+
+    // With every wanted cull off, a draw that does not arrive means the object is
+    // gone, so nothing may keep it: see g_engineCullingOff. One site missing and
+    // the old keep rules stay in force.
+    bool allOff = want[kCullOffFrustum] && want[kCullOffStaticPropFrustum]
+               && want[kCullOffWorldFrustum];
+    for (uint32_t i = 0; i < kCullOffSiteCount; ++i)
+      allOff = allOff && (g_cullOffApplied[i] || !want[kCullOffSites[i].group]);
+    if (dxvk::tf2::g_engineCullingOff.exchange(allOff, std::memory_order_relaxed) != allOff)
+      Logger::warn(str::format("[CullOff] engine culling ", allOff ? "OFF" : "ON",
+        " -- undrawn objects are ", allOff ? "removed" : "kept"));
 
     // Recompute from the real state so that turning everything back off also
     // turns the fast path back on (otherwise one enable/disable cycle would
@@ -12425,9 +12604,9 @@ namespace dxvk {
     if (siteA == 0 || siteC == 0)
       return true;                                 // disabled, logged once
     const uintptr_t wordA     = siteA - 2;         // the aligned word we store
-    const uintptr_t resumeA   = siteA + 8;         // after the mov we relocate
+    const uintptr_t resumeA   = siteA + 3;         // the instruction after the call
     const uintptr_t wordC     = siteC - 1;
-    const uintptr_t resumeC   = siteC + 7;         // after the test we relocate
+    const uintptr_t resumeC   = siteC + 4;         // the instruction after the call
 
     // VERIFY BEFORE WRITING. These reach past the patch to cover every
     // instruction the islands replay, so a mismatch cannot leave us replaying
@@ -12452,6 +12631,26 @@ namespace dxvk {
     }
     if ((wordA & 7u) != 0u || (wordC & 7u) != 0u) {
       Logger::warn("[Join] draw patch words are not 8-byte aligned; nothing patched");
+      return true;
+    }
+
+    // THE PATCH MUST STAY INSIDE THE CALL. In both functions the "do not draw"
+    // branch (`test al, al ; je`) targets the instruction right AFTER the call,
+    // and the calls are 3 and 4 bytes. A 5-byte jump here ran over that target,
+    // so the first object the gate refused executed the jump's displacement
+    // (2026-12-23 22:50, privileged instruction at siteA+3). So: a 2-byte jump
+    // over the call, to a 5-byte jump in the padding behind a nearby `ret`.
+    const auto findPad = [](uintptr_t site) -> uint8_t* {
+      const auto* b = reinterpret_cast<const uint8_t*>(site);
+      for (int i = 4; i <= 2 + 127; ++i)
+        if (b[i - 1] == 0xC3 && std::all_of(b + i, b + i + 5, [](uint8_t c) { return c == 0xCC; }))
+          return const_cast<uint8_t*>(b + i);
+      return nullptr;
+    };
+    uint8_t* const padA = findPad(siteA);
+    uint8_t* const padC = findPad(siteC);
+    if (padA == nullptr || padC == nullptr || padA == padC) {
+      Logger::warn("[Join] no padding within reach of a draw site; nothing patched");
       return true;
     }
 
@@ -12505,15 +12704,12 @@ namespace dxvk {
     emit({0xFF, 0xD0});                         // call rax
     emit({0x48, 0x8B, 0x44, 0x24, 0x20});       // mov  rax, [rsp+20h]
     emit({0x48, 0x83, 0xC4, 0x30});             // add  rsp, 30h
-    emit({0x48, 0x8B, 0x5C, 0x24, 0x40});       // mov  rbx, [rsp+40h]    relocated
     jmpTo(resumeA);
 
     // ---- site C. Same shape, but the call goes through r10 and rax is dead
     // afterwards -- the two paths out of the branch below either ignore it or
     // overwrite it -- so no return value has to be carried across the leave
-    // call. `test sil, sil` is replayed last because 0x36EA00 is a `je` that
-    // reads the flags it sets, and rsi is non-volatile so the C call preserves
-    // the value being tested.
+    // call.
     uint8_t* const islandC = p;
     emit({0x48, 0x83, 0xEC, 0x50});             // sub  rsp, 50h
     emit({0x48, 0x89, 0x4C, 0x24, 0x20});       // mov  [rsp+20h], rcx    renderable
@@ -12532,7 +12728,6 @@ namespace dxvk {
     emit({0x41, 0xFF, 0x52, 0x48});             // call [r10+48h]         THE DRAW
     emit({0x48, 0xB8}); imm64(reinterpret_cast<uint64_t>(&joinDrawLeave));
     emit({0xFF, 0xD0});                         // call rax
-    emit({0x40, 0x84, 0xF6});                   // test sil, sil          relocated
     jmpTo(resumeC);
 
     FlushInstructionCache(GetCurrentProcess(), island, 512);
@@ -12549,24 +12744,24 @@ namespace dxvk {
       return true;
     };
 
-    // Site A: bytes 0..1 are the tail of `mov rcx, rdi` and must survive; the
-    // jump takes 2..6; byte 7 is the middle of the mov we relocated and is now
-    // unreachable.
-    uint8_t wa[8];
-    std::memcpy(wa, reinterpret_cast<const void*>(wordA), sizeof(wa));
-    const int32_t relA = static_cast<int32_t>(
-      reinterpret_cast<intptr_t>(islandA) - static_cast<intptr_t>(siteA + 5));
-    wa[2] = 0xE9; std::memcpy(wa + 3, &relA, 4); wa[7] = 0xCC;
-    const bool okA = patchWord(wordA, wa);
-
-    // Site C: byte 0 is the tail of `mov rcx, rbx`; the jump takes 1..5; bytes
-    // 6..7 are the tail of the test we relocated.
-    uint8_t wc[8];
-    std::memcpy(wc, reinterpret_cast<const void*>(wordC), sizeof(wc));
-    const int32_t relC = static_cast<int32_t>(
-      reinterpret_cast<intptr_t>(islandC) - static_cast<intptr_t>(siteC + 5));
-    wc[1] = 0xE9; std::memcpy(wc + 2, &relC, 4); wc[6] = 0xCC; wc[7] = 0xCC;
-    const bool okC = patchWord(wordC, wc);
+    // Padding first: nothing reaches it until the call word below is swapped.
+    const auto patchSite = [&patchWord](uintptr_t word, uintptr_t site, size_t callLen, uint8_t* pad, const uint8_t* target) -> bool {
+      DWORD oldProt = 0;
+      if (!VirtualProtect(pad, 5, PAGE_EXECUTE_READWRITE, &oldProt))
+        return false;
+      const int32_t rel = static_cast<int32_t>(target - (pad + 5));
+      pad[0] = 0xE9; std::memcpy(pad + 1, &rel, 4);
+      DWORD tmp = 0; VirtualProtect(pad, 5, oldProt, &tmp);
+      FlushInstructionCache(GetCurrentProcess(), pad, 5);
+      uint8_t w[8];
+      std::memcpy(w, reinterpret_cast<const void*>(word), sizeof(w));
+      uint8_t* const call = w + (site - word);
+      std::memset(call, 0xCC, callLen);
+      call[0] = 0xEB; call[1] = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(pad) - (site + 2));
+      return patchWord(word, w);
+    };
+    const bool okA = patchSite(wordA, siteA, 3, padA, islandA);
+    const bool okC = patchSite(wordC, siteC, 4, padC, islandC);
 
     Logger::warn(str::format(
       "[Join] draw span installed: A=", (okA ? 1 : 0), " C=", (okC ? 1 : 0),
@@ -13415,7 +13610,8 @@ namespace dxvk {
   // the declarations for why these two and not m_lastGoodTransforms.
   std::atomic<bool> D3D11Rtx::m_foundRealProjThisFrame { false };
   std::atomic<bool> D3D11Rtx::m_hasEverFoundProj       { false };
-  DrawCallTransforms D3D11Rtx::m_lastGoodTransforms = {};
+  static livestate::LiveStaticBlock<DrawCallTransforms> s_lastGoodTransforms;
+  DrawCallTransforms& D3D11Rtx::m_lastGoodTransforms = s_lastGoodTransforms.get();
   std::mutex D3D11Rtx::m_lastGoodTransformsMutex;
 
   D3D11Rtx::D3D11Rtx(D3D11DeviceContext* pContext)
@@ -13444,7 +13640,8 @@ namespace dxvk {
     // meaningful, and it must stay false until something has actually written
     // bones. Growing size() here would make the mirror look populated to the
     // `!m_fullBoneCache.empty()` guards.
-    m_fullBoneCache.reserve(::dxvk::tf2::kBoneMirrorBytes);
+    // Room for the bigger block growBoneBlock gives the engine.
+    m_fullBoneCache.reserve(kBoneBlockBytes);
   }
 
   Rc<DxvkSampler> D3D11Rtx::getDefaultSampler() const {
@@ -13513,6 +13710,12 @@ namespace dxvk {
     // d3d11.dll's matrix-extraction code already produces. processCameraData handles None as
     // the general case (the View/World cases are just compatibility hints).
     //   RtxOptions::fusedWorldViewModeObject().setDeferred(FusedWorldViewMode::View, defaults);
+
+    // The engine's world is Z-up, always. This used to be guessed from the view
+    // matrices, and the guess settled on Y-up: sampleAtmosphereSunLight then left
+    // the sun direction unswizzled, 14 degrees above the horizon and turned into
+    // the terrain, so the sun lit nothing.
+    RtxOptions::zUpObject().setDeferred(true, defaults);
 
     // Anti-culling: D3D11 engines aggressively frustum-cull objects before
     // issuing draw calls.  Without anti-culling, off-screen objects vanish
@@ -13788,7 +13991,7 @@ namespace dxvk {
         || ::dxvk::tf2::g_boneCacheMirror.size() != ::dxvk::tf2::kBoneMirrorBytes) {
       return;
     }
-    if (m_fullBoneCache.size() != ::dxvk::tf2::kBoneMirrorBytes) {
+    if (m_fullBoneCache.size() < ::dxvk::tf2::kBoneMirrorBytes) {
       m_fullBoneCache.resize(::dxvk::tf2::kBoneMirrorBytes, 0);
     }
 
@@ -14613,13 +14816,31 @@ namespace dxvk {
   static thread_local uint64_t s_perfSrvCacheMisses = 0;
   static thread_local uint64_t s_perfSrvCacheEvicts = 0;
 
+  // USE THIS, NOT `static thread_local`, INSIDE A LAMBDA. MSVC names a lambda by
+  // a hash that changes when the file is edited, so a live patch sees its
+  // thread_locals as new ones, which Live++ cannot add: the first patched draw
+  // read 0x994f0 into a 0x28360-byte TLS block and crashed (2026-12-23). A
+  // second variable of the same T needs its own Id.
+  template<int Id, typename T>
+  static T& lambdaTls() {
+    static thread_local T value {};
+    return value;
+  }
+
+  template<size_t NumRoles>
+  struct PsRoleSlotsT {   // a lambda-local type would put the hash back in the name
+    std::array<uint32_t, NumRoles> slots;
+    std::vector<uint32_t> samplerSlots;
+    std::vector<uint32_t> preferredSamplerSlots;
+  };
+
   // [Perf.FillMatCache] FillMaterialData per-PS roleâ†’slot cache stats. See
   // the sPsRoleSlotCache near the cache lookup inside FillMaterialData. Stats
   // are reset per [Perf.SubmitDraw] window alongside [Perf.SrvCache].
   static thread_local uint64_t s_perfFillMatCacheHits   = 0;
   static thread_local uint64_t s_perfFillMatCacheMisses = 0;
   static SrvProbe probeSrvCached(ID3D11ShaderResourceView* srv) {
-    static thread_local std::unordered_map<ID3D11ShaderResourceView*, SrvProbe> sCache;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<ID3D11ShaderResourceView*, SrvProbe>> sCache;
     if (srv == nullptr) return SrvProbe{};
     auto it = sCache.find(srv);
     if (it != sCache.end()) {
@@ -17412,7 +17633,64 @@ namespace dxvk {
     return p;
   }
 
+  // Whether the draw's first render target is this image.
+  static bool drawsInto(const D3D11ContextState& st, const Rc<DxvkImage>& image) {
+    const auto* rtv = st.om.renderTargetViews[0].ptr();
+    return rtv != nullptr && rtv->GetImageView() != nullptr && rtv->GetImageView()->image() == image;
+  }
+
+  // Whether a value locked for this map still holds. The 3D skybox's scale and
+  // anchor are constants of a map, not of the session: a new map contradicts them
+  // in every capture, and after `frames` of those in a row the lock is given up.
+  static bool staysLocked(bool locked, uint32_t& agreeing, bool agrees, uint32_t frames) {
+    if (!locked)
+      return false;
+    agreeing = agrees ? frames : agreeing - 1u;
+    return agreeing != 0u;
+  }
+
+  // Whether this draw paints the sky, read from the live state at the draw itself.
+  // The same test SetSkyCategoryFromCb2 tags with: no depth write, a cube texture,
+  // and no per-model transform. (Instanced models never come through DrawIndexed.)
+  // An array of cubes is the level's reflection probes, which every lit decal reads.
+  static bool paintsSky(const D3D11ContextState& st, const D3D11CommonShader* vs) {
+    if (vs == nullptr || st.om.dsState == nullptr || vs->ReadsCBField("CBufModelInstance", "c_modelInst"))
+      return false;
+    D3D11_DEPTH_STENCIL_DESC ds = {};
+    st.om.dsState->GetDesc(&ds);
+    if (ds.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO)
+      return false;
+    for (const auto& view : st.ps.shaderResources.views) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+      if (view != nullptr)
+        view->GetDesc(&desc);
+      if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE)
+        return true;
+    }
+    return false;
+  }
+
+  // Whether this draw is the 3D skybox's dome, by the verdict the classifier
+  // reached for its vertex shader.
+  static bool isSkyDome(XXH64_hash_t vsHash) {
+    if ((g_vanishDiagCapturedA3 & 0x10u) == 0u)
+      return false;
+    std::lock_guard<std::mutex> lock(g_subViewSkyboxByVsMu);
+    const auto it = g_subViewSkyboxByVs.find(vsHash);
+    return it != g_subViewSkyboxByVs.end() && it->second;
+  }
+
+  static void additiveDrawProbe(const D3D11ContextState& st);
+  static void captureEngineFog(const D3D11ContextState& st, uint32_t frame, const RtCamera& camera);
+  static void captureSkyFog(const D3D11ContextState& st);
+  static void blendDrawProbe(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool ui);
+  static std::vector<std::pair<std::string, Rc<DxvkImage>>> nativePostInputs(const D3D11ContextState& st, bool native);
+
   bool D3D11Rtx::OnDraw(UINT vertexCount, UINT startVertex) {
+    for (const auto& input : nativePostInputs(m_context->m_state, s_presentBlocked.load(std::memory_order_relaxed)))
+      m_context->EmitCs([input](DxvkContext* ctx) {
+        ctx->getCommonObjects()->metaExporter().dumpImageToFile(ctx, "./Screenshots/", input.first, input.second);
+      });
     ++m_rawDrawCount;
     { if (auto* vsP = m_context->m_state.vs.shader.ptr()) { if (auto* csP = vsP->GetCommonShader()) { const auto& shP = csP->GetShader(); if (shP != nullptr) { const uint64_t vsR = static_cast<uint64_t>(shP->getHash()); ++m_rawVsHistogram[vsR]; const auto& vmVps = m_context->m_state.rs.viewports; const float vmW = m_context->m_state.rs.numViewports > 0 ? vmVps[0].Width : 0.0f; const float vmH = m_context->m_state.rs.numViewports > 0 ? vmVps[0].Height : 0.0f; const float vmMaxD = m_context->m_state.rs.numViewports > 0 ? vmVps[0].MaxDepth : 1.0f; captureVanishStackIfTarget(vsR, vmW, vmH, vmMaxD); } } } }
     m_lastDrawCaptured = false;
@@ -17423,6 +17701,7 @@ namespace dxvk {
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
     SubmitDraw(false, vertexCount, startVertex, 0);
+    blendDrawProbe(m_context->m_state, "Draw", vertexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("Draw", dUs, vertexCount, 1);
@@ -17445,7 +17724,45 @@ namespace dxvk {
     // it will be derived from. No-op unless RTX_D3D11_VERDICT_CELLS=1.
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
+    additiveDrawProbe(m_context->m_state);
+    captureEngineFog(m_context->m_state, m_context->m_device->getCurrentFrameId(), m_context->m_device->getCommon()->getSceneManager().getCamera());
+    for (const auto& input : nativePostInputs(m_context->m_state, s_presentBlocked.load(std::memory_order_relaxed)))
+      m_context->EmitCs([input](DxvkContext* ctx) {
+        ctx->getCommonObjects()->metaExporter().dumpImageToFile(ctx, "./Screenshots/", input.first, input.second);
+      });
+    // The sky background is drawn here, not with the frame's other commits: see
+    // RtxContext::tryHandleSky. Emitted before SubmitDraw so it replays at the
+    // draw's own place, with the game's sky shader and textures bound.
+    if (auto* skyVs = m_context->m_state.vs.shader.ptr(); skyVs != nullptr && !s_presentBlocked.load(std::memory_order_relaxed)) {
+      const auto& skyShader = skyVs->GetCommonShader()->GetShader();
+      const XXH64_hash_t vsHash = skyShader != nullptr ? XXH64_hash_t(skyShader->getHash()) : 0;
+      const bool sky = RtxOptions::tagTF2SkyShaders() && !RtxOptions::disableSkyTagging() && paintsSky(m_context->m_state, skyVs->GetCommonShader());
+      isSkyDome(vsHash) ? captureSkyFog(m_context->m_state) : void();
+      if ((sky || isSkyDome(vsHash)) && !lookupHash(RtxOptions::hideVertexShaders(), vsHash)) {
+        DrawCallState skyDraw;
+        skyDraw.cameraType = sky ? CameraType::Sky : CameraType::Unknown;
+        skyDraw.usesVertexShader = true;
+        skyDraw.transformData.vertexShaderHash = vsHash;
+        skyDraw.transformData.isSubViewSkybox = !sky;
+        // The draw record is still the previous draw's here, so read the live state.
+        const bool recordValid = std::exchange(m_drawSnapValid, false);
+        const bool captured = CaptureSkyProbeCubeFromCb(skyDraw, nullptr);
+        m_drawSnapValid = recordValid;
+        if (captured) {
+          DrawParameters params;
+          params.instanceCount = 1;
+          params.vertexCount = 0;
+          params.indexCount = indexCount;
+          params.firstIndex = startIndex;
+          params.vertexOffset = uint32_t(std::max(baseVertex, 0));
+          m_context->EmitCs([params, skyDraw = std::move(skyDraw)](DxvkContext* ctx) mutable {
+            static_cast<RtxContext*>(ctx)->commitGeometryToRT(params, skyDraw);
+          });
+        }
+      }
+    }
     SubmitDraw(true, indexCount, startIndex, baseVertex);
+    blendDrawProbe(m_context->m_state, "DrawIndexed", indexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawIndexed", dUs, indexCount, 1);
@@ -17495,6 +17812,7 @@ namespace dxvk {
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
     SubmitInstancedDraw(false, vertexCountPerInstance, startVertex, 0, instanceCount, startInstance);
+    blendDrawProbe(m_context->m_state, "DrawInstanced", vertexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawInstanced", dUs, vertexCountPerInstance, instanceCount);
@@ -17518,6 +17836,7 @@ namespace dxvk {
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
     SubmitInstancedDraw(true, indexCountPerInstance, startIndex, baseVertex, instanceCount, startInstance);
+    blendDrawProbe(m_context->m_state, "DrawIndexedInstanced", indexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawIdxInst", dUs, indexCountPerInstance, instanceCount);
@@ -18744,7 +19063,7 @@ namespace dxvk {
     PathUse projUse, viewUse, camUse;
   };
   static constexpr uint32_t kVsNegProjTtlFrames = 64;
-  static thread_local std::unordered_map<uintptr_t, VsCbLocations> sVsCbLocCache;
+  static thread_local livestate::LiveTlsCache<std::unordered_map<uintptr_t, VsCbLocations>> sVsCbLocCache;
   // True when this VS is a confirmed projection-less shader still inside its
   // TTL -- the exact predicate the site computes at the top of the projection
   // block, factored out so the replay tier evaluates it identically.
@@ -18902,8 +19221,8 @@ namespace dxvk {
   // wroteSharedCarrier IS RETAINED AND IT IS LOAD-BEARING -- not a tripwire.
   // The DERIVATION no longer sets it (that write lands on the frame thread in
   // draw order, so the later draw that "expected to observe it" does), but
-  // xfMayWriteShared() stamps carrierMask with kSdepStatic, and there are FIVE
-  // live call sites inside SubmitDrawDeferred: VmHuntConsume,
+  // xfMayWriteShared() stamps carrierMask with kSdepStatic, and there are FOUR
+  // live call sites inside SubmitDrawDeferred (VmHuntConsume moved to the seam):
   // Phase2CaptureArena x2, GeomCaptureWantedSet, GeomCaptureStableSet -- plus
   // BoneCacheMirror added in this same change. This term IS the abort channel
   // those refusals travel on. Removing it would turn every shared-write refusal
@@ -19354,7 +19673,7 @@ namespace dxvk {
     if (idx < 32u) s_xtManifestTouched |= (1u << idx);
   }
 
-  static thread_local std::unordered_map<const void*, XtReplayRecSet> s_xtReplayMap;
+  static thread_local livestate::LiveTlsCache<std::unordered_map<const void*, XtReplayRecSet>> s_xtReplayMap;
 
   // v6.9e BATCH CACHE. rpKeySame measured 56.4% of draws carrying the previous
   // draw's key -- TF2 batches by (VS, camera, variant) -- yet every one of them
@@ -19415,7 +19734,13 @@ namespace dxvk {
   }
   static thread_local uint64_t s_xtReplayEpoch = 0;
   static thread_local XtReplayStats s_xtReplayStats;
-  static thread_local XtReplayPending s_xtReplayPending;
+  // Held by pointer: it carries a DrawCallTransforms, whose layout may be patched.
+  static XtReplayPending& xtReplayPending() {
+    static thread_local livestate::LiveTlsCache<std::unique_ptr<XtReplayPending>> s_pending;
+    if (s_pending == nullptr)
+      s_pending = std::make_unique<XtReplayPending>();
+    return *s_pending;
+  }
   // Single-entry front cache (draws batch by VS).
   static thread_local const void* s_xtReplayLastVs = nullptr;
   static thread_local XtReplayRecSet* s_xtReplayLastRec = nullptr;
@@ -19481,8 +19806,677 @@ namespace dxvk {
     });
   }
 
+  void D3D11Rtx::SetPresentBlocked(bool blocked) {
+    if (s_presentBlocked.exchange(blocked, std::memory_order_relaxed) != blocked) {
+      Logger::info(str::format("[NoPresentGate] ", blocked
+        ? "no swap chain to present to: RT capture paused, draws raster natively"
+        : "presenting again: RT capture resumed"));
+    }
+  }
+
+  // [NativeProps]: the engine's own static prop list, scored against the
+  // transforms rebuilt from draws. READ ONLY; feeds nothing. The premise of the
+  // native scene bridge is that this list is the truth, so `matched` near 100%
+  // with ~0 error proves the layout and `unmatched` is what is not a static prop.
+  //
+  // Reached through the versioned interface StaticPropMgrClientNNN. Offsets are
+  // relative to that object and come from CStaticPropMgr v5/v6 and the CStaticProp
+  // constructor, both decompiled; they were checked from outside the process on
+  // 28,808 props before this was written.
+  struct NativeStaticProp {
+    void*    vtable;           // CStaticProp
+    uint8_t  pad8[44];
+    float    origin[3];        // +52
+    float    fadeDist;         // +64
+    float    objectToWorld[12];// +68, row-major 3x4
+    uint8_t  pad116[12];
+    void*    model;            // +128, model_t*; name at +4
+    uint8_t  pad136[21];
+    uint8_t  skin;             // +157
+    uint8_t  pad158[50];
+  };
+  static_assert(sizeof(NativeStaticProp) == 208 && offsetof(NativeStaticProp, objectToWorld) == 68
+             && offsetof(NativeStaticProp, model) == 128);
+
+  // The engine's static prop manager, or null.
+  static const uint8_t* staticPropManager(const EngineSymbols::ModuleView*& engine) {
+    static EngineSymbols::ModuleView s_engine;
+    static uint8_t* s_iface = nullptr;
+    engine = &s_engine;
+    if (s_iface == nullptr) {
+      static uint32_t s_tries = 0;
+      if (s_tries >= 8u || !EngineSymbols::queryModule("engine.dll", s_engine))
+        return nullptr;
+      ++s_tries;
+      s_iface = static_cast<uint8_t*>(EngineSymbols::createInterface(s_engine, "StaticPropMgrClient", 1, 99));
+      if (s_iface == nullptr) {
+        Logger::warn("[NativeProps] StaticPropMgrClient not found; native props off");
+        return nullptr;
+      }
+    }
+    return EngineSymbols::readable(s_iface, 72) ? s_iface : nullptr;
+  }
+
+  static const NativeStaticProp* nativeStaticProps(int& count) {
+    count = 0;
+    const EngineSymbols::ModuleView* engine;
+    const uint8_t* manager = staticPropManager(engine);
+    if (manager == nullptr)
+      return nullptr;
+    const auto* props = *reinterpret_cast<const NativeStaticProp* const*>(manager + 40);
+    const int n = *reinterpret_cast<const int*>(manager + 64);
+    // A list that is not one: the first and last entries must be engine objects.
+    if (props == nullptr || n <= 0 || n > 0xFFFF
+        || !EngineSymbols::readable(props, sizeof(*props)) || !EngineSymbols::readable(props + n - 1, sizeof(*props))
+        || !engine->containsRData(reinterpret_cast<uintptr_t>(props->vtable))
+        || props[n - 1].vtable != props->vtable)
+      return nullptr;
+    count = n;
+    return props;
+  }
+
+  // [PropList]: the engine's list of props to draw holds 16,320 and is filled in map
+  // order. With culling off a big level fills it from the front and every later prop is
+  // lost, however close (sp_training: 5,010, the lobby's plants among them). So before
+  // the engine fills it, all but the 16,320 largest-looking props are taken off: fadeDist
+  // grows with a prop's size, so distance / fadeDist ranks them, whichever way it looks.
+  using PropGatherFn = void (*)(uint8_t* manager, uint8_t* view);
+  static PropGatherFn s_propGatherOrig = nullptr;      // also: the hook is in
+
+  static void nativePropGatherHook(uint8_t* manager, uint8_t* view) {
+    constexpr size_t kListLimit = 0x3FC0u;             // where the engine's gather stops
+    const auto* props = *reinterpret_cast<const NativeStaticProp* const*>(manager + 40);
+    const int n = *reinterpret_cast<const int*>(manager + 64);
+    if (props != nullptr && n > int(kListLimit) && n <= 0xFFFF) {
+      // The view, as the gather reads it: camera, and one bit per prop.
+      const float* c = reinterpret_cast<const float*>(view + 0x5003C);
+      uint64_t* bits = reinterpret_cast<uint64_t*>(view) + 0xA811u + *reinterpret_cast<const uint32_t*>(view + 0x54070);
+      const Vector3 cam(c[0], c[1], c[2]);
+      std::vector<std::pair<float, int>> rank;
+      rank.reserve(size_t(n));
+      for (int i = 0; i < n; ++i)
+        if (bits[i >> 6] & (1ull << (i & 63)))
+          rank.emplace_back(length(Vector3(props[i].origin[0], props[i].origin[1], props[i].origin[2]) - cam)
+                              / std::max(props[i].fadeDist, 1.0f), i);
+      if (rank.size() > kListLimit) {
+        std::nth_element(rank.begin(), rank.begin() + kListLimit, rank.end());
+        for (size_t k = kListLimit; k < rank.size(); ++k)
+          bits[rank[k].second >> 6] &= ~(1ull << (rank[k].second & 63));
+      }
+      static std::atomic<uint32_t> s_calls { 0u };
+      if ((s_calls.fetch_add(1u, std::memory_order_relaxed) & 0xFFu) == 0u)
+        Logger::warn(str::format("[PropList] props=", n, " wanted=", rank.size(), " limit=", kListLimit,
+          " firstLeftOut=", rank.size() > kListLimit ? rank[kListLimit].first : 0.0f, " (1 = at its fade distance)"));
+    }
+    s_propGatherOrig(manager, view);
+  }
+
+  // `site` is an address inside the engine's gather, which the CullOff table already
+  // found. Every caller goes through the StaticPropMgrClient slot whose function only
+  // forwards to it: mov rcx, rdx; jmp gather.
+  static void nativePropGatherInstall(uintptr_t site) {
+    static bool s_done = false;
+    if (s_done || site == 0)
+      return;
+    const EngineSymbols::ModuleView* engine;
+    const uint8_t* manager = staticPropManager(engine);
+    if (manager == nullptr)
+      return;
+    s_done = true;
+    uintptr_t* const table = *reinterpret_cast<uintptr_t* const*>(manager);
+    uintptr_t* slot = nullptr;
+    uint32_t found = 0;
+    for (uint32_t k = 0; k < 64u && EngineSymbols::readable(table + k, 8) && engine->containsCode(table[k]); ++k) {
+      const uint8_t* f = reinterpret_cast<const uint8_t*>(table[k]);
+      if (f[0] != 0x48 || f[1] != 0x8B || f[2] != 0xCA || f[3] != 0xE9)
+        continue;
+      const uintptr_t gather = table[k] + 8 + *reinterpret_cast<const int32_t*>(f + 4);
+      if (!engine->containsCode(gather) || gather >= site || site - gather > 0x800u)
+        continue;
+      slot = table + k;
+      ++found;
+    }
+    DWORD op = 0;
+    if (found != 1u || !VirtualProtect(slot, 8, PAGE_READWRITE, &op)) {
+      Logger::warn(str::format("[PropList] the engine's prop gather was not found (", found, "); its list can overflow"));
+      return;
+    }
+    s_propGatherOrig = reinterpret_cast<PropGatherFn>(*slot);
+    *slot = reinterpret_cast<uintptr_t>(&nativePropGatherHook);
+    VirtualProtect(slot, 8, op, &op);
+    Logger::warn("[PropList] the engine's prop list is filled largest-looking first");
+  }
+
+  // Whether a present without a new world render may reuse the last camera (cameraValid).
+  // Not once its level is gone: that kept ray tracing on in the menu, which showed the flat
+  // menu as objects in the old level. The camera is forgotten rather than skipped, so the
+  // next level's loading screen does not bring it back.
+  static bool keepEngineCamera(bool& cameraValid) {
+    if (cameraValid) {
+      // The engine holds no static props exactly while no level is loaded.
+      const EngineSymbols::ModuleView* engine;
+      const uint8_t* manager = staticPropManager(engine);
+      if (manager != nullptr && *reinterpret_cast<void* const*>(manager + 40) == nullptr
+          && *reinterpret_cast<const int*>(manager + 64) == 0) {
+        cameraValid = false;
+        Logger::info("[EngineCamDrop] level unloaded, camera dropped");
+      }
+    }
+    return cameraValid;
+  }
+
+  // One draw's worth of a model, as the engine hands it to its own renderer:
+  // CStudioRenderContext v25 (hdr, hwdata, skin, lod) fills these. The mesh
+  // record holds the real D3D11 buffers. READ ONLY.
+  struct NativeMeshRec {
+    uint64_t vertexFormat;
+    uint32_t unk8;
+    uint16_t stride;           // +12
+    uint16_t pad14;
+    void*    vb;               // +16, ID3D11Buffer*
+    uint32_t indexCount;       // +24
+    uint32_t pad28;
+    void*    ib;               // +32, ID3D11Buffer*, R16
+    uint32_t stripCount, flags;
+    void*    strips;
+    uint32_t vertexCount;      // +56
+  };
+  struct NativeMeshEntry { void* material; void* lightmap; const NativeMeshRec* mesh; void* index; };
+  struct NativeModelMeshes {
+    std::vector<NativeMeshEntry> meshes;
+    std::vector<int>   lods;     // detail level of each mesh
+    std::vector<float> lodEnd;   // distance at which each level but the last stops
+    int skins = 0;
+  };
+
+  static NativeModelMeshes nativeModelMeshes(const void* model) {
+    NativeModelMeshes out;
+    static EngineSymbols::ModuleView s_dc, s_sr;
+    static uint8_t* s_mdl = nullptr;
+    static uint8_t* s_studio = nullptr;
+    const auto slot = [](uint8_t* obj, const EngineSymbols::ModuleView& m, size_t i) -> void* {
+      if (obj == nullptr || !EngineSymbols::readable(obj, 8)) return nullptr;
+      void** vt = *reinterpret_cast<void***>(obj);
+      if (!EngineSymbols::readable(vt + i, 8)) return nullptr;
+      return m.containsCode(reinterpret_cast<uintptr_t>(vt[i])) ? vt[i] : nullptr;
+    };
+    static bool s_tried = false;
+    if (!s_tried) {
+      s_tried = true;
+      if (EngineSymbols::queryModule("datacache.dll", s_dc))
+        s_mdl = static_cast<uint8_t*>(EngineSymbols::createInterface(s_dc, "MDLCache", 4, 4));
+      if (EngineSymbols::queryModule("studiorender.dll", s_sr))
+        s_studio = static_cast<uint8_t*>(EngineSymbols::createInterface(s_sr, "VStudioRender", 26, 26));
+      if (s_mdl == nullptr || s_studio == nullptr)
+        Logger::warn(str::format("[NativeProps] mesh lists off: MDLCache004=", s_mdl != nullptr, " VStudioRender026=", s_studio != nullptr));
+    }
+    using GetData = uint8_t* (*)(void*, uint16_t);
+    using GetMeshes = uint32_t (*)(void*, void*, void*, int, int, int, NativeMeshEntry*, int);
+    const auto getHdr = reinterpret_cast<GetData>(slot(s_mdl, s_dc, 11));
+    const auto getHw  = reinterpret_cast<GetData>(slot(s_mdl, s_dc, 12));
+    const auto getMeshes = reinterpret_cast<GetMeshes>(slot(s_studio, s_sr, 25));
+    const auto* m = static_cast<const uint8_t*>(model);
+    if (!getHdr || !getHw || !getMeshes || !EngineSymbols::readable(m, 324) || *reinterpret_cast<const int*>(m + 272) != 3)
+      return out;
+    const uint16_t handle = *reinterpret_cast<const uint16_t*>(m + 320);
+    uint8_t* hdr = getHdr(s_mdl, handle);
+    uint8_t* hw  = getHw(s_mdl, handle);
+    if (hdr == nullptr || hw == nullptr) return out;
+    out.skins = *reinterpret_cast<const int*>(hdr + 228);
+    NativeMeshEntry e[64];
+    for (int lod = *reinterpret_cast<const int*>(hw); lod < *reinterpret_cast<const int*>(hw + 4) && lod < 8; ++lod) {
+      const uint32_t n = getMeshes(s_studio, hdr, hw, 0, lod, 1, e, 64);
+      out.meshes.insert(out.meshes.end(), e, e + std::min(n, 64u));
+      out.lods.resize(out.meshes.size(), lod);
+    }
+    // The engine's own rule (engine.dll, the static prop list builder): level i
+    // ends at 13.8 * the next level's switch value; a negative one is a shadow mesh.
+    const int root = *reinterpret_cast<const int*>(hw), levels = *reinterpret_cast<const int*>(hw + 4);
+    const uint8_t* table = *reinterpret_cast<const uint8_t* const*>(hw + 8);
+    if (levels > 0 && levels <= 8 && EngineSymbols::readable(table, size_t(levels) * 16u)) {
+      for (int i = 0; i + 1 < levels; ++i) {
+        const float next = *reinterpret_cast<const float*>(table + 16 * (i + 1) + 8);
+        if (next < 0.0f) break;
+        out.lodEnd.push_back(i < root ? 0.0f : 13.8f * next);
+      }
+    }
+    return out;
+  }
+
+  static void nativePropsProbe(const std::vector<Matrix4>& tforms, uint32_t frame, uint64_t vsHash, const D3D11ContextState& st) {
+    if ((frame & 0xFFu) != 0u || tforms.empty())
+      return;
+    static std::mutex s_mu;
+    std::lock_guard<std::mutex> lk(s_mu);
+    static uint32_t s_frame = 0u;
+    static const NativeStaticProp* s_props = nullptr;
+    static int s_count = 0;
+    static std::unordered_map<uint64_t, std::vector<int>> s_grid;
+    static std::vector<uint8_t> s_seen;
+    static std::unordered_map<uint64_t, uint32_t> s_missByVs;
+    static uint64_t s_inst = 0, s_match = 0;
+    static livestate::LiveCache<std::unordered_map<const void*, NativeModelMeshes>> s_models;
+    static std::map<std::pair<const void*, const void*>, std::array<const void*, 16>> s_matTex;  // by (material, pixel shader)
+    static uint32_t s_draws = 0, s_vbHit = 0, s_ibHit = 0, s_vbMiss = 0, s_mixed = 0;
+    static std::array<uint32_t, 16> s_texDiff{};
+    static uint32_t s_noPs = 0;
+    static std::string s_missWho;
+    static float s_posErr = 0.0f, s_rotErr = 0.0f;
+    const auto key = [](int x, int y, int z) {
+      return (uint64_t(uint32_t(x) & 0x1FFFFFu) << 42) | (uint64_t(uint32_t(y) & 0x1FFFFFu) << 21) | uint64_t(uint32_t(z) & 0x1FFFFFu);
+    };
+    if (frame != s_frame) {
+      if (s_inst != 0) {
+        size_t seen = 0;
+        for (uint8_t b : s_seen) seen += b;
+        std::string miss;
+        std::vector<std::pair<uint32_t, uint64_t>> top;
+        for (const auto& kv : s_missByVs) top.push_back({ kv.second, kv.first });
+        std::sort(top.rbegin(), top.rend());
+        for (size_t i = 0; i < top.size() && i < 6; ++i)
+          miss += str::format(" ", std::hex, top[i].second, std::dec, "=", top[i].first);
+        Logger::warn(str::format("[NativeProps] f=", s_frame, " props=", s_count, " drawnDistinct=", seen,
+          " | inst=", s_inst, " matched=", s_match, " unmatched=", s_inst - s_match,
+          " posErrMax=", s_posErr, " rotErrMax=", s_rotErr, " | unmatched by vs:", miss));
+        std::string diff;
+        for (size_t i = 0; i < 16; ++i) diff += str::format(" ", s_texDiff[i]);
+        Logger::warn(str::format("[NativeProps.mesh] draws=", s_draws, " vbHit=", s_vbHit, " ibHit=", s_ibHit,
+          " vbMiss=", s_vbMiss, " mixedModel=", s_mixed, " models=", s_models.size(), " materials=", s_matTex.size(),
+          " depthOnly=", s_noPs, " | same material+shader, other texture, by slot:", diff, " | first miss:", s_missWho));
+      }
+      s_draws = s_vbHit = s_ibHit = s_vbMiss = s_mixed = s_noPs = 0; s_texDiff.fill(0u); s_missWho.clear();
+      s_frame = frame; s_inst = s_match = 0; s_posErr = s_rotErr = 0.0f; s_missByVs.clear();
+      int n = 0;
+      const NativeStaticProp* props = nativeStaticProps(n);
+      if (props != s_props || n != s_count) {   // new level
+        s_props = props; s_count = n; s_grid.clear(); s_models.clear(); s_matTex.clear();
+        for (int i = 0; i < n; ++i)
+          s_grid[key(int(std::floor(props[i].origin[0])), int(std::floor(props[i].origin[1])), int(std::floor(props[i].origin[2])))].push_back(i);
+      }
+      s_seen.assign(size_t(s_count), 0u);
+    }
+    if (s_props == nullptr)
+      return;
+    const void* model = nullptr;
+    bool mixed = false;
+    for (const Matrix4& t : tforms) {
+      ++s_inst;
+      const int cx = int(std::floor(t[3][0])), cy = int(std::floor(t[3][1])), cz = int(std::floor(t[3][2]));
+      int best = -1; float bestRot = 0.05f, bestPos = 0.0f;
+      for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+        const auto it = s_grid.find(key(cx + dx, cy + dy, cz + dz));
+        if (it == s_grid.end()) continue;
+        for (int i : it->second) {
+          const float* m = s_props[i].objectToWorld;
+          float pos = 0.0f, rot = 0.0f;
+          for (int r = 0; r < 3; ++r) {
+            pos = std::max(pos, std::abs(t[3][r] - m[4 * r + 3]));
+            for (int c = 0; c < 3; ++c) rot = std::max(rot, std::abs(t[c][r] - m[4 * r + c]));
+          }
+          if (pos < 0.5f && rot < bestRot) { best = i; bestRot = rot; bestPos = pos; }
+        }
+      }
+      if (best < 0) {
+        ++s_missByVs[vsHash];
+        if (s_missWho.empty()) {
+          // Whose mesh is it? Every prop model is asked, once per level.
+          const void* mvb = static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr());
+          for (int i = 0; i < s_count; ++i)
+            if (s_models.find(s_props[i].model) == s_models.end())
+              s_models.emplace(s_props[i].model, nativeModelMeshes(s_props[i].model));
+          const char* who = "not a static prop model";
+          for (const auto& kv : s_models)
+            for (const auto& e : kv.second.meshes)
+              if (e.mesh->vb == mvb) who = static_cast<const char*>(kv.first) + 4;
+          s_missWho = str::format(" pos=", t[3][0], ",", t[3][1], ",", t[3][2], " scale=", length(t[0].xyz()),
+            " insts=", tforms.size(), " mesh=", who);
+        }
+        continue;
+      }
+      ++s_match; s_seen[size_t(best)] = 1u;
+      s_posErr = std::max(s_posErr, bestPos); s_rotErr = std::max(s_rotErr, bestRot);
+      mixed |= model != nullptr && model != s_props[best].model;
+      model = s_props[best].model;
+    }
+    if (model == nullptr)
+      return;
+    ++s_draws;
+    s_mixed += mixed ? 1u : 0u;
+    auto mi = s_models.find(model);
+    if (mi == s_models.end()) mi = s_models.emplace(model, nativeModelMeshes(model)).first;
+    const void* vb = static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr());
+    const void* ib = static_cast<ID3D11Buffer*>(st.ia.indexBuffer.buffer.ptr());
+    const NativeMeshEntry* hit = nullptr;
+    for (const auto& e : mi->second.meshes)
+      if (e.mesh->vb == vb) { hit = &e; break; }
+    if (hit == nullptr) { ++s_vbMiss; return; }
+    ++s_vbHit;
+    s_ibHit += hit->mesh->ib == ib ? 1u : 0u;
+    if (mi->second.skins != 1) return;   // skin 0 was asked for; others would name the wrong material
+    std::array<const void*, 16> tex;
+    for (size_t i = 0; i < 16; ++i) tex[i] = st.ps.shaderResources.views[i].ptr();
+    const void* ps = st.ps.shader.ptr();
+    if (ps == nullptr) { ++s_noPs; return; }   // depth only: whatever is bound is left over
+    const auto ins = s_matTex.emplace(std::make_pair(hit->material, ps), tex);
+    for (size_t i = 0; i < 16; ++i) s_texDiff[i] += ins.first->second[i] != tex[i] ? 1u : 0u;
+  }
+
+  // The engine cross-fades a model by swapping in a variant of its normal material that
+  // also reads c_useDitherFade and drops pixels through SV_Coverage by the instance's own
+  // fade value (g_modelInst +108). Same textures, same lighting: it is the object. Its
+  // depth prepass has the same switch but shades nothing, so it never reads the light clamp.
+  static bool isDitherFadeShading(const D3D11CommonShader* psc) {
+    return psc != nullptr && psc->WritesCoverageMask()
+        && psc->FindResourceSlot("g_modelInst") != UINT32_MAX
+        && psc->ReadsCBField("CBufUberDynamic", "c_useDitherFade")
+        && psc->ReadsCBField("CBufCommonPerCamera", "c_maxLightingValue");
+  }
+
+  // [NativeFeed.mat]: what one prop shader reads and how the engine set up its draw. Read only.
+  static void nativeMaterialProbe(const D3D11ContextState& st) {
+    const auto line = [&](const char* stage, const D3D11CommonShader* sc, const auto& cbs, const auto& views) {
+      if (sc == nullptr || sc->GetShader() == nullptr) return;
+      const std::string name = sc->GetShader()->getShaderKeyStr();
+      std::string o = str::format("[NativeFeed.mat] ", stage, "=", name, " tex{");
+      for (const auto& r : sc->GetResourceNamesAndSlots()) {
+        if (r.second >= views.size() || r.first.find("ampler") != std::string::npos) continue;
+        D3D11ShaderResourceView* v = views[r.second].ptr();
+        const Rc<DxvkImageView> iv = v != nullptr ? v->GetImageView() : nullptr;
+        o += str::format(r.first, "@t", r.second, "=");
+        if (iv == nullptr) { o += v != nullptr ? "buffer " : "none "; continue; }
+        const auto& ii = iv->image()->info();
+        o += str::format(ii.extent.width, "x", ii.extent.height, "/f", uint32_t(iv->info().format), "/", std::hex, uint64_t(iv->image()->getHash()), std::dec, " ");
+      }
+      o += "} cb{";
+      for (const auto& c : sc->GetCBufferNamesAndSlots()) {
+        if (c.second >= cbs.size()) continue;
+        const auto& b = cbs[c.second];
+        const D3D11CbufferInfo* info = sc->FindCBuffer(c.first);
+        const uint8_t* p = nullptr; size_t len = 0;
+        if (b.buffer != nullptr) {
+          p = stagedCbBytes(b.buffer.ptr(), len);
+          const auto& imm = b.buffer->GetImmutableData();
+          if (p == nullptr && !imm.empty()) { p = imm.data(); len = imm.size(); }
+        }
+        o += str::format(c.first, "@b", c.second, p != nullptr ? ":" : "(no bytes):");
+        for (const auto& f : info->fields) {
+          if (!f.second.used) continue;
+          o += str::format(" ", f.first);
+          const size_t at = size_t(b.constantOffset) * 16 + f.second.offset;
+          if (p == nullptr || at + f.second.size > len) continue;
+          float v[4] = {};
+          std::memcpy(v, p + at, std::min<size_t>(sizeof(v), f.second.size));
+          o += str::format("=", v[0]);
+          for (size_t i = 1; i < 4 && i * 4 < f.second.size; ++i) o += str::format(",", v[i]);
+        }
+        o += "; ";
+      }
+      Logger::warn(o + "}");
+      static std::set<std::string> s_dumped;
+      const char* dir = std::getenv("DXVK_LOG_PATH");
+      if (dir != nullptr && s_dumped.insert(name).second) {
+        std::ofstream f(str::format(dir, "\\prop_", name, ".spv"), std::ios::binary);
+        sc->GetShader()->dump(f);
+      }
+    };
+    line("ps", st.ps.shader->GetCommonShader(), st.ps.constantBuffers, st.ps.shaderResources.views);
+    if (st.vs.shader != nullptr)
+      line("vs", st.vs.shader->GetCommonShader(), st.vs.constantBuffers, st.vs.shaderResources.views);
+    D3D11_BLEND_DESC1 b = {}; D3D11_DEPTH_STENCIL_DESC d = {};
+    if (st.om.cbState != nullptr) st.om.cbState->GetDesc1(&b);
+    if (st.om.dsState != nullptr) st.om.dsState->GetDesc(&d);
+    std::string rt;
+    for (const auto& v : st.om.renderTargetViews) {
+      if (v == nullptr || v->GetImageView() == nullptr) continue;
+      const auto& ii = v->GetImageView()->image()->info();
+      rt += str::format(ii.extent.width, "x", ii.extent.height, "/f", uint32_t(ii.format), "/s", uint32_t(ii.sampleCount), " ");
+    }
+    Logger::warn(str::format("[NativeFeed.mat] state blend=", b.RenderTarget[0].BlendEnable, " src=", uint32_t(b.RenderTarget[0].SrcBlend),
+      " dst=", uint32_t(b.RenderTarget[0].DestBlend), " write=", uint32_t(b.RenderTarget[0].RenderTargetWriteMask), " a2c=", b.AlphaToCoverageEnable,
+      " sampleMask=", st.om.sampleMask, " depth=", d.DepthEnable, " depthWrite=", uint32_t(d.DepthWriteMask), " depthFunc=", uint32_t(d.DepthFunc),
+      " stencil=", d.StencilEnable, " rt{", rt, "}"));
+  }
+
+  // [BlendDraw]: every see-through draw, once per pixel shader and per line SubmitDraw left it
+  // at, with what became of it: taken into the scene, drawn by the game as HUD, or dropped.
+  static void blendDrawProbe(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool ui) {
+    if (st.om.cbState == nullptr || !st.om.cbState->Desc()->RenderTarget[0].BlendEnable
+        || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr)
+      return;
+    static std::mutex s_mu;
+    static std::set<std::pair<const void*, uint32_t>> s_blendSeen;
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_blendSeen.size() >= 400 || !s_blendSeen.insert({ st.ps.shader.ptr(), exitLine }).second)
+      return;
+    const Rc<DxvkImageView> rt = st.om.renderTargetViews[0]->GetImageView();
+    const VkExtent3D size = rt != nullptr ? rt->image()->info().extent : VkExtent3D { };
+    const auto& b = st.om.cbState->Desc()->RenderTarget[0];
+    const auto& shader = st.ps.shader->GetCommonShader()->GetShader();
+    Logger::warn(str::format("[BlendDraw] ", captured ? "taken" : ui ? "hud" : "dropped", " exit=", exitLine, " ps=", shader != nullptr ? shader->getShaderKeyStr() : std::string("none"),
+      " ", how, " count=", count, " instances=", instances,
+      " rt=", size.width, "x", size.height, "/f", rt != nullptr ? uint32_t(rt->info().format) : 0u,
+      " src=", uint32_t(b.SrcBlend), " dst=", uint32_t(b.DestBlend),
+      " depth=", st.om.depthStencilView != nullptr ? 1 : 0, " layout=", st.ia.inputLayout != nullptr ? 1 : 0, " topo=", uint32_t(st.ia.primitiveTopology)));
+    nativeMaterialProbe(st);
+  }
+
+  // Same report, once per pixel shader, for draws that add light over the picture (ONE + ONE).
+  static void additiveDrawProbe(const D3D11ContextState& st) {
+    if (st.om.cbState == nullptr || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr) return;
+    D3D11_BLEND_DESC1 b;
+    st.om.cbState->GetDesc1(&b);
+    const auto& r = b.RenderTarget[0];
+    if (!r.BlendEnable || r.SrcBlend != D3D11_BLEND_ONE || r.DestBlend != D3D11_BLEND_ONE) return;
+    static std::mutex s_mu;
+    static std::set<const void*> s_seen;
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_seen.size() < 64 && s_seen.insert(st.ps.shader.ptr()).second)
+      nativeMaterialProbe(st);
+  }
+
+  // [NativeFeed]: static props placed from the engine's own list instead of from
+  // what this view happened to draw. A draw of a prop mesh is the template (its
+  // geometry and material are already right); the engine list says where every
+  // copy stands. Off at range 0.
+  struct NativePropOptions {
+    RTX_OPTION("rtx", float, nativeStaticPropsRange, 0.0f,
+               "TF2 only. Place static props from the engine's own list out to this distance from the\n"
+               "camera (and never past the prop's own fade distance), whether or not the view drew them.\n"
+               "0 = off: only what the game drew.");
+  };
+
+  // What the engine lists: every static prop, and which mesh each vertex buffer is.
+  // Shared by the draw-side hook below and by nativePropsSubmitUndrawn at the flush.
+  struct NativeFeed {
+    struct Prop { Matrix4 m; Vector3 pos; float fade; int model; uint8_t skin; };
+    struct Part { int model; int lod; int id; };
+    struct Template { DrawParameters params; DrawCallState dcs; uint32_t frame = 0u; };
+    std::mutex mu;
+    const NativeStaticProp* src = nullptr;
+    int count = 0;
+    float ends[6] = {};
+    uint32_t frame = 0u;
+    std::vector<Prop> props;
+    std::vector<std::vector<int>> byModel;
+    std::vector<std::vector<float>> lodEnd;                  // per model: where each detail level stops
+    std::vector<std::vector<Part>> partsOf;                  // per model: its meshes
+    std::vector<int> skinsOf;                                // per model: how many skins it has
+    std::unordered_map<const void*, Part> parts;             // engine vertex buffer -> which mesh this is
+    std::unordered_map<const DxvkBuffer*, Part> partsRt;     // the same, by the buffer a queued draw carries
+    std::unordered_map<uint64_t, std::vector<int>> grid;
+    std::vector<uint32_t> drawn;                             // per prop: last frame the engine drew it
+    std::map<std::pair<int, uint8_t>, Template> templates;   // by (mesh, skin)
+    uint32_t nCov = 0, nNoRt = 0;
+    uint32_t viewPath = 0u;                                  // how the engine's own prop draws got their camera
+    float viewW = 0.0f, viewH = 0.0f;
+
+    static uint64_t key(int x, int y, int z) {
+      return (uint64_t(uint32_t(x) & 0x1FFFFFu) << 42) | (uint64_t(uint32_t(y) & 0x1FFFFFu) << 21) | uint64_t(uint32_t(z) & 0x1FFFFFu);
+    }
+
+    void begin(uint32_t f) {
+      if (f == frame)
+        return;
+      frame = f;
+      int n = 0;
+      const NativeStaticProp* s = nativeStaticProps(n);
+      float e[6] = {};
+      if (s != nullptr) {
+        std::memcpy(e, s[0].origin, 12);
+        std::memcpy(e + 3, s[n - 1].origin, 12);
+      }
+      if (s == src && n == count && std::memcmp(e, ends, sizeof(e)) == 0)
+        return;
+      src = s; count = n; std::memcpy(ends, e, sizeof(e));   // new level
+      props.clear(); byModel.clear(); lodEnd.clear(); partsOf.clear(); skinsOf.clear(); parts.clear(); partsRt.clear(); grid.clear(); templates.clear();
+      drawn.assign(size_t(n), 0u);
+      std::unordered_map<const void*, int> index;
+      int nextPart = 0;
+      for (int i = 0; i < n; ++i) {
+        const NativeStaticProp& p = s[i];
+        const auto ins = index.emplace(p.model, int(byModel.size()));
+        if (ins.second) {
+          byModel.emplace_back();
+          partsOf.emplace_back();
+          const NativeModelMeshes mm = nativeModelMeshes(p.model);
+          lodEnd.push_back(mm.lodEnd);
+          skinsOf.push_back(mm.skins);
+          for (size_t k = 0; k < mm.meshes.size(); ++k) {
+            const auto* vb = static_cast<ID3D11Buffer*>(mm.meshes[k].mesh->vb);
+            if (vb == nullptr) continue;
+            const Part part { ins.first->second, mm.lods[k], nextPart++ };
+            partsOf.back().push_back(part);
+            parts[vb] = part;
+            partsRt[static_cast<const D3D11Buffer*>(vb)->GetBuffer().ptr()] = part;
+          }
+        }
+        const float* m = p.objectToWorld;
+        byModel[size_t(ins.first->second)].push_back(i);
+        props.push_back(Prop { Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f),
+                                       Vector4(m[2], m[6], m[10], 0.0f), Vector4(m[3], m[7], m[11], 1.0f)),
+                               Vector3(m[3], m[7], m[11]), p.fadeDist, ins.first->second, p.skin });
+        grid[key(int(std::floor(m[3])), int(std::floor(m[7])), int(std::floor(m[11])))].push_back(i);
+      }
+    }
+
+    // The draw's own transforms carry ~0.0005 of camera rounding, so a position
+    // on a cell edge can land next door.
+    int find(int model, const Matrix4& t) const {
+      constexpr float e = 0.01f;
+      const int x0 = int(std::floor(t[3][0] - e)), x1 = int(std::floor(t[3][0] + e));
+      const int y0 = int(std::floor(t[3][1] - e)), y1 = int(std::floor(t[3][1] + e));
+      const int z0 = int(std::floor(t[3][2] - e)), z1 = int(std::floor(t[3][2] + e));
+      for (int x = x0; x <= x1; ++x) for (int y = y0; y <= y1; ++y) for (int z = z0; z <= z1; ++z) {
+        const auto it = grid.find(key(x, y, z));
+        if (it == grid.end()) continue;
+        for (int i : it->second) {
+          const Prop& p = props[size_t(i)];
+          if (p.model == model && std::abs(p.pos.x - t[3][0]) < e && std::abs(p.pos.y - t[3][1]) < e && std::abs(p.pos.z - t[3][2]) < e)
+            return i;
+        }
+      }
+      return -1;
+    }
+
+    int lodAt(int model, float d) const {
+      const std::vector<float>& e = lodEnd[size_t(model)];
+      int l = 0;
+      while (size_t(l) < e.size() && d >= e[size_t(l)]) ++l;
+      return l;
+    }
+  };
+
+  static NativeFeed& nativeFeed() {
+    static livestate::LiveStaticBlock<NativeFeed> s_feed;
+    return s_feed.get();
+  }
+
+  // [NativePicture]: while the game rasters by itself, the pictures its final post pass
+  // reads (scene, glows, exposure), every two seconds, to be
+  // saved as Screenshots/nativePost_t<slot>_<w>x<h>.dds. Empty for every other draw.
+  static std::vector<std::pair<std::string, Rc<DxvkImage>>> nativePostInputs(const D3D11ContextState& st, bool native) {
+    std::vector<std::pair<std::string, Rc<DxvkImage>>> out;
+    if (!native || st.ps.shader == nullptr)
+      return out;
+    // The passes that make its glow draw into small targets. Each once, with its values.
+    if (const auto* rtv = st.om.renderTargetViews[0].ptr(); rtv != nullptr && rtv->GetImageView() != nullptr && rtv->GetImageView()->imageInfo().extent.width <= 800u) {
+      static std::set<const void*> s_glowSeen;
+      if (s_glowSeen.size() < 64 && s_glowSeen.insert(st.ps.shader.ptr()).second)
+        nativeMaterialProbe(st);
+    }
+    static std::chrono::steady_clock::time_point s_last;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_last < std::chrono::seconds(2))
+      return out;
+    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
+    if (psc == nullptr || psc->FindResourceSlot("CBufEnginePost") == UINT32_MAX)
+      return out;
+    s_last = now;
+    std::string all;
+    for (const auto& r : psc->GetResourceNamesAndSlots()) {
+      if (r.second >= st.ps.shaderResources.views.size() || r.first.find("ampler") != std::string::npos)
+        continue;
+      D3D11ShaderResourceView* srv = st.ps.shaderResources.views[r.second].ptr();
+      const Rc<DxvkImageView> view = srv != nullptr ? srv->GetImageView() : nullptr;
+      if (view == nullptr)
+        continue;
+      const auto& info = view->image()->info();
+      all += str::format(" ", r.first, "=t", r.second, ":", info.extent.width, "x", info.extent.height, "/", uint32_t(info.format));
+      if (info.type == VK_IMAGE_TYPE_2D)
+        out.emplace_back(str::format("nativePost_t", r.second, "_", info.extent.width, "x", info.extent.height, ".dds"), view->image());
+    }
+    Logger::info(str::format("[NativePicture] ps=", psc->GetShader()->getShaderKeyStr(), all));
+    nativeMaterialProbe(st);
+    return out;
+  }
+
+  static void nativePropsFeed(std::vector<Matrix4>& tforms, std::vector<Matrix4>& prev, uint32_t frame,
+                              const D3D11ContextState& st) {
+    if (tforms.empty() || st.ps.shader == nullptr)
+      return;
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> lk(nf.mu);
+    nf.begin(frame);
+    const auto part = nf.parts.find(static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr()));
+    // The engine also draws prop models as moving objects, in their own draws:
+    // those are not in the list and are left alone.
+    if (part == nf.parts.end() || nf.find(part->second.model, tforms[0]) < 0)
+      return;
+    // Depth only: nothing to place.
+    if (st.om.renderTargetViews[0] == nullptr) {
+      ++nf.nNoRt;
+      return;
+    }
+    // The engine draws a cutout prop in two halves: a prepass that only lays down the
+    // cutout's depth (its shader outputs nothing), then the real material, shaded
+    // where that depth landed. They are one object. The shading draw carries the
+    // material AND the cutout reference, so it is the object. The prepass must never
+    // become one, not even for a frame: the resident scene would hold it for good.
+    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
+    if (psc == nullptr || !psc->HasColorOutput() || (psc->WritesCoverageMask() && !isDitherFadeShading(psc))) {
+      ++nf.nCov;
+      tforms.clear(); prev.clear();
+      return;
+    }
+    if (NativePropOptions::nativeStaticPropsRange() <= 0.0f)
+      return;
+    // The engine's exact placement, without the draw's camera rounding.
+    for (size_t k = 0; k < tforms.size(); ++k) {
+      const int i = nf.find(part->second.model, tforms[k]);
+      if (i < 0) continue;
+      tforms[k] = nf.props[size_t(i)].m;
+      if (prev.size() == tforms.size()) prev[k] = tforms[k];   // static: last frame's place is this frame's
+    }
+  }
+
   void D3D11Rtx::SubmitInstancedDraw(bool indexed, UINT count, UINT start, INT base,
                                       UINT instanceCount, UINT startInstance) {
+    // [NoPresentGate]: see s_presentBlocked. "Filtered as UI" is the verdict
+    // that makes OnDraw* return false, i.e. run the native draw.
+    if (s_presentBlocked.load(std::memory_order_relaxed)) {
+      m_lastDrawFilteredAsUI = true;
+      return;
+    }
     try {
     // NV-DXVK [InstStall]: split the instanced-fanout cost into per-instance
     // BUILD vs the inner SubmitDraw geometry work. [SubmitStall] showed DrawIdxInst
@@ -21482,7 +22476,7 @@ namespace dxvk {
               // is no per-call allocation or element construction. thread_local because
               // SubmitInstancedDraw can be entered from more than one thread (see the
               // [Perf.SdThreads] note on SubmitDraw).
-              static thread_local std::vector<FanoutSlot> s_fanoutSlots;
+              static thread_local livestate::LiveTlsCache<std::vector<FanoutSlot>> s_fanoutSlots;
               if (s_fanoutSlots.size() < maxInstances)
                 s_fanoutSlots.resize(maxInstances);
               FanoutSlot* const slots = s_fanoutSlots.data();
@@ -21906,6 +22900,8 @@ namespace dxvk {
                 }
               }
             }
+            nativePropsProbe(*tforms, m_context->m_device->getCurrentFrameId(), mtnFanoutVsXxh, m_context->m_state);
+            nativePropsFeed(*tforms, *prevTforms, m_context->m_device->getCurrentFrameId(), m_context->m_state);
             if (kInstTiming) {
               loopUs += std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - tLoop0).count();
@@ -22323,7 +23319,7 @@ namespace dxvk {
                 // fanout batches per frame and to non-consecutive device frames.
                 struct StaleRec { uint64_t lastHash = 0; uint32_t lastFrame = 0xFFFFFFFFu; uint32_t unchangedFrames = 0; };
                 static std::mutex sStaleMu;
-                static std::unordered_map<std::string, StaleRec> sStaleMap;
+                static livestate::LiveCache<std::unordered_map<std::string, StaleRec>> sStaleMap;
                 const uint32_t cf = m_context->m_device->getCurrentFrameId();
                 uint32_t unchangedFrames = 0;
                 bool logIt = false;
@@ -23894,8 +24890,8 @@ namespace dxvk {
     auto findCamOriginLoc = [](const D3D11CommonShader* common)
         -> std::optional<D3D11CommonShader::CBFieldLoc> {
       if (common == nullptr) return std::nullopt;
-      static thread_local const D3D11CommonShader* sCachedCommon = nullptr;
-      static thread_local std::optional<D3D11CommonShader::CBFieldLoc> sCachedLoc;
+      auto& sCachedCommon = lambdaTls<0, const D3D11CommonShader*>();
+      auto& sCachedLoc    = lambdaTls<0, std::optional<D3D11CommonShader::CBFieldLoc>>();
       if (common != sCachedCommon) {
         sCachedLoc = common->FindCBField("CBufCommonPerCamera", "c_cameraOrigin");
         sCachedCommon = common;
@@ -23932,7 +24928,7 @@ namespace dxvk {
       uint32_t    pjCacheOff = 0;
       alignas(16) float pjCache[16] = {};
     } xtCtl;
-    s_xtReplayPending.active = false;
+    xtReplayPending().active = false;
     {
       const uint32_t xtFrame = m_context->m_device->getCurrentFrameId();
       if (xtFrame - s_xtReplayStats.lastEmitFrame >= 300u) {
@@ -25697,13 +26693,13 @@ namespace dxvk {
                 if (carried && rec->carriedVerifies < 255u) {
                   ++rec->carriedVerifies;
                 }
-                s_xtReplayPending.active = true;
-                s_xtReplayPending.vsKey = commonRp;
-                s_xtReplayPending.rec = rec;
-                s_xtReplayPending.t = rt;
-                s_xtReplayPending.o2wPathId = rtPathId;  // v6: mode re-evaled for 5/6
-                s_xtReplayPending.wtvPathId = rec->wtvPathId;
-                s_xtReplayPending.skipViewScan = rec->skipViewScan;
+                xtReplayPending().active = true;
+                xtReplayPending().vsKey = commonRp;
+                xtReplayPending().rec = rec;
+                xtReplayPending().t = rt;
+                xtReplayPending().o2wPathId = rtPathId;  // v6: mode re-evaled for 5/6
+                xtReplayPending().wtvPathId = rec->wtvPathId;
+                xtReplayPending().skipViewScan = rec->skipViewScan;
               } else {
                 // --- COMMIT: restore every member the full path would have
                 // written for this route (sec 2b enumeration), then return.
@@ -25844,7 +26840,7 @@ namespace dxvk {
     // thread; every caller either consumes it immediately in a log format
     // or copies it explicitly, so no aliasing hazard.
     auto getVsHashShort = [this]() -> const std::string& {
-      static thread_local std::string sNoVs = "<novs>";
+      static const std::string sNoVs = "<novs>";
       // NV-DXVK PERF (2026-08-08d, xt_setup): reference, not Com copy — this
       // helper runs ~10-25x per draw and the copy paid an atomic
       // AddRef/Release pair per call even on the memo-hit path.
@@ -25853,8 +26849,8 @@ namespace dxvk {
       auto& s = vsPtr->GetCommonShader()->GetShader();
       if (s == nullptr) return sNoVs;
       const void* vsKey = vsPtr.ptr();
-      static thread_local const void* sCachedVs = nullptr;
-      static thread_local std::string sCachedShort;
+      auto& sCachedVs    = lambdaTls<0, const void*>();
+      auto& sCachedShort = lambdaTls<0, std::string>();
       if (vsKey != sCachedVs) {
         std::string full = s->getShaderKeyStr();
         // Format is typically "VS_<40hexchars>". Shorten to first 19 chars
@@ -29092,32 +30088,13 @@ namespace dxvk {
 
     skipViewScan:
     markXt(s_perfXtW2vScanAcc, s_perfXtW2vScanMax);
-    // --- Z-UP / Y-UP AUTO-DETECTION (view-matrix-derived) ---
-    // In a Y-up world, the view matrix "up" column (col 1) has its largest
-    // component in row 1 (Y). In a Z-up world, column 1's largest component
-    // is in row 2 (Z). Vote on each valid view matrix and settle via threshold.
     if (!isIdentityExact(transforms.worldToView)) {
-      if (!m_zUpSettled) {
-        const float absY = std::abs(transforms.worldToView[1][1]);
-        const float absZ = std::abs(transforms.worldToView[2][1]);
-        // Only vote when there's a clear winner (avoid ambiguous 45Â° views)
-        if (std::abs(absZ - absY) > 0.3f) {
-          m_zUpVotes += (absZ > absY) ? 1 : -1;
-          if (!m_zUpSettled && std::abs(m_zUpVotes) >= kVoteThreshold) {
-            m_zUpSettled = true;
-            const bool zUp = m_zUpVotes > 0;
-            RtxOptions::zUpObject().setDeferred(zUp);
-          }
-        }
-      }
-
       // Log settled axis conventions once.
-      if (m_zUpSettled && m_yFlipSettled && m_lhSettled && !m_axisLogged) {
+      if (m_yFlipSettled && m_lhSettled && !m_axisLogged) {
         m_axisLogged = true;
         Logger::info(str::format("[D3D11Rtx] Axis detection settled: ",
           m_lhVotes > 0 ? "LH" : "RH",
           m_yFlipVotes > 0 ? " Y-flipped" : "",
-          m_zUpVotes > 0 ? " Z-up" : " Y-up",
           m_columnMajor ? " col-major" : " row-major",
           " (proj stage=", kStageNames[std::max(0, m_projStage)],
           " slot=", m_projSlot, " off=", m_projOffset, ")"));
@@ -31333,7 +32310,7 @@ namespace dxvk {
           uint32_t    srcCount[5] = { 0, 0, 0, 0, 0 }; // tier-2 per-source draw tally
           uint32_t    srcClasses = 0;  // # of DISTINCT o2w-source classes seen
         };
-        static thread_local std::unordered_map<std::string, Phase0Entry> s_p0Map;
+        static thread_local livestate::LiveTlsCache<std::unordered_map<std::string, Phase0Entry>> s_p0Map;
 
         Phase0Entry* pe = nullptr;
         auto p0it = s_p0Map.find(vsKey);
@@ -31534,7 +32511,7 @@ namespace dxvk {
           float smx[3] = { -1e30f, -1e30f, -1e30f };
         };
         static std::mutex sOpMu;
-        static std::unordered_map<uint64_t, OpAcc> sOpAcc;
+        static livestate::LiveCache<std::unordered_map<uint64_t, OpAcc>> sOpAcc;
 
         const float tx = float(transforms.objectToWorld[3][0]);
         const float ty = float(transforms.objectToWorld[3][1]);
@@ -31649,8 +32626,8 @@ namespace dxvk {
 
       // --- verify adjudication (replay result parked at entry vs the full
       // path's authoritative output; bit-exact or the VS is out) ---
-      if (s_xtReplayPending.active && s_xtReplayPending.vsKey == xtCtl.vsKey) {
-        const XtReplayPending& pd = s_xtReplayPending;
+      if (xtReplayPending().active && xtReplayPending().vsKey == xtCtl.vsKey) {
+        const XtReplayPending& pd = xtReplayPending();
         const bool matsSame =
              std::memcmp(&pd.t.objectToWorld,    &transforms.objectToWorld,    sizeof(Matrix4)) == 0
           && std::memcmp(&pd.t.objectToView,     &transforms.objectToView,     sizeof(Matrix4)) == 0
@@ -31668,11 +32645,11 @@ namespace dxvk {
           && !m_currentDrawIsBoneTransformed;
         if (matsSame && flagsSame) {
           ++s_xtReplayStats.verifyOk;
-          if (s_xtReplayPending.rec != nullptr) {
-            ++s_xtReplayPending.rec->verifiedOk;
-            s_xtReplayPending.rec->lastUseFrame = m_context->m_device->getCurrentFrameId();
-            if (s_xtReplayPending.rec->hitsSinceCap != 0xFFFFu) {
-              ++s_xtReplayPending.rec->hitsSinceCap;  // v6.2.1 liveness
+          if (xtReplayPending().rec != nullptr) {
+            ++xtReplayPending().rec->verifiedOk;
+            xtReplayPending().rec->lastUseFrame = m_context->m_device->getCurrentFrameId();
+            if (xtReplayPending().rec->hitsSinceCap != 0xFFFFu) {
+              ++xtReplayPending().rec->hitsSinceCap;  // v6.2.1 liveness
             }
           }
         } else {
@@ -31761,7 +32738,7 @@ namespace dxvk {
                               pd.t.objectToWorld[3][2], ")",
             " -- VS quarantined from replay this session"));
         }
-        s_xtReplayPending.active = false;
+        xtReplayPending().active = false;
       }
 
       // --- record refresh from this full run ---
@@ -32071,7 +33048,7 @@ namespace dxvk {
         uint32_t ineligBits = 0;
         if (m_lastExtractUsedFallback || m_lastClassifierSaidUi)   ineligBits |= 1u;
         if (m_currentDrawIsBoneTransformed)                        ineligBits |= 2u;
-        if (!(m_zUpSettled && m_yFlipSettled && m_lhSettled))      ineligBits |= 4u;
+        if (!(m_yFlipSettled && m_lhSettled))      ineligBits |= 4u;
         if (transforms.instancesToObject != nullptr
             || transforms.isFanoutBatch)                           ineligBits |= 8u;
         if (!(m_projStage == 0 && m_projSlot < 8u && rr.projSrcValid)) ineligBits |= 16u;
@@ -32592,13 +33569,8 @@ namespace dxvk {
       const uint32_t bi = geo.boneInstanceIndex;
       descHash = XXH3_64bits_withSeed(&bi, sizeof(bi), descHash);
     }
-    // NV-DXVK: per-instance skinning base also differentiates the skinned output,
-    // so a draw with a non-zero bone base must not share a BLAS with base-0 geometry
-    // of the same descriptor (e.g. instanced dropship vs non-instanced hull).
-    if (geo.boneIndexBase != 0) {
-      const uint32_t bb = geo.boneIndexBase;
-      descHash = XXH3_64bits_withSeed(&bb, sizeof(bb), descHash);
-    }
+    // boneIndexBase is not mixed in: it is a position in the game's per-frame bone
+    // packing, so it changes while the character does not. boneHash tells poses apart.
     const XXH64_hash_t layoutHash = hashVertexLayout(geo);
 
     // Compute the safe byte range available for position and texcoord data.
@@ -32815,7 +33787,6 @@ namespace dxvk {
     out.posOffset = geo.positionBuffer.offsetFromSlice();
     XXH64_hash_t descHash = hashGeometryDescriptor(geo.indexCount, vertexCount, indexType, topology);
     if (geo.boneInstanceIndex != 0) { const uint32_t bi = geo.boneInstanceIndex; descHash = XXH3_64bits_withSeed(&bi, sizeof(bi), descHash); }
-    if (geo.boneIndexBase != 0)     { const uint32_t bb = geo.boneIndexBase;     descHash = XXH3_64bits_withSeed(&bb, sizeof(bb), descHash); }
     out.descHash   = descHash;
     out.layoutHash = hashVertexLayout(geo);
     out.posLength = geo.positionBuffer.length();
@@ -33012,7 +33983,10 @@ namespace dxvk {
     //
     // So the capture happens on the FRAME THREAD at the seam and lands here;
     // the append only moves it into the item.
-    MatSnapshot matSnap;  bool hasMatSnap = false;
+    // Optional because this slot is a stack local at the top of SubmitDraw: by
+    // value, every draw -- filtered ones included -- built and destroyed ~200
+    // Com/Rc/texture refs that only a routed draw fills.
+    std::optional<MatSnapshot> matSnap;  bool hasMatSnap = false;
 
     // ==================================================================
     // NV-DXVK [XfDefer] 2026-08-19f: THE BONE PALETTE SOURCE.
@@ -33130,7 +34104,7 @@ namespace dxvk {
       // MatSnapshot is an aggregate with no user-defined move, so a moved-from
       // copy still holds the same CbCap::pinned raw pointers. The flag, not the
       // pointer, is what says who owns them -- the append clears it.
-      if (hasMatSnap) { matSnap.releasePins(); hasMatSnap = false; }
+      if (hasMatSnap) { matSnap->releasePins(); hasMatSnap = false; }
     }
     // [XfDefer] §5.4: PREPARE THIS SLOT FOR A REPLAY.
     //
@@ -33265,8 +34239,8 @@ namespace dxvk {
     // draws never have hasMatSnap (the seam capture is chain-only), so their
     // path is unchanged.
     if (pend.hasMatSnap) {
-      src.ps   = &pend.matSnap.ps;
-      src.snap = &pend.matSnap;
+      src.ps   = &pend.matSnap->ps;
+      src.snap = &*pend.matSnap;
       return src;
     }
     if (!s_xfDeferExecuting) {
@@ -33443,6 +34417,10 @@ namespace dxvk {
       // arenaBacked gates deferral in the first place.
       DrawSnapshot* snap = nullptr;
       bool          snapValid = false;
+      // Same reason, same handling: per-draw scratch the deferred half reads.
+      // The string is swapped in and out, so its capacity stays with the slot.
+      std::string   vsHashCache;
+      bool          boneTransformed = false;
       // The matsys material bound for THIS draw. It rides the Slot for exactly
       // the reason snap/snapValid do: t_matsysMatPtr is thread_local, the bind
       // hook writes it on the FRAME thread, and the deferred half runs on a
@@ -33524,9 +34502,15 @@ namespace dxvk {
 
     // Frame thread, AFTER the slot at `index` is filled. The release store is
     // what publishes every preceding write in this slot to the worker.
+    //
+    // seq_cst here and on the worker's sleep path in run(): each side stores its
+    // own flag and then loads the other's. With release/acquire both loads can
+    // pass the stores, so the producer sees "awake", the worker sees "empty",
+    // and nobody notifies. 2026-12-24: hung in join() with one slot outstanding
+    // and sleeping=1.
     void commit(uint64_t index) {
-      published.store(index + 1, std::memory_order_release);
-      if (sleeping.load(std::memory_order_acquire)) {
+      published.store(index + 1, std::memory_order_seq_cst);
+      if (sleeping.load(std::memory_order_seq_cst)) {
         std::lock_guard<std::mutex> lk(mu);
         cv.notify_one();
       }
@@ -33620,10 +34604,10 @@ namespace dxvk {
         }
         spins = 0;
         std::unique_lock<std::mutex> lk(mu);
-        sleeping.store(true, std::memory_order_release);
+        sleeping.store(true, std::memory_order_seq_cst);   // pairs with commit()
         cv.wait(lk, [this]() {
           return quit.load(std::memory_order_acquire)
-              || published.load(std::memory_order_acquire)
+              || published.load(std::memory_order_seq_cst)
                    != consumed.load(std::memory_order_relaxed);
         });
         sleeping.store(false, std::memory_order_release);
@@ -33677,9 +34661,13 @@ namespace dxvk {
       D3D11Rtx::m_drawSnapCur   = s.snap;
       D3D11Rtx::m_drawSnapValid = s.snapValid;
       t_matsysMatPtr            = s.matsysMatPtr;
+      D3D11Rtx::m_currentDrawIsBoneTransformed = s.boneTransformed;
+      D3D11Rtx::m_currentVsHashCache.swap(s.vsHashCache);
 
       self->SubmitDrawDeferred(ctx);
 
+      // Back into the slot: an aborted draw is replayed from it at the join.
+      D3D11Rtx::m_currentVsHashCache.swap(s.vsHashCache);
       D3D11Rtx::m_drawSnapCur   = prevSnap;
       D3D11Rtx::m_drawSnapValid = prevValid;
       t_matsysMatPtr            = prevMat;
@@ -33861,6 +34849,8 @@ namespace dxvk {
     s.snap         = m_drawSnapCur;
     s.snapValid    = m_drawSnapValid;
     s.matsysMatPtr = t_matsysMatPtr;
+    s.vsHashCache.assign(m_currentVsHashCache);
+    s.boneTransformed = m_currentDrawIsBoneTransformed;
     s.aborted      = false;
     m_xfChain->commit(idx);
   }
@@ -33932,6 +34922,9 @@ namespace dxvk {
       m_drawSnapCur   = s.snap;
       m_drawSnapValid = s.snapValid;
       t_matsysMatPtr  = s.matsysMatPtr;
+      const bool prevBone = m_currentDrawIsBoneTransformed;
+      m_currentDrawIsBoneTransformed = s.boneTransformed;
+      m_currentVsHashCache.swap(s.vsHashCache);
       {
         // NV-DXVK [XfDefer] slice 4: THE REPLAY SCOPE -- see s_xfReplaying. RAII
         // for the same reason the worker's ScopeGuard is: the moved body has
@@ -33942,6 +34935,8 @@ namespace dxvk {
         } replayGuard;
         SubmitDrawDeferred(rc);
       }
+      m_currentVsHashCache.swap(s.vsHashCache);
+      m_currentDrawIsBoneTransformed = prevBone;
       m_drawSnapCur   = prevSnap;
       m_drawSnapValid = prevValid;
       t_matsysMatPtr  = prevMat;
@@ -34013,6 +35008,43 @@ namespace dxvk {
       // a stack local of whatever SubmitDraw is on the call stack, and that
       // frame releases its own pins when it unwinds.
     }
+  }
+
+  bool D3D11Rtx::recycleReloadableState() {
+    // Minimised: no EndFrame is coming to flush the draws captured before the
+    // pause, so flush them here. The caller retries on the next present, after
+    // draining the CS work this emits.
+    if (s_presentBlocked.load(std::memory_order_relaxed)) {
+      xfChainJoin();   // the worker appends to `staged`
+      if (m_geoBatch != nullptr
+          && !(m_geoBatch->items.empty() && m_geoBatch->staged.empty()
+               && m_geoBatch->replayArena.empty())) {
+        flushGeometryBatch();
+        return false;
+      }
+    }
+    // EndFrame's flushGeometryBatch joined the chain and emptied the arenas. If
+    // anything is in either, a frame is in progress and its draws would be lost.
+    if (m_xfChain != nullptr
+        && m_xfChain->consumed.load(std::memory_order_acquire)
+             != m_xfChain->published.load(std::memory_order_acquire))
+      return false;
+    if (m_geoBatch != nullptr
+        && !(m_geoBatch->items.empty() && m_geoBatch->staged.empty()
+             && m_geoBatch->replayArena.empty()))
+      return false;
+    m_xfChain.reset();    // joins the worker; xfChainEnsureStarted recreates it
+    m_geoBatch.reset();   // SubmitDraw recreates it
+    // This thread's shortcuts into caches and records that are about to go.
+    m_drawSnapCur = nullptr;
+    m_drawSnapValid = false;
+    s_xtVsLocCur = nullptr;
+    s_rpBatchVs = nullptr;
+    s_rpBatchSet = nullptr;
+    s_rpBatchRec = nullptr;
+    s_xtReplayLastVs = nullptr;
+    s_xtReplayLastRec = nullptr;
+    return true;
   }
 
   // NV-DXVK [BatchJoin]: watchdog for flushGeometryBatch's worker join.
@@ -37397,6 +38429,9 @@ namespace dxvk {
   // [XfDefer] step 4c: the two PER-DRAW verdict flags. See the declarations.
   thread_local bool     D3D11Rtx::m_lastDrawCaptured     = false;
   thread_local bool     D3D11Rtx::m_lastDrawFilteredAsUI = false;
+  // Per-draw scratch carried across the seam by XfChain::Slot.
+  thread_local std::string D3D11Rtx::m_currentVsHashCache;
+  thread_local bool     D3D11Rtx::m_currentDrawIsBoneTransformed = false;
 
   void D3D11Rtx::captureDrawSnapshot(uint32_t drawIndex, bool indexed,
                                      uint32_t count, uint32_t start,
@@ -38891,6 +39926,148 @@ namespace dxvk {
     }
   }
 
+  // The engine draws only the props this view needs. Every other prop in its list
+  // is just as much there for a shadow or a reflection, so it is submitted here,
+  // with the material and geometry the engine last drew that mesh and skin with.
+  static void nativePropsSubmitUndrawn(std::vector<DrawWorkItem>& items, uint32_t frame, bool (*isPrepass)(const DrawCallState&)) {
+    const float range = NativePropOptions::nativeStaticPropsRange();
+    if (range <= 0.0f || items.empty())
+      return;
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> lk(nf.mu);
+    nf.begin(frame);
+    if (nf.props.empty())
+      return;
+
+    int live = -1;   // a prop the engine drew this frame: this frame's camera
+    const bool log = (frame & 0xFFu) == 0u;
+    std::string who;
+    uint32_t nMixed = 0;
+    uint32_t nDraws = 0, nSingle = 0, nDrawn = 0, nAdded = 0, nItems = 0;
+    for (size_t n = 0; n < items.size(); ++n) {
+      DrawWorkItem& it = items[n];
+      const auto part = nf.partsRt.find(it.dcs.getGeometryData().positionBuffer.buffer().ptr());
+      DrawCallTransforms& td = it.dcs.modifyTransformData();
+      if (part == nf.partsRt.end() || td.isSubView || isPrepass(it.dcs))
+        continue;
+      const bool single = td.instancesToObject == nullptr;
+      const size_t count = single ? 1u : td.instancesToObject->size();
+      std::set<uint8_t> skins;
+      size_t listed = 0;
+      for (size_t k = 0; k < count; ++k) {
+        const int i = nf.find(part->second.model, single ? td.objectToWorld : (*td.instancesToObject)[k]);
+        if (i < 0) continue;
+        nDrawn += nf.drawn[size_t(i)] != frame ? 1u : 0u;
+        nf.drawn[size_t(i)] = frame;
+        skins.insert(nf.props[size_t(i)].skin);
+        ++listed;
+        if (single) {
+          // One identity per prop, however the engine drew it: placed by the list.
+          ++nSingle;
+          td.prevInstancesToObjectOwner = td.instancesToObject = std::make_shared<const std::vector<Matrix4>>(1u, nf.props[size_t(i)].m);
+          td.prevInstancesToObject = td.instancesToObject.get();
+          td.isFanoutBatch = true;
+          td.objectToWorld = Matrix4();
+          td.objectToView = td.worldToView;
+          td.stablePropId = 0ull;
+        }
+      }
+      if (log && skins.empty()) {
+        const Matrix4& t = single ? td.objectToWorld : (*td.instancesToObject)[0];
+        float best = 1e9f;
+        for (int i : nf.byModel[size_t(part->second.model)])
+          best = std::min(best, length(nf.props[size_t(i)].pos - Vector3(t[3][0], t[3][1], t[3][2])));
+        if (who.size() < 400u) who += str::format(" unlisted{", static_cast<const char*>(nf.src[nf.byModel[size_t(part->second.model)][0]].model) + 4,
+          " lod=", part->second.lod, " single=", single, " n=", count, " at=", t[3][0], ",", t[3][1], ",", t[3][2], " nearest=", best, "}");
+      }
+      if (!skins.empty()) {
+        ++nDraws;
+        td.isEngineListed = listed == count;
+        nMixed += listed == count ? 0u : 1u;
+        live = int(n);
+        nf.viewPath = td.worldToViewPathId; nf.viewW = td.viewportWidth; nf.viewH = td.viewportHeight;
+      } else if (nf.skinsOf[size_t(part->second.model)] == 1) {
+        skins.insert(uint8_t(0));   // a scripted object with the same mesh, and only one material it can have
+      }
+      for (uint8_t skin : skins) {
+        NativeFeed::Template& t = nf.templates[{ part->second.id, skin }];
+        if (t.frame != 0u && frame - t.frame < 64u) continue;
+        t.params = it.params;
+        t.dcs = it.dcs;
+        t.frame = frame;
+      }
+    }
+
+    // No listed prop in view: any other draw that got its camera the same way will do.
+    for (size_t n = 0; n < items.size() && live < 0 && nf.viewW > 0.0f; ++n) {
+      const DrawCallTransforms& td = items[n].dcs.getTransformData();
+      if (!td.isSubView && td.worldToViewPathId == nf.viewPath && td.viewportWidth == nf.viewW && td.viewportHeight == nf.viewH)
+        live = int(n);
+    }
+
+    uint32_t nNoTemplate = 0;
+    if (live >= 0) {
+      const DrawCallTransforms view = items[size_t(live)].dcs.getTransformData();
+      uint32_t id = items.back().seq;
+      const Vector3 cam(g_engineMainCamOrigin[0], g_engineMainCamOrigin[1], g_engineMainCamOrigin[2]);
+      // ponytail: walks every prop each frame; a spatial walk if it shows in a profile.
+      std::map<std::pair<int, uint8_t>, std::vector<Matrix4>> missing;
+      for (size_t i = 0; i < nf.props.size(); ++i) {
+        const NativeFeed::Prop& p = nf.props[i];
+        const float d = length(p.pos - cam);
+        if (nf.drawn[i] == frame || d > std::min(range, p.fade)) continue;
+        const int lod = nf.lodAt(p.model, d);
+        for (const NativeFeed::Part& part : nf.partsOf[size_t(p.model)])
+          if (part.lod == lod) missing[{ part.id, p.skin }].push_back(p.m);
+      }
+      for (auto& m : missing) {
+        const auto t = nf.templates.find(m.first);
+        if (t == nf.templates.end()) {
+          nNoTemplate += uint32_t(m.second.size());
+          if (log)
+            for (size_t mo = 0; mo < nf.partsOf.size(); ++mo)
+              for (const NativeFeed::Part& q : nf.partsOf[mo])
+                if (q.id == m.first.first)
+                  who += str::format(" noTemplate{", static_cast<const char*>(nf.src[nf.byModel[mo][0]].model) + 4,
+                    " lod=", q.lod, " skin=", uint32_t(m.first.second), " n=", m.second.size(), "}");
+          continue;
+        }
+        nAdded += uint32_t(m.second.size());
+        ++nItems;
+        DrawWorkItem it;
+        it.params = t->second.params;
+        it.dcs = t->second.dcs;
+        it.seq = it.dcs.drawCallID = ++id;
+        it.dcs.residentKey = it.dcs.residentIdentity = it.dcs.residentEngineHandle = it.dcs.residentGenHash = 0ull;
+        it.dcs.residentSrcVertexBuffer = it.dcs.residentSrcIndexBuffer = 0ull;
+        it.dcs.residentPredictHit = false;
+        RasterGeometry& geo = it.dcs.modifyGeometryData();
+        geo.gpuCapture.reset();   // that capture belonged to the frame it was made in
+        geo.captureEligible = false;
+        geo.captureIdentityKey = 0ull;
+        DrawCallTransforms& td = it.dcs.modifyTransformData();
+        td.worldToView = td.objectToView = view.worldToView;
+        td.viewToProjection = view.viewToProjection;
+        td.worldToViewPathId = view.worldToViewPathId;
+        td.viewportWidth = view.viewportWidth;
+        td.viewportHeight = view.viewportHeight;
+        td.objectToWorld = Matrix4();
+        td.stablePropId = 0ull;
+        td.isFanoutBatch = true;
+        td.isEngineListed = true;
+        td.prevInstancesToObjectOwner = td.instancesToObject = std::make_shared<const std::vector<Matrix4>>(std::move(m.second));
+        td.prevInstancesToObject = td.instancesToObject.get();
+        items.push_back(std::move(it));
+      }
+    }
+    if (log)
+      Logger::warn(str::format("[NativeFeed] f=", frame, " range=", range, " props=", nf.props.size(),
+        " | engine draws=", nDraws, " single=", nSingle, " mixed=", nMixed, " propsDrawn=", nDrawn,
+        " | added=", nAdded, " in ", nItems, " noTemplate=", nNoTemplate, " templates=", nf.templates.size(),
+        " | prepass=", nf.nCov, " noTarget=", nf.nNoRt, " live=", live, " |", who));
+    nf.nCov = nf.nNoRt = 0;
+  }
+
   void D3D11Rtx::flushGeometryBatch() {
     pinDeferVerifyFrame();
     // [XfDefer] §5.2/§5.4: DRAIN THE CHAIN FIRST. This is the happens-before the
@@ -39256,10 +40433,13 @@ namespace dxvk {
     // workers, inside the drained window — pre-pass (ordered), shards
     // (parallel by BLAS), tail (ordered). By Phase C below, every sidecar is
     // final and dxvk-cs only consumes.
+    nativePropsSubmitUndrawn(items, m_context->m_device->getCurrentFrameId(),
+      [](const DrawCallState& d) { return d.getMaterialData().sourcePsWritesCoverageMask; });
+
     if (shardOn && n > 0) {
-      static thread_local std::vector<SceneManager::ShardedDrawBatchItem> sShardBatch;
+      static thread_local livestate::LiveTlsCache<std::vector<SceneManager::ShardedDrawBatchItem>> sShardBatch;
       sShardBatch.clear();
-      sShardBatch.reserve(n);
+      sShardBatch.reserve(items.size());
       for (DrawWorkItem& it : items) {
         sShardBatch.push_back(SceneManager::ShardedDrawBatchItem { &it.dcs, &it.p2b });
       }
@@ -39551,7 +40731,7 @@ namespace dxvk {
     // block: sourceIsUnlitUI and blendMode are read by the game thread before
     // EmitCs, so a raced blend state is a wrong material on screen.
     const bool useSnap = pend.hasMatSnap;
-    const auto* psShader = useSnap ? pend.matSnap.ps.shader.ptr()
+    const auto* psShader = useSnap ? pend.matSnap->ps.shader.ptr()
                                    : m_context->m_state.ps.shader.ptr();
     const auto* cs = psShader ? psShader->GetCommonShader() : nullptr;
     if (cs) {
@@ -39560,7 +40740,7 @@ namespace dxvk {
         && cs->FindResourceSlot("g_fontBounds") != UINT32_MAX
         && cs->FindResourceSlot("g_imgBounds")  != UINT32_MAX;
     }
-    D3D11BlendState* bs = useSnap ? pend.matSnap.omCbState.ptr()
+    D3D11BlendState* bs = useSnap ? pend.matSnap->omCbState.ptr()
                                   : m_context->m_state.om.cbState;
     if (bs) {
       D3D11_BLEND_DESC1 bd = {};
@@ -39625,6 +40805,335 @@ namespace dxvk {
   static bool fmdSeenOnceCapped(SetT& seen, const KeyT& key, size_t cap) {
     std::lock_guard<std::mutex> lk(g_fmdDiagMutex);
     return seen.size() < cap && seen.insert(key).second;
+  }
+
+  // What the engine's own shaders do with two textures Remix would multiply into albedo
+  // (read out of the shipped prop shaders, 2026-12-23):
+  //   cloudMaskTexture  a moving cloud shadow. Sampled by WORLD position through
+  //                     c_cloudRel* and multiplied into the sun's colour, never albedo.
+  //   cavityTexture     on model shaders (g_modelInst) scales the specular term only. On
+  //                     grass it averages 5% bright, so as albedo it painted it black.
+  // World (BSP) shaders keep their cavity: they were read separately and do scale colour.
+  // Free functions on purpose: a new block inside FillMaterialData can rename its
+  // thread_locals, which a live patch cannot survive.
+  static void dropNonAlbedoTextures(TextureRef& cloudMask, TextureRef& cavity, const D3D11CommonShader* psc) {
+    if (psc == nullptr) return;
+    if (cloudMask.isValid() && psc->ReadsCBField("CBufCommonPerCamera", "c_cloudRelConst"))
+      cloudMask = TextureRef();
+    if (cavity.isValid() && psc->FindResourceSlot("g_modelInst") != UINT32_MAX)
+      cavity = TextureRef();
+  }
+
+  // A slot the shader does not declare still holds whatever an earlier draw bound.
+  // Without reflection data, every slot is allowed.
+  static bool psMaySample(const D3D11PixelShader* ps, uint32_t slot) {
+    const D3D11CommonShader* cs = ps != nullptr ? ps->GetCommonShader() : nullptr;
+    return cs == nullptr || cs->DeclaresResourceAtSlot(slot) || cs->GetResourceNamesAndSlots().empty();
+  }
+
+  // The engine's particle material, whether its cards arrive as points or as finished triangles.
+  static bool psIsSpriteCard(const D3D11PixelShader* ps) {
+    const D3D11CommonShader* cs = ps != nullptr ? ps->GetCommonShader() : nullptr;
+    return cs != nullptr && cs->FindCBuffer("CBufSpriteCard") != nullptr;
+  }
+
+  // The game's heat haze: it samples the finished picture behind it (RefractTexture)
+  // at an offset and outputs that, so it has no surface of its own. As geometry it
+  // became a solid card (2026-12-24, dark squares in the sky). Refraction that also
+  // tints or reflects is glass or water, and stays.
+  // captureHeatHaze records how it bends the picture instead.
+  static bool psOnlyBendsBackground(const D3D11PixelShader* ps) {
+    const D3D11CommonShader* cs = ps != nullptr ? ps->GetCommonShader() : nullptr;
+    return cs != nullptr
+        && cs->FindResourceSlot("RefractTexture")     != UINT32_MAX
+        && cs->FindResourceSlot("RefractTintTexture") == UINT32_MAX
+        && cs->FindResourceSlot("EnvmapTexture")      == UINT32_MAX;
+  }
+
+  // Model shaders multiply the albedo sample by c_albedoTint, in linear space, which is
+  // where the texture stage runs for sRGB textures. The stage would tint emissive as well,
+  // which the engine does not, so materials with an emissive texture are left alone.
+  // Returns the factor as packed ARGB; opaque white = no tint.
+  template<typename Snap>
+  static uint32_t engineAlbedoTint(const Snap& snap, const D3D11CommonShader* psc, bool hasEmissive) {
+    if (psc == nullptr || hasEmissive || psc->FindResourceSlot("g_modelInst") == UINT32_MAX) return 0xFFFFFFFFu;
+    const auto loc = psc->FindCBField("CBufUberStatic", "c_albedoTint");
+    if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return 0xFFFFFFFFu;
+    const uint8_t* base = snap.cbBase(loc->slot);
+    const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+    float t[3];
+    if (base == nullptr || at + sizeof(t) > snap.cbByteWidth(loc->slot)) return 0xFFFFFFFFu;
+    std::memcpy(t, base + at, sizeof(t));
+    uint32_t packed = 0xFFu;
+    for (float c : t) {
+      if (!(c >= 0.0f && c <= 1.0f)) return 0xFFFFFFFFu;   // the factor is 8-bit unorm; ponytail: tints above 1 are not applied
+      packed = (packed << 8) | uint32_t(std::lround(c * 255.0f));
+    }
+    return packed;
+  }
+
+  // c_opacity of a running water sheet, in the alpha of the packed factor the surface carries.
+  // opaque_surface_material_interaction.slangh reads it for that material only.
+  template<typename Snap>
+  static uint32_t withWaterOpacity(uint32_t factor, const Snap& snap, const D3D11CommonShader* psc) {
+    if (psc == nullptr || (psc->FindResourceSlot("layerBlendTexture") == UINT32_MAX
+        && (psc->FindResourceSlot("uvDistortionTexture") == UINT32_MAX || psc->FindResourceSlot("uvDistortion2Texture") == UINT32_MAX))) return factor;
+    const auto loc = psc->FindCBField("CBufUberStatic", "c_opacity");
+    if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return factor;
+    const uint8_t* base = snap.cbBase(loc->slot);
+    const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+    float v = 1.0f;
+    if (base == nullptr || at + sizeof(float) > snap.cbByteWidth(loc->slot)) return factor;
+    std::memcpy(&v, base + at, sizeof(float));
+    return std::isfinite(v) ? (factor & 0x00FFFFFFu) | (uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)) << 24) : factor;
+  }
+
+  // A blended surface that does not flow but has a layerBlendTexture (PS 278fe1da, the glowing trim
+  // behind the lobby's START door). Same opacity as the layer-blend sheet in rtx_uv_distortion.h,
+  // so it goes in as one with no flow. The entry also keeps it from being hidden as a sky cloud.
+  template<typename Snap>
+  static void captureLayerBlend(const Snap& snap, const D3D11CommonShader* psc,
+                                Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    const auto ramp = psc->FindCBField("CBufUberStatic", "c_layerBlendRamp");
+    if (!ramp || !ramp->used || ramp->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT || snap.omCbState == nullptr) return;
+    D3D11_BLEND_DESC1 state = {};
+    snap.omCbState->GetDesc1(&state);
+    if (!state.RenderTarget[0].BlendEnable) return;
+    const uint32_t slot = psc->FindResourceSlot("layerBlendTexture");
+    auto* srv = slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[slot].ptr() : nullptr;
+    if (srv == nullptr || srv->GetResourceType() != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+    const uint8_t* base = snap.cbBase(ramp->slot);
+    const size_t at = size_t(snap.ps.constantBuffers[ramp->slot].constantOffset) * 16 + ramp->offset;
+    if (base == nullptr || at + sizeof(float) > snap.cbByteWidth(ramp->slot)) return;
+    UvDistortion d = {};
+    d.uv1X[0] = d.uv1Y[1] = d.uv2X[0] = d.uv2Y[1] = d.uv3X[0] = d.uv3Y[1] = 1.0f;
+    std::memcpy(&d.intensity2[0], base + at, sizeof(float));
+    d.intensity2[1] = -1024.0f;
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = distortion2 = TextureRef(srv->GetImageView());
+    detail = TextureRef();
+  }
+
+  // The game's unlit blended sheets (clouds, mist, waterfalls, haze; PS 102b2a1d, 8bcd6129): no normal
+  // map and no lights in the shader, which writes, blended ONE + INV_SRC_ALPHA,
+  //   colour  = limit(albedo * c_albedoTint * vertexColour) + emissive
+  //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity
+  //           * saturate(distance * DistanceFadeScale + Bias) * max(0, lerp(Inner, Outer, (1-|N.V|)^Exponent))
+  // Goes in as a UvDistortion entry marked -2048; rtx_uv_distortion.h says what is where.
+  template<typename Snap>
+  static void captureUnlitSheet(const Snap& snap, const D3D11CommonShader* psc,
+                                Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    if (snap.omCbState == nullptr || psc->FindResourceSlot("normalTexture") != UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_albedoTint")) return;
+    // Some take their coordinates as they come (PS 785e832d). Those look like the game's screen
+    // and panel UI, which is the one kind that is never fogged.
+    const bool scrolls = psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX");
+    if (!scrolls && !psc->ReadsCBField("CBufUberStatic", "c_fogColorFactor")) return;
+    D3D11_BLEND_DESC1 state = {};
+    snap.omCbState->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    if (!rt.BlendEnable || rt.SrcBlend != D3D11_BLEND_ONE || rt.DestBlend != D3D11_BLEND_INV_SRC_ALPHA) return;
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    // False when the shader does not use the field, which keeps the neutral value.
+    const auto get = [&](const char* field, float* dst, size_t count) {
+      const auto loc = psc->FindCBField("CBufUberStatic", field);
+      if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base == nullptr || at + count * sizeof(float) > snap.cbByteWidth(loc->slot)) return false;
+      std::memcpy(dst, base + at, count * sizeof(float));
+      return true;
+    };
+    const Rc<DxvkImageView> albedo = view("albedoTexture");
+    const Rc<DxvkImageView> mask = view("opacityMultiplyTexture");
+    UvDistortion d = {};
+    float tint[3] = { 1.0f, 1.0f, 1.0f };
+    float scale = 0.0f, bias = 1.0f, exponent = 1.0f, inner = 1.0f, outer = 1.0f, opacity = 1.0f;
+    d.uv1X[0] = d.uv1Y[1] = 1.0f;
+    if (albedo == nullptr || (scrolls && (!get("c_uv1RotScaleX", d.uv1X, 2) || !get("c_uv1RotScaleY", d.uv1Y, 2)))) return;
+    get("c_uv1Translate", d.uv1T, 2);
+    get("c_albedoTint", tint, 3);
+    get("c_opacity", &opacity, 1);
+    if (get("c_alphaDistanceFadeScale", &scale, 1)) get("c_alphaDistanceFadeBias", &bias, 1);
+    if (get("c_alphaEdgeFadeExponent", &exponent, 1)) { get("c_alphaEdgeFadeInner", &inner, 1); get("c_alphaEdgeFadeOuter", &outer, 1); }
+    // The mask has coordinates of its own in some of them, and shares the albedo's in the rest.
+    if (!get("c_uv2RotScaleX", d.uv2X, 2) || !get("c_uv2RotScaleY", d.uv2Y, 2) || !get("c_uv2Translate", d.uv2T, 2)) {
+      std::memcpy(d.uv2X, d.uv1X, sizeof(d.uv1X));
+      std::memcpy(d.uv2Y, d.uv1Y, sizeof(d.uv1Y));
+      std::memcpy(d.uv2T, d.uv1T, sizeof(d.uv1T));
+    }
+    for (int i = 0; i < 2; ++i) {   // the shader is handed uv3 relative to uv1, which is then exactly the tint
+      d.uv3X[i] = tint[0] * d.uv1X[i] + tint[1] * d.uv1Y[i];
+      d.uv3Y[i] = tint[2] * d.uv1X[i];
+    }
+    d.uv3T[0] = scale;
+    d.uv3T[1] = bias;
+    d.intensity[0] = exponent;
+    d.intensity[1] = inner * opacity;
+    d.intensity2[0] = outer * opacity;
+    d.intensity2[1] = -2048.0f;
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = TextureRef(albedo);
+    distortion2 = mask != nullptr ? TextureRef(mask) : TextureRef();
+    detail = TextureRef();
+    if (isNew)
+      Logger::info(str::format("[UnlitSheet] #", id, " tint=", tint[0], ",", tint[1], ",", tint[2], " opacity=", opacity, " mask=", mask != nullptr ? 1 : 0,
+        " distance=", scale, ",", bias, " edge=", exponent, ",", inner, ",", outer));
+  }
+
+  // The game's flowing liquids: see rtx_uv_distortion.h for what the shader does.
+  template<typename Snap>
+  static void captureUvDistortion(const Snap& snap, const D3D11CommonShader* psc,
+                                  Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    if (psc == nullptr) return;
+    if (!psc->ReadsCBField("CBufUberStatic", "c_uvDistortionIntensity")) {
+      captureLayerBlend(snap, psc, entry, distortion, distortion2, detail);
+      psc->FindResourceSlot("layerBlendTexture") == UINT32_MAX ? captureUnlitSheet(snap, psc, entry, distortion, distortion2, detail) : void();
+      return;
+    }
+    const uint32_t slot  = psc->FindResourceSlot("uvDistortionTexture");
+    const uint32_t slot2 = psc->FindResourceSlot("uvDistortion2Texture");
+    const auto first = psc->FindCBField("CBufUberStatic", "c_uv1RotScaleX");
+    const auto last  = psc->FindCBField("CBufUberStatic", "c_uvDistortion2Intensity");
+    if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || !first || !last
+        || first->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+        || last->offset + 8 != first->offset + sizeof(UvDistortion)) return;
+
+    const auto view = [&](uint32_t s) {
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    const auto read = [&](uint32_t cb, size_t offset, void* dst, size_t size) {
+      const uint8_t* base = snap.cbBase(cb);
+      const size_t at = size_t(snap.ps.constantBuffers[cb].constantOffset) * 16 + offset;
+      if (base == nullptr || at + size > snap.cbByteWidth(cb)) return false;
+      std::memcpy(dst, base + at, size);
+      return true;
+    };
+
+    const auto time = psc->FindCBField("CBufCommonPerCamera", "c_gameTime");
+    float now = 0.0f;
+    if (snap.sceneManager != nullptr && time && time->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+        && read(time->slot, time->offset, &now, sizeof(now)))
+      snap.sceneManager->setEngineGameTime(now);
+
+    UvDistortion d;
+    const Rc<DxvkImageView> texture = view(slot);
+    Rc<DxvkImageView> texture2 = view(slot2);
+    if (texture == nullptr || !read(first->slot, first->offset, &d, sizeof(d))) return;
+    // Blended only: an unblended shader mixes two sets of maps with it, which is something else.
+    const auto ramp = psc->FindCBField("CBufUberStatic", "c_layerBlendRamp");
+    D3D11_BLEND_DESC1 state = {};
+    if (snap.omCbState != nullptr) snap.omCbState->GetDesc1(&state);
+    if (texture2 == nullptr && ramp && ramp->used && state.RenderTarget[0].BlendEnable) {
+      const Rc<DxvkImageView> blend = view(psc->FindResourceSlot("layerBlendTexture"));
+      if (blend != nullptr && read(first->slot, ramp->offset, &d.intensity2[0], sizeof(float))) {
+        d.intensity2[1] = -1024.0f;   // the mark for this kind, see rtx_uv_distortion.h
+        texture2 = blend;
+      }
+    }
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = TextureRef(texture);
+    distortion2 = texture2 != nullptr ? TextureRef(texture2) : TextureRef();
+    // The moving ripples. The shader reads the detail slot of a flowing surface as slopes, so it
+    // must never hold a colour overlay. ponytail: none of the game's flowing shaders seen has one.
+    const Rc<DxvkImageView> ripples = view(psc->FindResourceSlot("detailNormalTexture"));
+    detail = ripples != nullptr ? TextureRef(ripples) : TextureRef();
+    if (isNew)
+      Logger::info(str::format("[UvDistortion] #", id,
+        " uv1=(", d.uv1X[0], ",", d.uv1X[1], " ", d.uv1Y[0], ",", d.uv1Y[1], ") t=(", d.uv1T[0], ",", d.uv1T[1], ")",
+        " uv2=(", d.uv2X[0], ",", d.uv2X[1], " ", d.uv2Y[0], ",", d.uv2Y[1], ") t=(", d.uv2T[0], ",", d.uv2T[1], ")",
+        " uv3=(", d.uv3X[0], ",", d.uv3X[1], " ", d.uv3Y[0], ",", d.uv3Y[1], ") t=(", d.uv3T[0], ",", d.uv3T[1], ")",
+        " intensity=(", d.intensity[0], ",", d.intensity[1], ") intensity2=(", d.intensity2[0], ",", d.intensity2[1], ")",
+        " tex2=", texture2 != nullptr ? 1 : 0, " time=", now));
+  }
+
+  // The shader of a captureLayerBlend surface. Those lie flat on a solid one and the game draws them
+  // over it, so they go in as decals: as plain geometry a ray hits either at random.
+  static bool isLayerBlendTrim(const D3D11PixelShader* ps) {
+    const D3D11CommonShader* psc = ps != nullptr ? const_cast<D3D11PixelShader*>(ps)->GetCommonShader() : nullptr;
+    return psc != nullptr && psc->FindResourceSlot("layerBlendTexture") != UINT32_MAX
+        && psc->FindResourceSlot("uvDistortionTexture") == UINT32_MAX
+        && psc->ReadsCBField("CBufUberStatic", "c_layerBlendRamp");
+  }
+
+  // Light sheets (CBufUberStatic alpha fades) and god rays (CBufBasicStatic c_godray*), both
+  // blended ONE + ONE. Their pixels are colour * alpha * fade, where the fade is
+  //   sheet:   saturate(dist * DistanceFadeScale + Bias) * lerp(Inner, Outer, (1-|N.V|)^Exponent)
+  //   god ray: saturate((distance to the sheet's plane - MinFadeDist) * Scale)
+  // Packs that for engineAdditiveFade in opaque_surface_material_blending.slangh. Bit 32 set =
+  // this is one. ponytail: distances are 8-unit steps up to 8184, edge values 1/15 steps.
+  template<typename Snap>
+  static uint64_t engineAdditiveFade(const Snap& snap, const D3D11CommonShader* psc, const D3D11CommonShader* vsc) {
+    if (psc == nullptr || vsc == nullptr || snap.omCbState == nullptr) return 0;
+    const bool sheet = psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale")
+                    || psc->ReadsCBField("CBufUberStatic", "c_alphaEdgeFadeExponent");
+    const bool ray = !sheet && vsc->ReadsCBField("CBufBasicStatic", "c_godrayScale");
+    // Any other Basic draw: the same colour * alpha, no fades (2026-12-24, dark streaks in the
+    // sky: coverage averaging replaced the sky with the streak's dimmer light).
+    // ponytail: c_modelInst.diffuseModulation is not applied; add it if such a draw is too bright.
+    const bool basic = !sheet && !ray && psc->FindCBField("CBufBasicStatic", "c_godrayScale")
+                    && psc->FindResourceSlot("BaseTexture") != UINT32_MAX;
+    if (!sheet && !ray && !basic) return 0;
+    D3D11_BLEND_DESC1 b;
+    snap.omCbState->GetDesc1(&b);
+    const auto& r = b.RenderTarget[0];
+    if (!r.BlendEnable || r.SrcBlend != D3D11_BLEND_ONE || r.DestBlend != D3D11_BLEND_ONE) return 0;
+    const auto get = [&](const char* cb, const char* field, float& v) {
+      const auto loc = psc->FindCBField(cb, field);
+      if (!loc || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base == nullptr || at + sizeof(float) > snap.cbByteWidth(loc->slot)) return false;
+      std::memcpy(&v, base + at, sizeof(float));
+      return std::isfinite(v);
+    };
+    float scale = 0.0f, bias = 0.0f, exponent = 1.0f, inner = 1.0f, outer = 1.0f;
+    if (sheet) {
+      // The formula reads exponent, inner, outer as consecutive floats; a build that moved them is not understood.
+      const auto e = psc->FindCBField("CBufUberStatic", "c_alphaEdgeFadeExponent");
+      const auto i = psc->FindCBField("CBufUberStatic", "c_alphaEdgeFadeInner");
+      const auto o = psc->FindCBField("CBufUberStatic", "c_alphaEdgeFadeOuter");
+      if (!e || !i || !o || i->offset != e->offset + 4 || o->offset != i->offset + 4
+          || !get("CBufUberStatic", "c_alphaDistanceFadeScale", scale) || !get("CBufUberStatic", "c_alphaDistanceFadeBias", bias)
+          || !get("CBufUberStatic", "c_alphaEdgeFadeExponent", exponent)
+          || !get("CBufUberStatic", "c_alphaEdgeFadeInner", inner) || !get("CBufUberStatic", "c_alphaEdgeFadeOuter", outer))
+        return 0;
+    } else if (ray) {
+      float minDist = 0.0f;
+      if (!get("CBufBasicStatic", "c_godrayMinFadeDist", minDist) || !get("CBufBasicStatic", "c_godrayScale", scale)) return 0;
+      bias = -minDist * scale;
+    }
+    const auto dist = [](float v) { return uint32_t(std::lround(std::clamp(v, 0.0f, 8184.0f) / 8.0f)); };
+    const auto unit = [](float v) { return uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 15.0f)); };
+    const float kExponents[8] = { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 8.0f };
+    uint32_t e = 0;
+    for (uint32_t k = 1; k < 8; ++k)
+      if (std::abs(kExponents[k] - exponent) < std::abs(kExponents[e] - exponent)) e = k;
+    const uint32_t start = scale != 0.0f ? dist(-bias / scale) : 0u;
+    const uint32_t end   = scale != 0.0f ? dist((1.0f - bias) / scale) : 0u;
+    const uint32_t packed = (ray ? 0x80000000u : 0u) | (start << 21) | (end << 11) | (unit(inner) << 7) | (unit(outer) << 3) | e;
+    static std::mutex s_mu;
+    static std::set<uint32_t> s_seen;
+    {
+      std::lock_guard<std::mutex> lk(s_mu);
+      if (s_seen.size() < 64 && s_seen.insert(packed).second)
+        Logger::warn(str::format("[EngineAdditive] ", ray ? "god ray" : sheet ? "sheet" : "basic", " fade ", start * 8, "..", end * 8, " exponent=", exponent, " inner=", inner, " outer=", outer));
+    }
+    return (1ull << 32) | packed;
   }
 
   void D3D11Rtx::FillMaterialData(LegacyMaterialData& mat, const MatSnapshot& snap) const {
@@ -39816,8 +41325,8 @@ namespace dxvk {
       D3D11_COMPARISON_FUNC frontStencilFunc;
       UINT8                 stencilReadMask;
     };
-    static thread_local std::unordered_map<const D3D11BlendState*, BlendSig> sBlendSigCache;
-    static thread_local std::unordered_map<const D3D11DepthStencilState*, DepthSig> sDepthSigCache;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<const D3D11BlendState*, BlendSig>> sBlendSigCache;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<const D3D11DepthStencilState*, DepthSig>> sDepthSigCache;
     auto blendSigOf = [](D3D11BlendState* bs) -> BlendSig {
       auto it = sBlendSigCache.find(bs);
       if (it != sBlendSigCache.end()) return it->second;
@@ -40370,12 +41879,8 @@ namespace dxvk {
       // candidates, in RDEF order); preferredSamplerSlots = kPreferredSamplers
       // matches (stage-1, priority order). The wrap-mode check stays per-draw on
       // live sampler state, so this only removes redundant RDEF work â€” exact.
-      struct PsRoleSlots {
-        std::array<uint32_t, kNumRoles> slots;
-        std::vector<uint32_t> samplerSlots;
-        std::vector<uint32_t> preferredSamplerSlots;
-      };
-      static thread_local std::unordered_map<const D3D11CommonShader*, PsRoleSlots> sPsRoleSlotCache;
+      using PsRoleSlots = PsRoleSlotsT<kNumRoles>;
+      auto& sPsRoleSlotCache = lambdaTls<0, std::unordered_map<const D3D11CommonShader*, PsRoleSlots>>();
       const PsRoleSlots* cachedSlots = nullptr;
       auto rsIt = sPsRoleSlotCache.find(cs);
       if (rsIt != sPsRoleSlotCache.end()) {
@@ -40693,6 +42198,9 @@ namespace dxvk {
     // stamp. classifyFromRdef() IS the resolve (live SRV/sampler read).
     const auto tFmSplitResolve0 = tFm;
     const bool rdefHit = classifyFromRdef();
+    dropNonAlbedoTextures(mat.cloudMaskTexture, mat.ambientOcclusionTexture, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr);
+    captureUvDistortion(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
+      mat.screenSpaceEmissiveUv1RotScaleX, mat.screenSpaceEmissiveMaskTexture, mat.cloudMaskTexture, mat.detailTexture);
     markFm(s_perfFmRdefAcc, s_perfFmRdefMax);
     // markFm set tFm to "now" again; this is the post-resolve stamp.
     const auto tFmSplitResolve1 = tFm;
@@ -40740,7 +42248,7 @@ namespace dxvk {
             bool vguiTriple;        // fontTexture + g_fontBounds + g_imgBounds present
             bool sseCandidate;      // screen-space-emissive RDEF signature present
           };
-          static thread_local std::unordered_map<const D3D11CommonShader*, FmMidPlan> sFmMidPlanCache;
+          static thread_local livestate::LiveTlsCache<std::unordered_map<const D3D11CommonShader*, FmMidPlan>> sFmMidPlanCache;
           const FmMidPlan* fmPlan = nullptr;
           {
             auto fmpIt = sFmMidPlanCache.find(cs);
@@ -41508,7 +43016,7 @@ namespace dxvk {
                   float           lastValue;
                   bool            haveLast;
                 };
-                static std::unordered_map<XXH64_hash_t, GtSample> sGtWatch;
+                static livestate::LiveCache<std::unordered_map<XXH64_hash_t, GtSample>> sGtWatch;
                 static std::mutex sGtWatchMu;
                 const auto now = clk::now();
                 bool emit = false;
@@ -41752,7 +43260,7 @@ namespace dxvk {
 
     for (uint32_t slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
       D3D11ShaderResourceView* srv = ps.shaderResources.views[slot].ptr();
-      if (!srv) continue;
+      if (!srv || !psMaySample(ps.shader.ptr(), slot)) continue;
       if (srv->GetResourceType() != D3D11_RESOURCE_DIMENSION_TEXTURE2D) { ++rejNonTex2D; continue; }
 
       Rc<DxvkImageView> view = srv->GetImageView();
@@ -42140,7 +43648,14 @@ namespace dxvk {
     mat.textureAlphaArg1Source  = RtTextureArgSource::Texture;
     mat.textureAlphaArg2Source  = RtTextureArgSource::None;
     mat.textureAlphaOperation   = DxvkRtTextureOperation::SelectArg1;
-    mat.tFactor                 = 0xFFFFFFFF;  // Opaque white
+    mat.tFactor                 = engineAlbedoTint(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr, mat.emissiveTexture.isValid());
+    mat.textureColorArg2Source  = mat.tFactor != 0xFFFFFFFFu ? RtTextureArgSource::TFactor : RtTextureArgSource::None;
+    const uint64_t additiveFade = engineAdditiveFade(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
+      snap.vsShader != nullptr ? snap.vsShader->GetCommonShader() : nullptr);
+    mat.textureAlphaArg2Source  = additiveFade != 0 ? RtTextureArgSource::TFactor : RtTextureArgSource::None;
+    mat.textureColorArg2Source  = additiveFade != 0 ? RtTextureArgSource::None : mat.textureColorArg2Source;
+    mat.tFactor                 = additiveFade != 0 ? uint32_t(additiveFade)
+                                : withWaterOpacity(mat.tFactor, snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr);
     mat.diffuseColorSource      = RtTextureArgSource::None;
     mat.specularColorSource     = RtTextureArgSource::None;
 
@@ -42346,7 +43861,7 @@ namespace dxvk {
       const auto psPtrCov = ps.shader.ptr();
       const D3D11CommonShader* psCommonCov =
         (psPtrCov != nullptr) ? psPtrCov->GetCommonShader() : nullptr;
-      if (psCommonCov != nullptr && psCommonCov->WritesCoverageMask()) {
+      if (psCommonCov != nullptr && psCommonCov->WritesCoverageMask() && !isDitherFadeShading(psCommonCov)) {
         mat.sourcePsWritesCoverageMask = true;
         // One-shot per PS hash so we can verify the gate fires on
         // the suspect VS/PS pair (e.g. FS_e508ad41 â€” the
@@ -42424,6 +43939,353 @@ namespace dxvk {
     s_perfFmResolveNsAcc += std::chrono::duration_cast<std::chrono::nanoseconds>(tFmSplitResolve1 - tFmSplitResolve0).count();
     s_perfFmTotalNsAcc   += std::chrono::duration_cast<std::chrono::nanoseconds>(tFm - tFmSplitStart).count();
     ++s_perfFmSplitCount;
+  }
+
+  // Floats of the bound pixel shader's CBufCommonPerCamera, as the game last wrote them.
+  static bool psPerCameraFloats(const D3D11ContextState& st, const char* field, float* v, size_t count) {
+    const auto loc = st.ps.shader->GetCommonShader()->FindCBField("CBufCommonPerCamera", field);
+    if (!loc || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+    const auto& cb = st.ps.constantBuffers[loc->slot];
+    if (cb.buffer == nullptr) return false;
+    size_t len = 0;
+    const uint8_t* p = stagedCbBytes(cb.buffer.ptr(), len);
+    if (p == nullptr) {
+      p = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
+      len = cb.buffer->Desc()->ByteWidth;
+    }
+    const size_t at = size_t(cb.constantOffset) * 16 + loc->offset;
+    if (p == nullptr || at + count * sizeof(float) > len) return false;
+    std::memcpy(v, p + at, count * sizeof(float));
+    for (size_t i = 0; i < count; ++i)
+      if (!std::isfinite(v[i])) return false;
+    return true;
+  }
+
+  static bool psPerCameraFloat(const D3D11ContextState& st, const char* field, float& v) {
+    return psPerCameraFloats(st, field, &v, 1) && v > 0.0f;
+  }
+
+  // The 3D skybox's own distance fog, from the dome's draw. Its heights are kept relative to
+  // that camera, which is not the one Remix looks through, and its lengths are brought to the
+  // size Remix draws the skybox at.
+  // ponytail: c_fogColorFactor is taken as 1, which it is on every dome seen.
+  static void captureSkyFog(const D3D11ContextState& st) {
+    float origin[3];
+    EngineFog::Params fog = {};
+    if (psPerCameraFloats(st, "c_fogParams", &fog.k[0][0], 20) && psPerCameraFloats(st, "c_cameraOrigin", origin, 3)) {
+      const float scale = std::max(RtxOptions::skyReprojectScale(), 1e-3f);
+      for (int i = 0; i < 3; ++i)
+        fog.k[0][i] /= scale;                              // densities, per unit
+      fog.k[1][3] *= scale;                                // offset of the distance
+      fog.k[4][0] = (fog.k[4][0] - origin[2]) * scale;     // bottom, top
+      fog.k[4][1] = (fog.k[4][1] - origin[2]) * scale;
+      fog.k[4][2] /= scale;                                // 1 / (top - bottom)
+    } else {
+      fog = {};
+    }
+    EngineFog::sky().set(fog);
+
+    static std::atomic<float> s_loggedColor { -1.0f };
+    if (s_loggedColor.exchange(fog.k[1][0]) != fog.k[1][0]) {
+      std::string o = "[EngineFog.sky]";
+      for (int i = 0; i < 5; ++i)
+        o += str::format(" k", i, "=", fog.k[i][0], ",", fog.k[i][1], ",", fog.k[i][2], ",", fog.k[i][3]);
+      Logger::info(o);
+    }
+  }
+
+  // Keeps the main camera's distance fog for EngineFog, once per frame. The 3D skybox has a
+  // camera and a fog of its own, so the draw's camera must stand where Remix's does.
+  static void captureEngineFog(const D3D11ContextState& st, uint32_t frame, const RtCamera& camera) {
+    // Every surface that flows, once per pixel shader, with its textures and values.
+    if (st.ps.shader != nullptr && st.ps.shader->GetCommonShader()->FindResourceSlot("uvDistortionTexture") != UINT32_MAX) {
+      static std::mutex s_flowMutex;
+      static std::set<const void*> s_flowSeen;
+      std::lock_guard<std::mutex> lock(s_flowMutex);
+      if (s_flowSeen.size() < 64 && s_flowSeen.insert(st.ps.shader.ptr()).second)
+        nativeMaterialProbe(st);
+    }
+    static std::atomic<uint32_t> s_fogFrame { UINT32_MAX };
+    if (s_fogFrame.load(std::memory_order_relaxed) == frame || st.ps.shader == nullptr)
+      return;
+    float origin[3];
+    EngineFog::Params fog;
+    static_assert(sizeof(fog) == 20 * sizeof(float));
+    if (!psPerCameraFloats(st, "c_fogParams", &fog.k[0][0], 20) || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3))
+      return;
+    const Vector3 main = camera.getPosition();
+    // ponytail: last frame's camera, so 128 units of slack; the skybox camera could pass within
+    // that of its own origin. Compare fields of view as well if fog ever flickers.
+    if (std::abs(origin[0] - main.x) + std::abs(origin[1] - main.y) + std::abs(origin[2] - main.z) > 128.0f)
+      return;
+    // Another camera stands in the same place with its fog off (k0 all 0), and which of the two
+    // draws first changes from frame to frame: the fog flickered (2026-12-24). No fog is only
+    // believed once nothing has had any for a while.
+    static std::atomic<uint32_t> s_foggedFrame { 0u };
+    if (fog.k[0][3] > 0.0f)
+      s_foggedFrame.store(frame, std::memory_order_relaxed);
+    else if (frame - s_foggedFrame.load(std::memory_order_relaxed) < 60u)
+      return;
+    s_fogFrame.store(frame, std::memory_order_relaxed);
+    EngineFog::get().set(fog);
+
+    static std::atomic<float> s_loggedColor { -1.0f };
+    if (s_loggedColor.exchange(fog.k[1][0]) != fog.k[1][0]) {
+      std::string o = "[EngineFog]";
+      for (int i = 0; i < 5; ++i)
+        o += str::format(" k", i, "=", fog.k[i][0], ",", fog.k[i][1], ",", fog.k[i][2], ",", fog.k[i][3]);
+      Logger::info(o);
+    }
+  }
+
+  // The game may draw its scene into a corner of the target (c_rcpViewportScale) and enlarge it
+  // later. A layer over Remix's picture has to cover all of it. The game's own depth range stays.
+  static void setFullViewport(DxvkContext* ctx, VkExtent3D extent, float minDepth, float maxDepth) {
+    const VkViewport viewport = { 0.0f, float(extent.height), float(extent.width), -float(extent.height), minDepth, maxDepth };
+    const VkRect2D scissor = { { 0, 0 }, { extent.width, extent.height } };
+    ctx->setViewports(1, &viewport, &scissor);
+  }
+
+  // The game sends its particles as points that its geometry shader turns into cards. Run that
+  // same draw into GameParticles' layer, against Remix's depth in place of the game's, which is
+  // empty while Remix draws the world. DxvkPostFx puts the layer over Remix's picture.
+  // Returns the draw, for the CS thread, or nothing if it cannot be shown.
+  static std::function<void(DxvkContext*)> gameParticleDraw(
+      const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base) {
+    D3D11RenderTargetView* rtv = st.om.renderTargetViews[0].ptr();
+    if ((st.gs.shader == nullptr && st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) || st.ps.shader == nullptr
+        || rtv == nullptr || rtv->GetImageView() == nullptr || rtv->GetImageView()->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT
+        || bs == nullptr || !bs->Desc()->RenderTarget[0].BlendEnable)
+      return nullptr;
+
+    // The layer keeps the light added and how much of the scene is left, so it can stand in
+    // for the scene only while a blend needs no more than that.
+    const auto& rt = bs->Desc()->RenderTarget[0];
+    if ((rt.SrcBlend != D3D11_BLEND_ONE && rt.SrcBlend != D3D11_BLEND_SRC_ALPHA)
+        || (rt.DestBlend != D3D11_BLEND_ONE && rt.DestBlend != D3D11_BLEND_INV_SRC_ALPHA) || rt.BlendOp != D3D11_BLEND_OP_ADD) {
+      ONCE(Logger::warn(str::format("[GameParticles] blend not shown: src=", uint32_t(rt.SrcBlend), " dst=", uint32_t(rt.DestBlend), " op=", uint32_t(rt.BlendOp))));
+      return nullptr;
+    }
+
+    float zNear = 0.0f, viewportMaxZ = 0.0f;
+    if (!psPerCameraFloat(st, "c_zNear", zNear) || !psPerCameraFloat(st, "c_viewportMaxZ", viewportMaxZ)) {
+      ONCE(Logger::warn("[GameParticles] camera depth constants not found, particles not shown"));
+      return nullptr;
+    }
+    const uint32_t depthSlot = st.ps.shader->GetCommonShader()->FindResourceSlot("DepthTexture");
+    const bool readsDepth = depthSlot < st.ps.shaderResources.views.size();
+    ONCE(Logger::info(str::format("[GameParticles] capturing: zNear=", zNear, " viewportMaxZ=", viewportMaxZ)));
+
+    return [
+      cDepthBinding = readsDepth ? computeSrvBinding(DxbcProgramType::PixelShader, depthSlot) : 0u,
+      cExtent = rtv->GetImageView()->mipLevelExtent(0),
+      cSrc = rt.SrcBlend  == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+      cDst = rt.DestBlend == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
+      readsDepth, zNear, viewportMaxZ, indexed, count, start, base
+    ] (DxvkContext* ctx) {
+      GameParticles& particles = GameParticles::get();
+      particles.prepare(ctx, cExtent);
+      particles.zNear        = zNear;
+      particles.viewportMaxZ = viewportMaxZ;
+
+      DxvkBlendMode blend = {};
+      blend.enableBlending = VK_TRUE;
+      blend.colorSrcFactor = cSrc;
+      blend.colorDstFactor = cDst;
+      blend.colorBlendOp   = VK_BLEND_OP_ADD;
+      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
+      blend.alphaDstFactor = cDst;
+      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
+      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      ctx->setBlendMode(0, blend);
+
+      DxvkRenderTargets targets;
+      targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
+      targets.depth    = { particles.depthTarget, VK_IMAGE_LAYOUT_GENERAL };
+      ctx->bindRenderTargets(targets);
+      setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
+      if (readsDepth)
+        ctx->bindResourceView(cDepthBinding, particles.sceneDepth, nullptr);
+      if (indexed)
+        ctx->drawIndexed(count, 1, start, base, 0);
+      else
+        ctx->draw(count, 1, start, 0);
+    };
+  }
+
+  // What HeatHaze::ramp was made for. CS thread only.
+  static float g_hazeRampScaleX = 0.0f, g_hazeRampScaleY = 0.0f;
+
+  // The game's haze shader outputs picture(bentUv) * tint, alpha-blended. Run that same draw
+  // twice with the picture (RefractTexture) swapped: for a texture holding its own coordinates,
+  // which records where each pixel looks, then for white, which records tint and coverage.
+  // DxvkPostFx::dispatchHeatHaze bends Remix's picture with the result.
+  // Particles come through here as well; gameParticleDraw above handles those.
+  void D3D11Rtx::captureHeatHaze(bool indexed, UINT count, UINT start, INT base) {
+    const auto& st = m_context->m_state;
+    if (st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST || psIsSpriteCard(st.ps.shader.ptr())) {
+      const auto draw = gameParticleDraw(st, drawBlendState(), indexed, count, start, base);
+      if (draw == nullptr)
+        return;
+      m_context->EmitCs([draw](DxvkContext* ctx) { draw(ctx); });
+
+      // Put the game's own state back.
+      m_context->BindFramebuffer();
+      m_context->ApplyBlendState();
+      m_context->ApplyViewportState();
+      const uint32_t depthSlot = st.ps.shader->GetCommonShader()->FindResourceSlot("DepthTexture");
+      if (depthSlot < st.ps.shaderResources.views.size())
+        m_context->BindShaderResource(computeSrvBinding(DxbcProgramType::PixelShader, depthSlot), st.ps.shaderResources.views[depthSlot].ptr());
+      return;
+    }
+
+    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
+    const uint32_t slot = psc->FindResourceSlot("RefractTexture");
+    D3D11RenderTargetView* rtv = st.om.renderTargetViews[0].ptr();
+    if (slot >= st.ps.shaderResources.views.size() || rtv == nullptr
+        || rtv->GetImageView()->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT)
+      return;
+    D3D11BlendState* bs = drawBlendState();
+    if (bs == nullptr || !bs->Desc()->RenderTarget[0].BlendEnable
+        || bs->Desc()->RenderTarget[0].SrcBlend  != D3D11_BLEND_SRC_ALPHA
+        || bs->Desc()->RenderTarget[0].DestBlend != D3D11_BLEND_INV_SRC_ALPHA)
+      return;
+
+    float zNear = 0.0f, viewportMaxZ = 0.0f;
+    if (!psPerCameraFloat(st, "c_zNear", zNear) || !psPerCameraFloat(st, "c_viewportMaxZ", viewportMaxZ)) {
+      ONCE(Logger::warn("[HeatHaze] camera depth constants not found, haze not shown"));
+      return;
+    }
+    ONCE(Logger::info(str::format("[HeatHaze] capturing: slot=", slot, " zNear=", zNear, " viewportMaxZ=", viewportMaxZ, " indexed=", indexed ? 1 : 0)));
+
+    m_context->EmitCs([
+      cBinding = computeSrvBinding(DxbcProgramType::PixelShader, slot),
+      cExtent  = rtv->GetImageView()->mipLevelExtent(0),
+      cScaleX  = float(rtv->GetImageView()->mipLevelExtent(0).width)  / std::max(st.rs.viewports[0].Width,  1.0f),
+      cScaleY  = float(rtv->GetImageView()->mipLevelExtent(0).height) / std::max(st.rs.viewports[0].Height, 1.0f),
+      cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
+      zNear, viewportMaxZ, indexed, count, start, base
+    ] (DxvkContext* ctx) {
+      HeatHaze& haze = HeatHaze::get();
+
+      const auto makeView = [ctx](VkFormat format, VkExtent3D extent, VkImageUsageFlags usage, VkImageAspectFlags aspect, const char* name) {
+        const bool target = (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0;
+        DxvkImageCreateInfo info;
+        info.type        = VK_IMAGE_TYPE_2D;
+        info.format      = format;
+        info.flags       = 0;
+        info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+        info.extent      = extent;
+        info.numLayers   = 1;
+        info.mipLevels   = 1;
+        info.usage       = usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+        info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+        info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+        if (!target) {
+          info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+          info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+          info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+          info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        } else {
+          info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+          info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        DxvkImageViewCreateInfo view;
+        view.type      = VK_IMAGE_VIEW_TYPE_2D;
+        view.format    = format;
+        view.usage     = VK_IMAGE_USAGE_SAMPLED_BIT | (target ? usage : 0u);
+        view.aspect    = aspect;
+        view.minLevel  = 0;
+        view.numLevels = 1;
+        view.minLayer  = 0;
+        view.numLayers = 1;
+        const Rc<DxvkImage> image = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
+        return ctx->getDevice()->createImageView(image, view);
+      };
+
+      // The shader's coordinates span the target, of which the game's picture may fill only a
+      // corner. The ramp turns them into coordinates of the picture itself.
+      if (haze.ramp == nullptr || g_hazeRampScaleX != cScaleX || g_hazeRampScaleY != cScaleY) {
+        g_hazeRampScaleX = cScaleX;
+        g_hazeRampScaleY = cScaleY;
+        constexpr uint32_t kRamp = 512u;
+        const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        std::vector<float> texels(size_t(kRamp) * kRamp * 2);
+        for (uint32_t y = 0; y < kRamp; ++y)
+          for (uint32_t x = 0; x < kRamp; ++x) {
+            texels[(size_t(y) * kRamp + x) * 2 + 0] = (float(x) + 0.5f) / kRamp * cScaleX;
+            texels[(size_t(y) * kRamp + x) * 2 + 1] = (float(y) + 0.5f) / kRamp * cScaleY;
+          }
+        haze.ramp = makeView(VK_FORMAT_R32G32_SFLOAT, { kRamp, kRamp, 1 }, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze coordinates");
+        ctx->uploadImage(haze.ramp->image(), layers, texels.data(), kRamp * 8, kRamp * kRamp * 8);
+        const uint32_t white = 0xFFFFFFFFu;
+        haze.white = makeView(VK_FORMAT_R8G8B8A8_UNORM, { 1, 1, 1 }, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze white");
+        ctx->uploadImage(haze.white->image(), layers, &white, 4, 4);
+      }
+
+      if (haze.uv == nullptr || haze.uv->imageInfo().extent.width != cExtent.width || haze.uv->imageInfo().extent.height != cExtent.height) {
+        const VkExtent3D extent = { cExtent.width, cExtent.height, 1 };
+        haze.uv      = makeView(VK_FORMAT_R32G32_SFLOAT,       extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze uv");
+        haze.tint    = makeView(VK_FORMAT_R16G16B16A16_SFLOAT, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze tint");
+        haze.depth   = makeView(VK_FORMAT_D32_SFLOAT,          extent, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "heat haze depth");
+        haze.pending = false;
+      }
+
+      if (!haze.pending) {
+        // The base class's clear: RtxContext's own takes every colour clear for the sky's.
+        VkClearValue clear = {};
+        ctx->DxvkContext::clearRenderTarget(haze.uv, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+        clear.color.float32[3] = 1.0f;
+        ctx->DxvkContext::clearRenderTarget(haze.tint, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+        clear = {};
+        clear.depthStencil.depth = 1.0f;
+        ctx->DxvkContext::clearRenderTarget(haze.depth, VK_IMAGE_ASPECT_DEPTH_BIT, clear);
+      }
+      haze.pending      = true;
+      haze.zNear        = zNear;
+      haze.viewportMaxZ = viewportMaxZ;
+
+      // The game's own colour blend; alpha keeps how much of the background is left.
+      DxvkBlendMode blend = {};
+      blend.enableBlending = VK_TRUE;
+      blend.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+      blend.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      blend.colorBlendOp   = VK_BLEND_OP_ADD;
+      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
+      blend.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
+      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      ctx->setBlendMode(0, blend);
+
+      // ponytail: one depth per pixel, the last card drawn (the game sorts far to near).
+      DxvkDepthStencilState depth = {};
+      depth.enableDepthTest  = VK_TRUE;
+      depth.enableDepthWrite = VK_TRUE;
+      depth.depthCompareOp   = VK_COMPARE_OP_ALWAYS;
+      ctx->setDepthStencilState(depth);
+
+      for (uint32_t pass = 0; pass < 2; ++pass) {
+        DxvkRenderTargets targets;
+        targets.color[0] = { pass == 0 ? haze.uv : haze.tint, VK_IMAGE_LAYOUT_GENERAL };
+        targets.depth    = { haze.depth, VK_IMAGE_LAYOUT_GENERAL };
+        ctx->bindRenderTargets(targets);
+        setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
+        ctx->bindResourceView(cBinding, pass == 0 ? haze.ramp : haze.white, nullptr);
+        if (indexed)
+          ctx->drawIndexed(count, 1, start, base, 0);
+        else
+          ctx->draw(count, 1, start, 0);
+      }
+    });
+
+    // Put the game's own state back.
+    m_context->BindFramebuffer();
+    m_context->ApplyBlendState();
+    m_context->ApplyViewportState();
+    m_context->ApplyDepthStencilState();
+    m_context->BindShaderResource(computeSrvBinding(DxbcProgramType::PixelShader, slot), st.ps.shaderResources.views[slot].ptr());
   }
 
   // NV-DXVK [engine-post forward]: detect the host game's final post-process
@@ -42512,6 +44374,10 @@ namespace dxvk {
       if (std::isfinite(bloom))       total += std::max(0.0f, bloom);
       if (std::isfinite(wideBloom))   total += std::max(0.0f, wideBloom);
       if (std::isfinite(streakBloom)) total += std::max(0.0f, streakBloom);
+      EngineBloom::Params glow { bloom, f32(168), wideBloom, f32(176) };   // exponents: c_bloomExponentPost, c_wideBloomExponentPost
+      if (!std::isfinite(glow.amount + glow.exponent + glow.wideAmount + glow.wideExponent) || glow.exponent <= 0.0f || glow.wideExponent <= 0.0f)
+        glow = {};
+      EngineBloom::get().set(glow);
       DxvkBloom::enableObject().setDeferred(total > 0.0f, runtime);
       if (total > 0.0f) {
         DxvkBloom::burnIntensityObject().setDeferred(total, runtime);
@@ -42541,6 +44407,16 @@ namespace dxvk {
     eps.ccWeights[1] = f32(36);
     eps.ccWeights[2] = f32(40);
     eps.fadeToBlack  = f32(28);  // c_fadeToBlackFactor @28
+    {
+      Rc<DxvkImageView> volume;
+      const auto& views = m_context->m_state.ps.shaderResources.views;
+      if (3u < views.size() && views[3].ptr() != nullptr) {
+        volume = views[3]->GetImageView();
+        if (volume != nullptr && volume->info().type != VK_IMAGE_VIEW_TYPE_3D)
+          volume = nullptr;
+      }
+      eps.setCcVolume(volume);
+    }
     eps.ccActive.store(
       RtxOptions::enginePostForwardColorCorrect()
         && (eps.ccWeights[0] + eps.ccWeights[1] + eps.ccWeights[2]) > 0.0f,
@@ -44794,7 +46670,7 @@ namespace dxvk {
                 bool primed = false;
               };
               static std::mutex sDwMu;
-              static std::unordered_map<uint64_t, DwordWatch> sDw;
+              static livestate::LiveCache<std::unordered_map<uint64_t, DwordWatch>> sDw;
               static uint32_t sDwLastDump = 0xFFFFFFFFu;
 
               // (vs, slot) ONLY -- modelKey IS OUT, AND ITS PRESENCE IS WHY
@@ -46799,7 +48675,7 @@ namespace dxvk {
         uint64_t perFrameSum = 0ull;
         uint32_t perFrameFrames = 0u;
       };
-      static std::unordered_map<uint64_t, MatWatch> sMatW;
+      static livestate::LiveCache<std::unordered_map<uint64_t, MatWatch>> sMatW;
       static uint32_t sMatLastDump = 0xFFFFFFFFu;
 
       const uint32_t mfid = m_context->m_device->getCurrentFrameId();
@@ -46825,7 +48701,7 @@ namespace dxvk {
         uint32_t chg = 0u, samples = 0u;
         bool primed = false;
       };
-      static std::unordered_map<uint64_t, MatSeen> sMatSeen;
+      static livestate::LiveCache<std::unordered_map<uint64_t, MatSeen>> sMatSeen;
       constexpr size_t kMatSeenCap = 40000;
 
       bool alternates = false;
@@ -48084,7 +49960,7 @@ namespace dxvk {
         uint32_t start = 0u;
         uint32_t hasPs = 0u;
       };
-      static std::unordered_map<uint64_t, Gap0Rec> sGap0;
+      static livestate::LiveCache<std::unordered_map<uint64_t, Gap0Rec>> sGap0;
       // [0] world, [1] studio, [2] neither
       static uint32_t sG0Same[3]  = { }, sG0Batch[3] = { }, sG0Start[3] = { };
       static uint32_t sG0Pass[3]  = { }, sG0Ps[3]    = { }, sG0Mat[3]   = { };
@@ -48205,7 +50081,7 @@ namespace dxvk {
           uint32_t frame = 0xFFFFFFFFu;
           bool everMulti = false;
         };
-        static std::unordered_map<uint64_t, PrevO2w> sPrevO2w;
+        static livestate::LiveCache<std::unordered_map<uint64_t, PrevO2w>> sPrevO2w;
         static uint32_t sDeltaBuckets[2][8] = {};
         static uint32_t sDeltaSame[2] = {};
         static uint32_t sDeltaMulti[2] = {};
@@ -48775,7 +50651,7 @@ namespace dxvk {
         // counters below, so each window carries its own raw sample.
         constexpr uint32_t kMaxChurnLines = 40u;
         static std::unordered_map<uint64_t, uint32_t> sSeenIdent;
-        static std::unordered_map<uint64_t, AnchorSlot> sAnchors;
+        static livestate::LiveCache<std::unordered_map<uint64_t, AnchorSlot>> sAnchors;
         static uint32_t sField[kResidentKeyFields] = { };
         static uint32_t sNewIdent = 0u, sAnchorHit = 0u, sAnchorNew = 0u;
         static uint32_t sSameHead = 0u, sMulti = 0u, sCleared = 0u, sLines = 0u;
@@ -49002,7 +50878,7 @@ namespace dxvk {
         uint32_t count = 0u;
         uint64_t o2w = 0ull, mat = 0ull, gen = 0ull;
       };
-      static thread_local std::unordered_map<uint64_t, GroupSlot> t_groups;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, GroupSlot>> t_groups;
       // Diagnostic map, bounded rather than swept: identities do not outlive a
       // level and a stale slot only costs one wrong "first" comparison.
       if (t_groups.size() > 20000u) {
@@ -49626,6 +51502,13 @@ namespace dxvk {
                              UINT start,
                              INT  base,
                              const Matrix4* instanceTransform) {
+    // [NoPresentGate]: see s_presentBlocked. Ahead of the camera latch, so a
+    // paused draw cannot arm it with a pose no RT frame will consume.
+    if (s_presentBlocked.load(std::memory_order_relaxed)) {
+      m_lastDrawFilteredAsUI = true;
+      return;
+    }
+
     // NV-DXVK [CamGeoLatch]: pair camera to geometry. This is the first
     // point in the frame where GEOMETRY is being recorded, so it is the
     // correct instant to snapshot the engine camera those draws belong to.
@@ -50108,7 +51991,7 @@ namespace dxvk {
           // recycled ptr could briefly return stale info â€” acceptable for this
           // diagnostic/gate.)
           struct StudioMatInfo { bool isWidow; char name[64]; };
-          static std::unordered_map<uint64_t, StudioMatInfo> s_studioMatCache;
+          static livestate::LiveCache<std::unordered_map<uint64_t, StudioMatInfo>> s_studioMatCache;
           StudioMatInfo info{};
           auto it = s_studioMatCache.find(matPtr);
           if (it != s_studioMatCache.end()) {
@@ -50286,7 +52169,7 @@ namespace dxvk {
       });
     }
 
-    // v4 detect: when TF2's composite VS (ca1e169b461e81ee) is bound
+    // v4 detect: when TF2's final pass is bound (its pixel shader reads CBufEnginePost)
     // and its RT[0] is the 2048x1152 SRGB backbuffer, cache the image
     // for the next SubmitDraw's pending flush.
     {
@@ -50296,14 +52179,12 @@ namespace dxvk {
       // match verdict per shader pointer (single-entry; draws batch by VS).
       static thread_local const void* sCompVsMemoPtr = reinterpret_cast<const void*>(uintptr_t(-1));
       static thread_local bool sCompVsMemoMatch = false;
-      const auto& vsShader = m_context->m_state.vs.shader;
-      if (static_cast<const void*>(vsShader.ptr()) != sCompVsMemoPtr) {
-        sCompVsMemoPtr = vsShader.ptr();
+      const auto& finalPs = m_context->m_state.ps.shader;
+      if (static_cast<const void*>(finalPs.ptr()) != sCompVsMemoPtr) {
+        sCompVsMemoPtr = finalPs.ptr();
         sCompVsMemoMatch = false;
-        if (vsShader != nullptr && vsShader->GetCommonShader() != nullptr) {
-          const auto& sh = vsShader->GetCommonShader()->GetShader();
-          if (sh != nullptr &&
-              sh->getShaderKeyStr().compare(0, 19, "VS_ca1e169b461e81ee") == 0)
+        if (finalPs != nullptr && finalPs->GetCommonShader() != nullptr) {
+          if (finalPs->GetCommonShader()->FindCBuffer("CBufEnginePost") != nullptr)
             sCompVsMemoMatch = true;
         }
       }
@@ -50389,7 +52270,7 @@ namespace dxvk {
       // catalogue is full the probe costs one integer compare. No behaviour
       // change, so this needs no diag gate.
       struct CamKey { int ox, oy, oz, mz10k, w, h; };
-      static std::vector<CamKey> sSeen;
+      static livestate::LiveCache<std::vector<CamKey>> sSeen;
       const auto& vsCb2 = m_context->m_state.vs.constantBuffers[2];
       if (kDiagLogs && sSeen.size() < 16
           && vsCb2.buffer != nullptr && vsCb2.buffer->Desc()->ByteWidth >= 96
@@ -51059,6 +52940,8 @@ namespace dxvk {
     const D3D11_PRIMITIVE_TOPOLOGY d3dTopology = m_context->m_state.ia.primitiveTopology;
     if (d3dTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
         d3dTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+      // ponytail: instanced point draws are not shown; the game batches its particles.
+      d3dTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST && instanceTransform == nullptr ? captureHeatHaze(indexed, count, start, base) : void();
       BumpFilter(FilterReason::NonTriTopology);
       m_meshTraceCp = __LINE__;  // [MeshTrace] name this exit
       return;
@@ -51104,8 +52987,15 @@ namespace dxvk {
     // NV-DXVK: disable ALL alpha-blended (translucent) surfaces. When
     // rtx.tf2DisableAlphaSurfaces is set, drop every draw whose RT0 blend is
     // enabled so no translucent geometry is submitted to the RT scene at all.
-    if (RtxOptions::tf2DisableAlphaSurfaces()) {
+    // Heat haze is no surface either: it is recorded for the post pass instead.
+    // Nor are particle cards: the game's own draw of them goes over the picture.
+    const bool heatHaze = psOnlyBendsBackground(m_context->m_state.ps.shader.ptr()) || psIsSpriteCard(m_context->m_state.ps.shader.ptr());
+    if (RtxOptions::tf2DisableAlphaSurfaces() || heatHaze) {
       D3D11BlendState* bs = drawBlendState();
+      // An expression, not an `if`: a new scope here renames the thread_locals below, which
+      // live patching cannot do.
+      // ponytail: instanced haze draws are dropped, not shown; the game batches its particles.
+      heatHaze && instanceTransform == nullptr ? captureHeatHaze(indexed, count, start, base) : void();
       // NV-DXVK [perf] v7.0 (va_guards): read the immutable desc in place --
       // GetDesc1 copied the full D3D11_BLEND_DESC1 (8 RT slots) per draw to
       // answer one bit.
@@ -51148,7 +53038,12 @@ namespace dxvk {
     // elements (a fullscreen triangle or quad) + no depth write.
     // Only skip if BOTH depth test and write are off â€” some engines do
     // "depth off, write on" for sky or "depth on, write off" for decals.
-    if (!zEnable && !zWriteEnable && count <= 6) {
+    // Anything drawn over the finished picture is screen UI too, whatever its depth state or size: the
+    // HUD's own flat camera is not the world's, so taken as geometry it hangs in the sky.
+    // m_compositeOutputPending is still set on the final pass itself.
+    if ((!zEnable && !zWriteEnable && count <= 6)
+        || (m_compositeOutputThisFrame != nullptr && m_compositeOutputPending == nullptr
+            && drawsInto(m_context->m_state, m_compositeOutputThisFrame))) {
       BumpFilter(FilterReason::FullscreenQuad);
       // Flag for native raster: these draws ARE UI/HUD/postprocess and
       // must rasterize natively once gameplay has made Remix active on
@@ -51238,7 +53133,7 @@ namespace dxvk {
     };
     static thread_local const D3D11InputLayout* sIlSemLastIl = nullptr;
     static thread_local IlResolvedSems sIlSemLastVal;
-    static thread_local std::unordered_map<uintptr_t, IlResolvedSems> sIlSemCache;
+    static thread_local livestate::LiveTlsCache<std::unordered_map<uintptr_t, IlResolvedSems>> sIlSemCache;
     bool semsResolved = false;
     {
       const IlResolvedSems* rsHit = nullptr;
@@ -52251,9 +54146,9 @@ namespace dxvk {
         };
 
         static std::mutex sTcPairMu;
-        static std::unordered_map<uint64_t, TcPairSlot> sTcPairIbExact;
-        static std::unordered_map<uint64_t, TcPairSlot> sTcPairIbBuf;
-        static std::unordered_map<uint64_t, TcPairSlot> sTcPairVbPos;
+        static livestate::LiveCache<std::unordered_map<uint64_t, TcPairSlot>> sTcPairIbExact;
+        static livestate::LiveCache<std::unordered_map<uint64_t, TcPairSlot>> sTcPairIbBuf;
+        static livestate::LiveCache<std::unordered_map<uint64_t, TcPairSlot>> sTcPairVbPos;
         // Per-shader state. The frame aggregate mixes shaders and the first run
         // proved they disagree: one shader paired on all three keys, another
         // paired on 86 vbPos keys and zero ibExact keys. A verdict averaged over
@@ -52280,7 +54175,7 @@ namespace dxvk {
           float    vpW       = 0.0f;
           float    vpH       = 0.0f;
         };
-        static std::unordered_map<uint64_t, TcPairVsStat> sTcPairNoTcVs;
+        static livestate::LiveCache<std::unordered_map<uint64_t, TcPairVsStat>> sTcPairNoTcVs;
         static uint32_t sTcPairFrame    = 0xFFFFFFFFu;
         static uint32_t sTcPairDraws    = 0;
         static uint32_t sTcPairNoTc     = 0;   // draws with no TEXCOORD in the layout
@@ -53021,7 +54916,7 @@ namespace dxvk {
         auto vsPtr = m_context->m_state.vs.shader;
         const uintptr_t vsKey = (vsPtr != nullptr) ? reinterpret_cast<uintptr_t>(vsPtr.ptr()) : 0;
         struct VsBoneRdef { uint32_t modelInstSlot; uint32_t boneMatrixSlot; };
-        static thread_local std::unordered_map<uintptr_t, VsBoneRdef> sVsBoneRdefCache;
+        static thread_local livestate::LiveTlsCache<std::unordered_map<uintptr_t, VsBoneRdef>> sVsBoneRdefCache;
         if (vsKey) {
           auto it = sVsBoneRdefCache.find(vsKey);
           if (it != sVsBoneRdefCache.end()) {
@@ -53083,7 +54978,7 @@ namespace dxvk {
         bool semPerInstIdx = false;
         if (ilProbe != nullptr) {
           struct IlSkinSem { bool blendIdx; bool perInstIdx; };
-          static thread_local std::unordered_map<uintptr_t, IlSkinSem> sIlSkinSemCache;
+          static thread_local livestate::LiveTlsCache<std::unordered_map<uintptr_t, IlSkinSem>> sIlSkinSemCache;
           const uintptr_t ilKey = reinterpret_cast<uintptr_t>(ilProbe);
           auto it = sIlSkinSemCache.find(ilKey);
           if (it != sIlSkinSemCache.end()) {
@@ -53217,6 +55112,7 @@ namespace dxvk {
             geo.boneMatrixBuffer = RasterBuffer(
               boneBuf->GetBufferSlice(boneByteOffset), 0, 48u, VK_FORMAT_UNDEFINED);
             geo.boneMatrixStrideBytes = 48u;
+            geo.boneIndexBase = 0u;
 
             // NV-DXVK [ShipBone]: the vanish is the 0x292b geometry baking verts behind the
             // camera (o2w identity, camera correct â†’ the bake is wrong). The bake is
@@ -53486,7 +55382,11 @@ namespace dxvk {
                       // (proven via [C1Probe] *FLIPS* *RENAME* on count=80988). The
                       // CPU `boneBase` above is now used ONLY by [C1Probe] logging;
                       // geo.boneIndexBase is forced to 0 below so the GPU value wins.
-                      geo.boneBaseBuffer     = RasterBuffer(sl, 0u, iv.stride, s.format);
+                      //
+                      // 2026-12-24: skin time is the end of the frame, when the slice
+                      // holds other draws' data. Only for draws readBoneBase cannot serve.
+                      geo.boneBaseBuffer     = readBoneBase(m_context, iv.buffer.ptr(), iv.offset + off + 2u, geo.boneIndexBase)
+                                             ? RasterBuffer() : RasterBuffer(sl, 0u, iv.stride, s.format);
                       geo.boneBaseByteOffset = static_cast<uint32_t>(off + 2u); // COLOR1.y
 
                       // NV-DXVK [C1Probe]: root-cause the rare garbage COLOR1.y
@@ -53522,7 +55422,7 @@ namespace dxvk {
                         // mapPtr == we read a stale/not-yet-written slice, confirming the
                         // race and pointing the fix at a GPU-side COLOR1.y read.
                         struct C1Hist { uint32_t lastBase, validSeen, oorSeen; uintptr_t lastMapPtr; };
-                        static std::unordered_map<C1Key,C1Hist,C1KeyHash> sC1Hist;
+                        static livestate::LiveCache<std::unordered_map<C1Key,C1Hist,C1KeyHash>> sC1Hist;
                         const C1Key key{ count, static_cast<uint32_t>(iv.offset), m_currentInstanceIndex };
                         auto& h = sC1Hist[key];
                         const uintptr_t curMapPtr  = reinterpret_cast<uintptr_t>(p);
@@ -53580,7 +55480,8 @@ namespace dxvk {
               // garbage and no clamp is needed. (The CPU `boneBase` read above now
               // survives ONLY to feed the [C1Probe] diagnostic; remove both together
               // once the fix is confirmed on screen.)
-              geo.boneIndexBase = 0u;
+              // SUPERSEDED 2026-12-24: that slice is only right while the draw is
+              // being issued, so readBoneBase above now sets geo.boneIndexBase then.
             }
             // NV-DXVK: bone matrices are in camera-relative space (TF2 VS
             // does `cb2.c_cameraRelativeToClip * t30[idx] * local`). After
@@ -55021,7 +56922,7 @@ namespace dxvk {
       const bool xfMcTime = s_submitDrawSubMarkers;
       const auto tMc0 = xfMcTime ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
-      captureMatSnapshotInto(xfPend.matSnap, /*deferForWorker*/ true);  // pins CBs; freed in flush
+      captureMatSnapshotInto(xfPend.matSnap.emplace(), /*deferForWorker*/ true);  // pins CBs; freed in flush
       xfPend.hasMatSnap = true;
       if (xfMcTime) {
         const int64_t d = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -55301,8 +57202,8 @@ namespace dxvk {
     // ==================================================================
     bool splitHandled = false;
     {
-      static thread_local std::unordered_map<uint64_t, XfObjectPart> sObj;
-      static thread_local std::unordered_map<uint64_t, XfViewPart>   sView;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, XfObjectPart>> sObj;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, XfViewPart>>   sView;
       static thread_local uint32_t sViewFrame = UINT32_MAX;
       static thread_local uint64_t xDraws = 0, xServe = 0, xDerive = 0;
       static thread_local uint64_t xMissObj = 0, xMissView = 0, xMissBoth = 0;
@@ -55639,7 +57540,7 @@ namespace dxvk {
       // windows rather than reset, because the question is whether a VS EVER
       // changes path, and evidence for that only grows.
       struct VsPathRec { uint32_t pathMask = 0u; uint64_t draws = 0ull; };
-      static thread_local std::unordered_map<uint64_t, VsPathRec> sVsPaths;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, VsPathRec>> sVsPaths;
       // FRAMES, so store{obj} can be read PER FRAME. Without it the churn
       // question -- "how many genuinely new object keys does a frame produce"
       // -- cannot be answered from this line at all, and the first attempt to
@@ -55743,7 +57644,7 @@ namespace dxvk {
       // aggregate would average a cacheable path against an uncacheable one --
       // the same fold-as-attribution mistake this feature has now paid for four
       // times.
-      static thread_local std::unordered_map<uint64_t, ObjVarEnt> sIdentVar;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, ObjVarEnt>> sIdentVar;
       static thread_local uint64_t xIdNew = 0, xIdSame = 0, xIdNear = 0, xIdFar = 0;
       // noProp now means "no IA identity available": neither a vertex buffer in
       // slot 0 nor an index buffer bound. Counted rather than folded into the
@@ -55753,7 +57654,7 @@ namespace dxvk {
       static thread_local uint64_t xIdNoProp = 0;
       static thread_local uint64_t xPathIdNew[kXfPathMax] = { };
       static thread_local uint64_t xPathIdFar[kXfPathMax] = { };
-      static thread_local std::unordered_map<uint64_t, ObjVarEnt> sObjVar[kOvCount];
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, ObjVarEnt>> sObjVar[kOvCount];
       static thread_local uint64_t xVarNew[kOvCount]  = { };
       static thread_local uint64_t xVarHit[kOvCount]  = { };
       static thread_local uint64_t xVarSame[kOvCount] = { };
@@ -58591,7 +60492,7 @@ namespace dxvk {
     // ==================================================================
     {
       struct MemoEnt { DrawCallTransforms xf; };
-      static thread_local std::unordered_map<uint64_t, MemoEnt> sMemo;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, MemoEnt>> sMemo;
       static thread_local uint32_t sMemoFrame = UINT32_MAX;
       static thread_local uint64_t mDraws = 0, mHit = 0, mStore = 0, mFail = 0;
       // THE ONE FAILURE THE TRANSFORM COMPARISON CANNOT SEE. See the check
@@ -58919,7 +60820,7 @@ namespace dxvk {
         constexpr uint32_t kAbCount = uint32_t(sizeof(kVars) / sizeof(kVars[0]));
 
         struct AbEnt { uint64_t out; bool safeProducer; };
-        static thread_local std::unordered_map<uint64_t, AbEnt> sAb[kAbCount];
+        static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, AbEnt>> sAb[kAbCount];
         static thread_local uint64_t sAbStore[kAbCount]   = { };
         static thread_local uint64_t sAbHitAll[kAbCount]  = { };
         static thread_local uint64_t sAbHitSafe[kAbCount] = { };
@@ -59889,7 +61790,7 @@ namespace dxvk {
 
         if (mismatch) {
           struct Key { int x, y, z; };
-          static std::vector<Key> seenOrigins;
+          static livestate::LiveCache<std::vector<Key>> seenOrigins;
           Key k{ int(drawCamPos.x), int(drawCamPos.y), int(drawCamPos.z) };
           bool seen = false;
           for (const auto& s : seenOrigins) {
@@ -60387,7 +62288,7 @@ namespace dxvk {
           float dMn = 1e30f, dMx = -1e30f;              // |o2w.T| from origin
         };
         static std::mutex sSaMu;
-        static std::unordered_map<uint64_t, SaAcc> sSaAcc;
+        static livestate::LiveCache<std::unordered_map<uint64_t, SaAcc>> sSaAcc;
 
         const auto& o2wAll = dcs.transformData.objectToWorld;
         const auto& w2vAll = dcs.transformData.worldToView;
@@ -60662,7 +62563,7 @@ namespace dxvk {
           CamRec camList[24] = {};
         };
         static std::mutex sSbMu;
-        static std::unordered_map<uint64_t, SbAcc> sSbAcc;
+        static livestate::LiveCache<std::unordered_map<uint64_t, SbAcc>> sSbAcc;
 
         const auto& w2v = dcs.transformData.worldToView;
         const auto& o2w = dcs.transformData.objectToWorld;
@@ -61246,6 +63147,33 @@ namespace dxvk {
     // draw's value.
     residentGateJudge(dcs);
 
+    // Per-draw tallies over shared maps. They sat in the deferred half, where
+    // the chain worker raced the frame thread on the same unordered_map (the
+    // 2026-12-19 EndFrame crash), and where an aborted draw was counted twice.
+    // m_lastO2wPathId is thread_local and final here, so it is also this draw's
+    // path -- the worker was reading its own stale copy.
+    if (!m_currentVsHashCache.empty())
+      ++m_vsFrameStats[m_currentVsHashCache].submitted;
+    if (s_d3d11DiagEnabled) {
+      const uint32_t pid = (m_lastO2wPathId < 16) ? m_lastO2wPathId : 15;
+      ++m_o2wPathCounts[pid];
+      if (!m_currentVsHashCache.empty())
+        ++m_vsO2wPathCounts[m_currentVsHashCache.substr(0, 19)][pid];
+    }
+    // NV-DXVK [VMHunt.result=pass]: suspect draw reached COMMIT. Report the o2w
+    // path id so we know what transform treatment it got. Here rather than in
+    // the deferred half because the flag belongs to the frame thread's draw: the
+    // worker saw a later draw's flag and aborted draws over it (xfShared vmHunt).
+    if (m_vmHuntIsSuspect) {
+      const auto& o2w = dcs.transformData.objectToWorld;
+      Logger::info(str::format(
+        "[VMHunt.result] count=", m_vmHuntIndexCount,
+        " vs=", m_currentVsHashCache.substr(0, 19),
+        " verdict=PASS o2wPathId=", m_lastO2wPathId,
+        " o2wT=(", o2w[3][0], ",", o2w[3][1], ",", o2w[3][2], ")"));
+      m_vmHuntIsSuspect = false; // consumed
+    }
+
     if (c.arena == SubmitDrawTailCtx::TailArena::Chain) {
       // Slice 4: the instant-bound half runs HERE, before the draw leaves the
       // frame thread -- see xfSeamCaptures.
@@ -61499,25 +63427,10 @@ namespace dxvk {
     } xfPostVerdictTimer;
     markStg(s_perfSubmitDrawStageFiltersAcc, s_perfSubmitDrawStageFiltersMax);
     sdStallMark(3);  // [SdStall] seg3 "xform": boneTrack + ExtractTransforms + filters
-    // NV-DXVK: record the successful submit against the current VS hash.
-    if (!m_currentVsHashCache.empty())
-      ++m_vsFrameStats[m_currentVsHashCache].submitted;
-    // NV-DXVK [VMHunt.result=pass]: suspect draw reached COMMIT. Report
-    // the o2w path id so we know what transform treatment it got.
-    if (m_vmHuntIsSuspect) {
-      const auto& o2w = dcs.transformData.objectToWorld;
-      Logger::info(str::format(
-        "[VMHunt.result] count=", m_vmHuntIndexCount,
-        " vs=", m_currentVsHashCache.substr(0, 19),
-        " verdict=PASS o2wPathId=", m_lastO2wPathId,
-        " o2wT=(", o2w[3][0], ",", o2w[3][1], ",", o2w[3][2], ")"));
-      // [XfDefer] step 4c: a cross-draw latch set by the head and CLEARED here.
-      // Clearing it from the chain would consume a flag the frame thread set
-      // for a different draw. Refused there; the draw aborts and the inline
-      // re-run consumes it where it belongs.
-      if (xfMayWriteShared(XfSharedSite::VmHuntConsume))
-        m_vmHuntIsSuspect = false; // consumed
-    }
+    // The per-VS submit count and [VMHunt.result=pass] are at the seam in
+    // SubmitDrawTail: both touch frame-thread state. Nothing below may write a
+    // non-atomic member or an unguarded static container, because this function
+    // runs on the chain worker and on the frame thread at the same time.
 
     // NV-DXVK: orientation probe â€” log the world-space directions that each
     // object's LOCAL +X/+Y/+Z axes map to, plus translation. No identity
@@ -61527,8 +63440,8 @@ namespace dxvk {
     // Log only the FIRST occurrence per VS hash so BSP (high-count shader)
     // doesn't flood and we still see prop/foliage variety.
     {
-      static std::unordered_set<XXH64_hash_t> sLoggedHashes;
-      static uint32_t sOrientLog = 0;
+      static thread_local std::unordered_set<XXH64_hash_t> sLoggedHashes;
+      static thread_local uint32_t sOrientLog = 0;
       const XXH64_hash_t vsH = dcs.transformData.vertexShaderHash;
       if (sOrientLog < 50 && sLoggedHashes.count(vsH) == 0) {
         sLoggedHashes.insert(vsH);
@@ -61983,7 +63896,7 @@ namespace dxvk {
       // any blend-enabled draw within the decal-render call tree is by
       // definition a decal contribution.
       const bool enableBlending = bm.enableBlending != VK_FALSE;
-      if (hookSaysDecal && enableBlending) {
+      if ((hookSaysDecal || isLayerBlendTrim(drawPixelShaderCom().ptr())) && enableBlending) {
         dcs.setCategory(InstanceCategories::DecalNoOffset, true);
       }
       // The diagnostic block below fires whenever EITHER signal triggers,
@@ -63515,7 +65428,6 @@ namespace dxvk {
             if (biSem != nullptr
                 && biSem->format == VK_FORMAT_R8G8B8A8_UINT
                 && !biSem->perInstance
-                && geo.boneIndexBase == 0u
                 && !geo.boneBaseBuffer.defined()
                 && biSem->inputSlot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
               // NV-DXVK [PhaseB tail]: record-served binding; the only read is
@@ -63601,7 +65513,7 @@ namespace dxvk {
                       ? 0xFFFFFFFFu : static_cast<uint32_t>(shifted);
                   }
                   if (usedBones < 2u) usedBones = 2u;   // never trip the 1-bone bake
-                  if (usedBones < kBoneCeiling) {
+                  if (usedBones < kBoneCeiling && geo.boneIndexBase == 0u) {
                     maxBones = usedBones;
                     boneCountTight = true;
                   }
@@ -63781,13 +65693,15 @@ namespace dxvk {
             const uint8_t* hashPtr       = boneReadPtr;
             uint32_t       hashBones     = maxBones;
             size_t         hashByteBase  = 0;
-            if (srvByteOffset > 0 && srvByteOffset < boneBufLen) {
+            // The bones this draw skins with: its view's start plus its own base.
+            const size_t drawByteOffset = srvByteOffset + size_t(geo.boneIndexBase) * 48u;
+            if (drawByteOffset > 0 && drawByteOffset < boneBufLen) {
               // The span this draw can reach. Unknown (the BLENDINDICES scan
               // did not run) falls back to the ceiling, which is still correct
               // in BASE — it starts at this draw's bones rather than someone
               // else's — and merely over-reads, which can only over-detect.
               uint32_t span = (drawBoneSpan > 0) ? drawBoneSpan : kBoneCeiling;
-              const size_t avail = (size_t(boneBufLen) - srvByteOffset) / 48u;
+              const size_t avail = (size_t(boneBufLen) - drawByteOffset) / 48u;
               if (size_t(span) > avail) {
                 span = static_cast<uint32_t>(avail);
               }
@@ -63802,13 +65716,13 @@ namespace dxvk {
                   if (sBoneHashStage.size() < need) {
                     sBoneHashStage.resize(need);
                   }
-                  memcpyFromWC(sBoneHashStage.data(), bonePtr + srvByteOffset, need);
+                  memcpyFromWC(sBoneHashStage.data(), bonePtr + drawByteOffset, need);
                   hashPtr = sBoneHashStage.data();
                 } else {
-                  hashPtr = bonePtr + srvByteOffset;   // already cached heap
+                  hashPtr = bonePtr + drawByteOffset;   // already cached heap
                 }
                 hashBones    = span;
-                hashByteBase = srvByteOffset;
+                hashByteBase = drawByteOffset;
               }
             }
 
@@ -63893,7 +65807,7 @@ namespace dxvk {
                 uint32_t prevFirstElem = UINT32_MAX, prevMaxBones = UINT32_MAX;
               };
               static std::mutex sBwMu;
-              static std::unordered_map<uint64_t, BwStat> sBw;
+              static livestate::LiveCache<std::unordered_map<uint64_t, BwStat>> sBw;
               static uint32_t sBwLastFrame = UINT32_MAX;
               constexpr uint32_t kBwWindowFrames = 10;
               constexpr size_t   kBwMaxKeys      = 512;
@@ -64321,7 +66235,7 @@ namespace dxvk {
       const auto& T = dcs.transformData;
       const std::string vsKey = m_currentVsHashCache.substr(0, std::min<size_t>(m_currentVsHashCache.size(), 19u));
       // Track per-VS prev w2v Z to detect change (not just every frame).
-      static std::unordered_map<std::string, float> sPrevTz;
+      static thread_local std::unordered_map<std::string, float> sPrevTz;
       auto it = sPrevTz.find(vsKey);
       const float curTz = T.worldToView[3][2];
       const float prevTz = (it != sPrevTz.end()) ? it->second : 0.f;
@@ -64383,24 +66297,15 @@ namespace dxvk {
           " T=(", o2w[3][0], ",", o2w[3][1], ",", o2w[3][2], ")"));
       }
 
-      // NV-DXVK: bump per-frame histogram using the path tag set by
-      // whichever site most recently wrote to transforms.objectToWorld.
-      {
-        const uint32_t pid = (m_lastO2wPathId < 16) ? m_lastO2wPathId : 15;
-        ++m_o2wPathCounts[pid];
-        if (!m_currentVsHashCache.empty()) {
-          const std::string vsKey = m_currentVsHashCache.substr(0, 19);
-          auto& arr = m_vsO2wPathCounts[vsKey];
-          ++arr[pid];
-        }
-      }
+      // The per-frame o2w path histogram is counted at the seam in
+      // SubmitDrawTail, on the frame thread.
       // NV-DXVK: throttle â€” was firing per captured draw (~100-150/frame
       // at gameplay, ~15x more during shader-compilation-heavy loading),
       // contributing to the per-present log storm that stalled loading.
       // One line per unique VS is enough to verify which shaders route
       // through which o2wPath; per-draw variation within a VS is rare.
       {
-        static std::unordered_set<std::string> sCommitLog;
+        static thread_local std::unordered_set<std::string> sCommitLog;
         const std::string vsKey = m_currentVsHashCache.substr(0, 19);
         if (sCommitLog.insert(vsKey).second) {
           Logger::info(str::format(
@@ -64667,8 +66572,8 @@ namespace dxvk {
             // change. Logs once per mesh on the 2nd submission. Tag NOT filtered.
             {
               struct DupRec { uint32_t count; float tx, ty, tz; };
-              static std::unordered_map<uint64_t, DupRec> sDupMap;
-              static uint32_t sDupFrame = 0xFFFFFFFFu;
+              static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, DupRec>> sDupMap;
+              static thread_local uint32_t sDupFrame = 0xFFFFFFFFu;
               const uint32_t df = g_remixFrameId.load(std::memory_order_relaxed);
               if (df != sDupFrame) { sDupFrame = df; sDupMap.clear(); }
               const uint64_t vbId = reinterpret_cast<uint64_t>(vb.buffer.ptr());
@@ -65620,7 +67525,7 @@ namespace dxvk {
             } else { mk ^= uint64_t(count) * 2654435761ull; }
             struct PrevT { uint32_t frame; float t[3]; };
             static std::mutex sPpMu;
-            static std::unordered_map<uint64_t, PrevT> sPp;  // (mk<<9|slot) -> prev
+            static livestate::LiveCache<std::unordered_map<uint64_t, PrevT>> sPp;  // (mk<<9|slot) -> prev
             auto boneColLen = [&](uint32_t s) -> Vector3 {
               const Matrix4& M = palette[s];
               auto cl = [&](int c){ return std::sqrt(M[c][0]*M[c][0]+M[c][1]*M[c][1]+M[c][2]*M[c][2]); };
@@ -65666,7 +67571,7 @@ namespace dxvk {
       // worldToView rotation (not just translation) so we can see what
       // basis is being applied to the gun. Throttled per-VS to first 3.
       if (G.boneMatrixBuffer.defined()) {
-        static std::unordered_map<std::string, uint32_t> sBoneW2vLog;
+        static thread_local std::unordered_map<std::string, uint32_t> sBoneW2vLog;
         const std::string vsKey = m_currentVsHashCache.substr(0, 19);
         auto& cnt = sBoneW2vLog[vsKey];
         if (cnt < 3) {
@@ -65685,7 +67590,7 @@ namespace dxvk {
       // NV-DXVK: once-per-VS throttle â€” was firing per committed draw
       // (~150/sec during loading = biggest remaining log-storm source).
       {
-        static std::unordered_set<std::string> sO2wRotLog;
+        static thread_local std::unordered_set<std::string> sO2wRotLog;
         const std::string vsKey = m_currentVsHashCache.substr(0, 19);
         if (sO2wRotLog.insert(vsKey).second) {
           const auto& M = T.objectToWorld;
@@ -66076,7 +67981,8 @@ namespace dxvk {
     {
       const auto tSkyProbe0 = std::chrono::steady_clock::now();
       if (spCapture) {
-        CaptureSkyProbeCubeFromCb(dcs, &pend);
+        // Nothing to take any more: the sky is drawn at the draw itself (OnDrawIndexed).
+        // A snapshot here would mark this end-of-frame commit as that sky draw.
       }
       const int64_t dNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - tSkyProbe0).count();
@@ -66956,7 +68862,7 @@ namespace dxvk {
                     // (plain memcpy: correct, and one pass instead of per-vertex
                     // uncached scalar reads). Worker-thread-local scratch.
                     const uint8_t* scanBytes = baseBytes;
-                    static thread_local std::vector<uint8_t> sWorkerAabbStage;
+                    auto& sWorkerAabbStage = lambdaTls<0, std::vector<uint8_t>>();
                     const size_t scanLen = std::min<size_t>(
                         bufLen, static_cast<size_t>(vertCount) * sampStride);
                     if (scanLen > 0) {
@@ -67476,8 +69382,7 @@ namespace dxvk {
             //
             //   1. dcs.transformData.isSubView (path-13 or SetSkyCategory
             //      FromCb2 said this draw is in the sub-view pass)
-            //   2. world-AABB diagonal > 5M units (dome geometry reaches
-            //      ~25M; sub-view mountains ~1M; everything else far less)
+            //   2. the PS is unlit: it never declares s_globalLights
             //   3. VS does NOT declare a COLOR semantic output. Verified
             //      via fxc /dumpbin of three candidate VSes:
             //        VS_eda5e (dome)             : NO COLOR output  âœ“ classify
@@ -67557,22 +69462,20 @@ namespace dxvk {
                 }
               }
 
-              // NV-DXVK: promote ONLY the sky DOME to
-              // BAKED_ALBEDO_AS_EMISSIVE â€” not the mountain backdrop. The
-              // dome is the painted sky and genuinely needs emissive (it
-              // is not meant to be lit). The mountain backdrop VSes
-              // (0x28f7ffa9 etc.) DO receive direct light on the lighting
-              // path ([MtnRadiance] directLum 0.15-0.6), so they render
-              // lit and should NOT be flattened to emissive. The dome is
-              // structurally separable by size: world-AABB diagonal
-              // ~25.8M vs the mountains' <1M, so require diag > 5M. The
-              // writesColor==0 term keeps rejecting leaked world props and
-              // !hasNormalBuffer keeps real lit models (FP weapon, nearby
-              // ship) on the lighting path.
-              constexpr float kSubViewSkyboxThresholdSq =
-                5'000'000.0f * 5'000'000.0f;  // 2.5e13
-              if (!writesColor && !hasNormalBuffer
-                  && diagSq > kSubViewSkyboxThresholdSq) {
+              // NV-DXVK: promote what the ENGINE draws unlit. Every lit TF2
+              // pixel shader declares the clustered light list s_globalLights;
+              // a painted backdrop's does not -- its texture IS the final
+              // colour. This replaced a world-size cut-off (diag > 5M) that
+              // only fitted one map's dome: a 1.96M painted sky failed it, was
+              // shaded as a black object, and swallowed every bounce ray that
+              // should have reached the sky.
+              // Backdrops the engine does light keep the lighting path.
+              const D3D11CommonShader* psBackdrop = drawPixelShaderCom() != nullptr
+                ? drawPixelShaderCom()->GetCommonShader() : nullptr;
+              const bool psUnlit = psBackdrop != nullptr
+                && psBackdrop->HasColorOutput()
+                && memoResourceSlot(psBackdrop, "s_globalLights") == UINT32_MAX;
+              if (!writesColor && !hasNormalBuffer && psUnlit) {
                 bool firstClassify = false;
                 {
                   std::lock_guard<std::mutex> g(g_subViewSkyboxByVsMu);
@@ -67658,7 +69561,7 @@ namespace dxvk {
                 }
               } else {
                 // NV-DXVK [SkyProbe cut]: confirmed NON-dome sub-view draw (writes
-                // COLOR, or carries vertex normals, or world-AABB < 5M). Record the
+                // COLOR, carries vertex normals, or is lit by the engine). Record the
                 // structural verdict as false so the SkyProbe capture site can skip
                 // the wasted cb2 cube memcpy for it. try_emplace never overwrites an
                 // existing dome=true verdict â€” dome stays dome.
@@ -67814,7 +69717,9 @@ namespace dxvk {
         }
       }
 
-      if (tspDepthWriteOff && tspPsHasCubeSrv && !tspVsHasModelInst) {
+      // Same predicate as the sky rule in SetSkyCategoryFromCb2, instancing included.
+      if (tspDepthWriteOff && tspPsHasCubeSrv && !tspVsHasModelInst
+          && dcs.transformData.instancesToObject == nullptr) {
         // NV-DXVK [PhaseB tail]: geometry-stream IDENTITY only -- record-served.
         uint64_t tspVbPtr    = 0ull;
         uint32_t tspVbOffset = 0u;
@@ -68318,7 +70223,7 @@ namespace dxvk {
 
       struct DpFirst { uint32_t camType; uint64_t psHash; };
       static thread_local uint32_t sDpFrame = UINT32_MAX;
-      static thread_local std::unordered_map<uint64_t, DpFirst> sDpSeen;
+      static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, DpFirst>> sDpSeen;
       static thread_local uint32_t sDpTot = 0, sDpDepthOnly = 0, sDpDup = 0,
                                    sDpDupDepthOnly = 0, sDpDupDiffCam = 0, sDpDupDiffPs = 0, sDpDupSame = 0;
 
@@ -68389,7 +70294,7 @@ namespace dxvk {
         const D3D11BlendState* dfBsPtr = drawBlendState();
         if (D3D11BlendState* bsDf = drawBlendState()) {
           struct DfBlendBits { uint8_t mask; uint8_t enable; };
-          static thread_local std::unordered_map<const D3D11BlendState*, DfBlendBits> sDfBlendCache;
+          static thread_local livestate::LiveTlsCache<std::unordered_map<const D3D11BlendState*, DfBlendBits>> sDfBlendCache;
           auto itB = sDfBlendCache.find(bsDf);
           if (itB == sDfBlendCache.end()) {
             D3D11_BLEND_DESC1 bdDf = {};
@@ -68729,7 +70634,7 @@ namespace dxvk {
       // the seam capture would buy nothing and its move would cost 2.6% of
       // SubmitDraw. Measured, not assumed -- see the seam.
       if (pend.hasMatSnap) {
-        item.matSnap = std::move(pend.matSnap);
+        item.matSnap = std::move(*pend.matSnap);
         pend.hasMatSnap = false;
       } else {
         captureMatSnapshotInto(item.matSnap, /*deferForWorker*/ true);  // pins CBs; freed in flush
@@ -69362,8 +71267,9 @@ namespace dxvk {
           D3D11ShaderResourceView* sv = (*srvs)[s].ptr();
           if (sv == nullptr) continue;
           const uint32_t svViewDim = srvViewDimCached(sv);
-          if (svViewDim == uint32_t(D3D11_SRV_DIMENSION_TEXTURECUBE)
-           || svViewDim == uint32_t(D3D11_SRV_DIMENSION_TEXTURECUBEARRAY)) {
+          // Not TEXTURECUBEARRAY: that is the level's reflection probes, which every
+          // lit decal reads. Counting it tagged those decals Sky and hid them.
+          if (svViewDim == uint32_t(D3D11_SRV_DIMENSION_TEXTURECUBE)) {
             psHasCubeSrv = true;
             break;
           }
@@ -69372,8 +71278,13 @@ namespace dxvk {
       // (c) VS is not per-model â€” excludes reflection-mapped meshes
       // (metallic surfaces, glass, etc.) that also sample cubemaps but
       // are NOT sky.
+      // An instanced model is per-model as well: its transforms come from the
+      // instance buffer, not c_modelInst. Without this, the lit pass of every
+      // instanced prop that has a depth prepass (so no depth write of its own) and
+      // an environment map was tagged Sky and hidden -- all of the grass.
       const bool vsHasModelInst =
-        common->ReadsCBField("CBufModelInstance", "c_modelInst");
+        dcs.transformData.instancesToObject != nullptr
+        || common->ReadsCBField("CBufModelInstance", "c_modelInst");
 
       if (depthWriteOff && psHasCubeSrv && !vsHasModelInst) {
         // Two routing decisions, picked by whether the user has asked
@@ -70380,7 +72291,7 @@ namespace dxvk {
               constexpr uint32_t kDumpEveryFrames = 300u;
 
               static std::mutex sCensusMu;
-              static std::unordered_map<uint64_t, CensusEntry> sCensus;
+              static livestate::LiveCache<std::unordered_map<uint64_t, CensusEntry>> sCensus;
               static uint32_t sCensusLastDump = 0xFFFFFFFFu;
 
               const uint64_t cVs = static_cast<uint64_t>(dcs.transformData.vertexShaderHash);
@@ -70592,7 +72503,7 @@ namespace dxvk {
             // Per VS, because the three shaders on this producer need telling
             // apart -- attributing one shader's churn to another is the mistake
             // [PropIdSrc.Vs] was just added to stop.
-            static thread_local std::unordered_map<uint64_t, SubViewIdLife> t_life;
+            static thread_local livestate::LiveTlsCache<std::unordered_map<uint64_t, SubViewIdLife>> t_life;
             const uint64_t lifeVs = static_cast<uint64_t>(dcs.transformData.vertexShaderHash);
             SubViewIdLife& lf = t_life[lifeVs];
             const uint32_t lifeFrame = m_context->m_device->getCurrentFrameId();
@@ -71648,7 +73559,7 @@ namespace dxvk {
         uint32_t sizeBytes       = 0;
       };
       static std::mutex sValMtx;
-      static std::unordered_map<std::string, FieldStats> sStats;
+      static livestate::LiveCache<std::unordered_map<std::string, FieldStats>> sStats;
 
       const uint64_t curFrame = m_context->m_device->getCurrentFrameId();
       const uint32_t logEveryN = std::max<uint32_t>(1u,
@@ -72657,7 +74568,7 @@ namespace dxvk {
     {
       const uintptr_t myPtr = reinterpret_cast<uintptr_t>(buf.ptr());
       uintptr_t prev = tf2::g_lightBufferPtr.load(std::memory_order_relaxed);
-      if (prev == 0u && myPtr != 0u) {
+      if (myPtr != 0u && prev != myPtr && (prev == 0u || !tf2::g_lightBufferMirrorPopulated)) {
         if (tf2::g_lightBufferPtr.compare_exchange_strong(
               prev, myPtr, std::memory_order_relaxed)) {
           Logger::info(str::format(
@@ -73018,14 +74929,7 @@ namespace dxvk {
     const float spotOuter   = RtxOptions::engineLightDefaultSpotOuter();
     const uint32_t maxCount = RtxOptions::engineLightSubmitMaxCount();
 
-    // c_maxLightingValue from the engine-sun snapshot - same cbuffer
-    // the sun fields live in. Used to clamp per-light radiance below
-    // so a single ultra-bright neon sign doesn't blow out the path
-    // tracer's accumulation buffer (firefly prevention). 0 = no clamp.
     const EngineSunSnapshot sunSnap = fetchEngineSunCapture();
-    const float maxLighting = (sunSnap.valid && sunSnap.maxLightingValue > 0.0f)
-      ? sunSnap.maxLightingValue
-      : 0.0f;
 
     // Camera origin for distance-sorted culling. Using the same fanout
     // camera origin the sky detector uses - it's the live main-pass
@@ -73063,6 +74967,13 @@ namespace dxvk {
 
       for (size_t i = 0; i < numEntries; ++i) {
         const uint8_t* entry = p + i * 112;
+        // Most slots are unused and all-zero; reject those on the raw bits
+        // before the per-float scan below (same verdict, same counter).
+        uint64_t raw[14];
+        std::memcpy(raw, entry, sizeof(raw));
+        uint64_t anyBits = 0;
+        for (uint64_t w : raw) anyBits |= w;
+        if (anyBits == 0) { ++skippedZero; continue; }
         float f[28];
         std::memcpy(f, entry, sizeof(f));
 
@@ -73171,17 +75082,9 @@ namespace dxvk {
         std::memcpy(&shdFlagsI, entry + 15 * 4, 4);
 
         RtxLegacyLight L = {};
-        // Per-component HDR clamp via c_maxLightingValue. 0 = unclamped.
-        // Path tracer integrates many light samples; one bright neon
-        // sign can produce energy spikes that fireflies the buffer
-        // before TAA averages them out. TF2's own PS clamps the same
-        // way so this reproduces in-game intent.
-        auto clampToMax = [maxLighting](float v) {
-          return (maxLighting > 0.0f) ? std::min(v, maxLighting) : v;
-        };
-        L.Diffuse  = Vector4(clampToMax(f[0] * colourScale),
-                             clampToMax(f[1] * colourScale),
-                             clampToMax(f[2] * colourScale), 1.0f);
+        // Not clamped to c_maxLightingValue: an inverse-square lamp carries a colour
+        // like 100,000 that is divided by the distance squared.
+        L.Diffuse  = Vector4(f[0] * colourScale, f[1] * colourScale, f[2] * colourScale, 1.0f);
         L.Specular = Vector4(f[24], f[24], f[24], 0.0f);  // specularIntensity (uniform)
         L.Ambient  = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
         L.Position = Vector4(f[4], f[5], f[6], 1.0f);
@@ -73193,15 +75096,20 @@ namespace dxvk {
         }
         L.Range = range;
         L.Falloff      = 1.0f;
-        // TF2's attenLinear (off 52) and attenQuadratic (off 56) use a
-        // DIFFERENT polynomial model than D3D9's 1/(a*d^2 + b*d + c).
-        // We've seen them ship NEGATIVE values (e.g. -1.95) which would
-        // produce nonsense intensities through LightUtils::calculate
-        // Intensity. Revert to clean D3D9 model: pure quadratic falloff
-        // tuned so brightness reaches kLegacyLightEndValue at Range.
-        L.Attenuation0 = 0.0f;
-        L.Attenuation1 = 0.0f;
-        L.Attenuation2 = 1.0f / (range * range);
+        // The fade, exactly as the lit pixel shader has it. shdFlags bit 0 picks
+        // inverse square, else 1 + attenLinear*r + attenQuadratic*r^2 with
+        // r = distance / range; bit 1 adds the spot cone. Approximating it with a
+        // plain inverse-square light made a lamp 12x too bright at half its range
+        // and never let it end, which whited out the training room (2026-12-24).
+        L.Fade.mode      = RtLampFade::Enabled
+                         | ((shdFlagsI & 1) != 0 ? RtLampFade::InverseSquare : 0u)
+                         | ((shdFlagsI & 2) != 0 ? RtLampFade::Spot : 0u);
+        L.Fade.toLamp    = Vector3(f[8], f[9], f[10]);
+        L.Fade.spotBias  = f[11];
+        L.Fade.spotCurve = f[12];
+        L.Fade.range     = range;
+        L.Fade.linear    = f[13];
+        L.Fade.quadratic = f[14];
 
         // emitterRadius (off 92, f[23]) â€” physical light source size.
         // For a path tracer this controls soft-shadow penumbra width
@@ -73214,8 +75122,10 @@ namespace dxvk {
           L.EmitterRadius = 0.0f;  // fall back to global default
         }
 
-        // Spot direction is at v2.xyz (offset 32). For pure point lights
-        // this is (0,0,0); for spots it's a unit-length direction.
+        // Spot direction is at v2.xyz (offset 32). For pure point lights this is
+        // (0,0,0); for spots it points TO the lamp, scaled by the cone's sharpness.
+        // The cone the renderer uses is L.Fade; Direction, Phi and Theta below only
+        // reach the log and the light debug view.
         const float spotDirMag = std::sqrt(f[8]*f[8] + f[9]*f[9] + f[10]*f[10]);
         const bool hasSpotDir = (spotDirMag > 0.5f);
 
@@ -73224,7 +75134,7 @@ namespace dxvk {
           // perpendicular to spotDir at unit distance - their magnitude
           // encodes the cone half-tangent.
           L.Type = RtxLegacyLightType_Spot;
-          const float invDir = 1.0f / spotDirMag;
+          const float invDir = -1.0f / spotDirMag;   // the way it shines
           L.Direction = Vector4(f[8] * invDir, f[9] * invDir,
                                 f[10] * invDir, 0.0f);
           const float axMag = std::sqrt(f[16]*f[16] + f[17]*f[17] + f[18]*f[18]);
@@ -73497,6 +75407,27 @@ namespace dxvk {
       legacy.forceHash = (uint64_t(c.bufIdx) + 1ull) * 0x9E3779B97F4A7C15ull;
       lights.push_back(legacy);
     }
+
+    // NV-DXVK [FillSun]: a level can have a second isSun light. The atmosphere
+    // owns only the one in c_sunDir, so the others were dropped, and a forest
+    // level (toward (-0.12,-0.18,0.98), colour (3.1,3.2,4.0) beside a sun of 8)
+    // lost most of its light. The engine shades diffuse as albedo * colour * N.L
+    // and an RtDistantLight of radiance R does the same with R, so the colour
+    // goes in as it is. Its baked visibility is what tracing the shadow gives.
+    uint32_t fillSuns = 0;
+    if (sunSnap.valid) {
+      const Vector3 mainSun = safeNormalize(sunSnap.worldDirection, Vector3(0.0f, 0.0f, 1.0f));
+      for (const SunSample& s : sunSamples) {
+        if (!s.isUnitDir || dot(s.posOrDir, mainSun) > 0.999f)
+          continue;
+        RtxLegacyLight fill = {};
+        fill.Type      = RtxLegacyLightType_Directional;
+        fill.Diffuse   = Vector4(s.color.x, s.color.y, s.color.z, 1.0f);
+        fill.Direction = Vector4(-s.posOrDir.x, -s.posOrDir.y, -s.posOrDir.z, 0.0f);
+        lights.push_back(fill);
+        ++fillSuns;
+      }
+    }
     if (lights.empty()) return;
 
     // Per-frame samples (one example per type) when explicitly enabled.
@@ -73606,6 +75537,7 @@ namespace dxvk {
           ") skip=isSun:", skippedCascade,
           ",zero:", skippedZero,
           " uniqueSuns=", sunSamples.size(),
+          " fillSuns=", fillSuns,
           " avgEmitterRadius=", avgEmitterRadius,
           " firstSpot{exp=", firstSpotExpSel,
           " phiRad=", firstSpotPhi,
@@ -73874,8 +75806,8 @@ namespace dxvk {
     //   â€¢ dxvk::tf2::g_boneCacheMirror (CopyBuffer, see dxvk_context.cpp):
     //     fills upper slots and bulk-rig writes (61+ bones at once).
     // The two are merged lazily in EndFrame + the skinning capture path.
-    if (BufSize == 393216 && SrcDataSize >= 48) {
-      if (m_fullBoneCache.size() != BufSize)
+    if ((BufSize == 393216 || BufSize == kBoneBlockBytes) && SrcDataSize >= 48) {
+      if (m_fullBoneCache.size() < BufSize)
         m_fullBoneCache.resize(BufSize, 0);
       const size_t maxCopy = std::min(
         static_cast<size_t>(SrcDataSize),
@@ -74003,7 +75935,7 @@ namespace dxvk {
             uint8_t sig[kBtSlots] = {};
           };
           static std::mutex sBtMu;
-          static std::unordered_map<const void*, BufTrack> sBt;
+          static livestate::LiveCache<std::unordered_map<const void*, BufTrack>> sBt;
           static uint32_t sBtFreezeLogs = 0, sBtSigLogs = 0, sBtStacks = 0;
           std::lock_guard<std::mutex> btLk(sBtMu);
           if (sBt.size() < 16u || sBt.find(pDstResource) != sBt.end()) {
@@ -74956,6 +76888,10 @@ namespace dxvk {
               thread_local bool     sScaleLocked     = false;
               constexpr float       kScaleLockEps    = 0.5f;
               constexpr uint32_t    kScaleLockFrames = 16;
+              const bool scaleHolds = staysLocked(sScaleLocked, sScaleStableCount,
+                std::abs(rawScale - sSmoothedScale) < 0.01f * sSmoothedScale, kScaleLockFrames);
+              sHaveSmoothed = sHaveSmoothed && (scaleHolds || !sScaleLocked);
+              sScaleLocked  = scaleHolds;
 
               if (!sScaleLocked) {
                 if (!sHaveSmoothed) {
@@ -75005,6 +76941,12 @@ namespace dxvk {
                 thread_local bool     sAnchorLocked     = false;
                 constexpr float       kAnchorLockEps    = 0.05f;
                 constexpr uint32_t    kAnchorLockFrames = 16;
+                // One sky unit is far above the capture's noise and far below the distance between two maps' skies.
+                const bool anchorHolds = staysLocked(sAnchorLocked, sAnchorStableCount,
+                  std::abs(rawAnchorX - sSmoothedAx) < 1.0f && std::abs(rawAnchorY - sSmoothedAy) < 1.0f && std::abs(rawAnchorZ - sSmoothedAz) < 1.0f,
+                  kAnchorLockFrames);
+                sHaveAnchor   = sHaveAnchor && (anchorHolds || !sAnchorLocked);
+                sAnchorLocked = anchorHolds;
 
                 if (!sAnchorLocked) {
                   if (!sHaveAnchor) {
@@ -75111,7 +77053,7 @@ namespace dxvk {
         }
 
         m_lastConsumedEngineMainFrame = curEngineFrame;
-      } else if (curEngineFrame != 0 && m_lastConsumedEngineMainFrame != UINT32_MAX) {
+      } else if (keepEngineCamera(m_engineCamLastConsumedValid)) {
         // NV-DXVK [EngineCam-NoAdvance]: the engine produced no new world
         // draw since our last consume (the [EngineCamFrame] trace shows
         // engAdvanced=0 here), yet Remix still presented this frame. The
@@ -76623,10 +78565,10 @@ namespace dxvk {
           // hyp-A (mask drops 38's LOD) vs hyp-B (38's parent un-posed). Retries until
           // client.dll is loaded. See setupBonesInstallHook.
           static const bool kEnableSetupBoneMaskProbe = true;
-          static bool s_setupBoneMaskHookInstalled = false;
-          if (kEngineHooksEnabled && kEnableSetupBoneMaskProbe && !s_setupBoneMaskHookInstalled) {
+          static bool s_setupBonesHookInstalled = false;
+          if (kEngineHooksEnabled && kEnableSetupBoneMaskProbe && !s_setupBonesHookInstalled) {
             if (setupBonesInstallHook())
-              s_setupBoneMaskHookInstalled = true;
+              s_setupBonesHookInstalled = true;
           }
 
           // NV-DXVK [De10] SESSION-M: studiorender draw-worker outcome. Call-site wrapper
@@ -77036,6 +78978,7 @@ namespace dxvk {
           joinProbeEndFrame();
 
           cullOffUpdate();
+          growBoneBlock(m_context);
 
           // NV-DXVK [WorldVis]: opt-in diagnostic hook that measures the engine's
           // per-view visibility bitmasks and captures the caller chain to their

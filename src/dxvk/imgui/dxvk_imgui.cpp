@@ -1612,8 +1612,8 @@ namespace dxvk {
 
     RemixGui::Separator();
         
-#ifdef REMIX_DEVELOPMENT
-    { // Recompile Shaders button and its status information (Only available for Development Remix builds)
+#ifdef REMIX_SHADER_LIVE_EDIT
+    { // Recompile Shaders button and its status information
       const auto& shaderManager{ ShaderManager::getInstance() };
       const auto shaderReloadPhase{ shaderManager->getShaderReloadPhase() };
       const auto lastShaderReloadStatus{ shaderManager->getLastShaderReloadStatus() };
@@ -1682,7 +1682,9 @@ namespace dxvk {
     }
 
     ImGui::Separator();
+#endif
 
+#ifdef REMIX_DEVELOPMENT
     { // Crash Hotkey Feature - arms both CPU crash (deliberate crash) and GPU crash (dialog + Sentry) hotkeys
       const bool isArmed = RtxOptions::enableCrashHotkey();
       

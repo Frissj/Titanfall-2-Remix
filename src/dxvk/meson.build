@@ -309,6 +309,8 @@ dxvk_src = files([
   'rtx_render/rtx_objectpicking.cpp',
   'rtx_render/rtx_opacity_micromap_manager.cpp',
   'rtx_render/rtx_opacity_micromap_manager.h',
+  'rtx_render/rtx_live_tweak.cpp',
+  'rtx_render/rtx_live_tweak.h',
   'rtx_render/rtx_option.cpp',
   'rtx_render/rtx_option.h',
   'rtx_render/rtx_option_constants.h',

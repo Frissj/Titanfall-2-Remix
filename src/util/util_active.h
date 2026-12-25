@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include "util_live_tail.h"
+
 namespace dxvk {
 
   /**
@@ -34,7 +36,7 @@ namespace dxvk {
   public:
     template<typename... Args>
     Active(Args... args) {
-      m_object = std::make_unique<T>(std::forward<Args>(args)...);
+      m_object = livetail::makeUnique<T>(std::forward<Args>(args)...);
     }
 
     T& get() {

@@ -50,6 +50,7 @@
 #define TONEMAPPING_APPLY_PSDT_SOURCE_INPUT                5
 #define TONEMAPPING_APPLY_PSDT_ILLUM_INPUT                 6
 #define TONEMAPPING_APPLY_PSDT_STATE_INPUT                 7
+#define TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT        8
 
 #define TONEMAPPING_TONE_CURVE_SAMPLE_COUNT               256
 
@@ -87,6 +88,7 @@ static const uint32_t tonemapOperatorPerceptualTF2 = 8;
 // is only ever compared to its own predecessor is not worth much.
 static const uint32_t tonemapOperatorReinhard = 9;
 static const uint32_t tonemapOperatorAgX      = 10;
+static const uint32_t tonemapOperatorTitanfall2 = 11; // The game's own curve.
 
 // Constant buffers
 
@@ -153,6 +155,7 @@ struct ToneMappingApplyToneMappingArgs {
   uint finalizeWithACES;
   uint useLegacyACES;
   uint tonemapOperator; // NV-DXVK: one of tonemapOperator* (0 = native dynamic curve)
+  float engineColorCorrect; // Weight of the game's color correction volume, 0 = none bound.
 };
 
 

@@ -28,6 +28,7 @@
 #include <future>
 // NV-DXVK [Perf.Report]: [Perf.GpuPass] and [CommitRT] both emit from this file
 // and are the GPU and dxvk-cs anchors of the assembled breakdown.
+#include "rtx_live_state.h"
 #include "rtx_perf_report.h"
 // NV-DXVK [Perf.Sweep]: std::this_thread::sleep_for, used to let the log drain
 // before TerminateProcess. <future> tends to pull this in, but not guaranteed.
@@ -64,6 +65,7 @@
 #include "dxvk_adapter.h"
 #include "rtx_context.h"
 #include "rtx_asset_exporter.h"
+#include "rtx_live_tweak.h"
 #include "rtx_options.h"
 #include "rtx_engine_sun.h"
 #include "rtx_bindless_resource_manager.h"
@@ -279,6 +281,10 @@ namespace dxvk {
   }
 
   void RtxContext::takeScreenshot(std::string imageName, Rc<DxvkImage> image) {
+    // Images of a feature that is off do not exist (subsurface: crash with captureDebugImage, 2026-12-25).
+    if (image == nullptr) {
+      return;
+    }
     // NOTE: Improve this, I'd like all textures from the same frame to have the same time code...  Currently sampling the time on each "dump op" results in different timecodes.
     auto t = std::time(nullptr);
     auto tm = *std::localtime(&t);
@@ -613,7 +619,7 @@ namespace dxvk {
     GlobalTime::get().setAdvanceTime(RtxOptions::advanceTime());
 
     // Initialize atmosphere system
-    m_atmosphere = std::make_unique<RtxAtmosphere>(m_device.ptr());
+    m_atmosphere = livetail::makeUnique<RtxAtmosphere>(m_device.ptr());
   }
 
   RtxContext::~RtxContext() {
@@ -696,6 +702,16 @@ namespace dxvk {
     return downscaleExtent;
   }
 
+  // Set resolution to cameras for jittering. No-op for a camera that has it.
+  static void setCameraResolutions(CameraManager& cameras, const VkExtent3D& downscaleExtent, const VkExtent3D& upscaleExtent) {
+    const uint32_t renderSize[] = { downscaleExtent.width, downscaleExtent.height };
+    const uint32_t displaySize[] = { upscaleExtent.width, upscaleExtent.height };
+    for (int i = 0; i < CameraType::Count; i++) {
+      if (i != CameraType::Unknown)
+        cameras.getCamera(static_cast<CameraType::Enum>(i)).setResolution(renderSize, displaySize);
+    }
+  }
+
   void RtxContext::resetScreenResolution(const VkExtent3D& upscaleExtent) {
     // Calculate extents based on if DLSS is enabled or not
     const VkExtent3D downscaleExtent = setDownscaleExtent(upscaleExtent);
@@ -704,16 +720,8 @@ namespace dxvk {
     getResourceManager().onResize(this, downscaleExtent, upscaleExtent);
 
     uint32_t renderSize[] = { downscaleExtent.width, downscaleExtent.height };
-    uint32_t displaySize[] = { upscaleExtent.width, upscaleExtent.height };
 
-    // Set resolution to cameras for jittering
-    for (int i = 0; i < CameraType::Count; i++) {
-      if (i == CameraType::Unknown) {
-        continue;
-      }
-      RtCamera& camera = getSceneManager().getCameraManager().getCamera(static_cast<CameraType::Enum>(i));
-      camera.setResolution(renderSize, displaySize);
-    }
+    setCameraResolutions(getSceneManager().getCameraManager(), downscaleExtent, upscaleExtent);
 
     // Note: Ensure the rendering resolution is not more than 2^14 - 1. This is due to assuming only
     // 14 of the 16 bits of an integer will be used for these pixel coordinates to pack additional data
@@ -2314,6 +2322,9 @@ namespace dxvk {
 
       resetScreenResolution(upscaledExtent);
     }
+    // The outputs can be the right size while the cameras are new: a live code
+    // reload rebuilds the scene and not the outputs.
+    setCameraResolutions(getSceneManager().getCameraManager(), downscaledExtent, upscaledExtent);
 
     const RtCamera& mainCamera = getSceneManager().getCamera();
     m_resetHistory = m_resetHistory || mainCamera.isViewHistoryInvalidated(m_device->getCurrentFrameId());
@@ -2609,7 +2620,13 @@ namespace dxvk {
 
     auto common = getCommonObjects();
     const auto isRaytracingEnabled = RtxOptions::enableRaytracing();
-    const auto asyncShaderCompilationActive = RtxOptions::Shader::enableAsyncCompilation() && common->pipelineManager().remixShaderCompilationCount() > 0;
+#ifdef REMIX_SHADER_LIVE_EDIT
+    // A live shader reload compiles beside the old shaders, which stay in use, so rendering carries on.
+    const bool isReloadCompiling = ShaderManager::getInstance()->getShaderReloadPhase() == ShaderManager::ShaderReloadPhase::ShaderRecreation;
+#else
+    const bool isReloadCompiling = false;
+#endif
+    const auto asyncShaderCompilationActive = RtxOptions::Shader::enableAsyncCompilation() && !isReloadCompiling && common->pipelineManager().remixShaderCompilationCount() > 0;
 
     // Whether a ray-traced scene is actually being rendered this frame.
     const bool isCameraValid = getSceneManager().getCamera().isValid(m_device->getCurrentFrameId());
@@ -2663,7 +2680,7 @@ namespace dxvk {
       DxvkDLFG::enable.setDeferred(false);
     }
     
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     // Update the Shader Manager
 
     ShaderManager::getInstance()->update();
@@ -2718,6 +2735,18 @@ namespace dxvk {
       }
 
       const bool captureTestScreenshot = (m_screenshotFrameEnabled && m_device->getCurrentFrameId() == m_screenshotFrameNum);
+      // [LiveTweak] screenshot request. Here rather than in LiveTweak::update, which runs at the end of this function:
+      // a trigger set there is cleared at present before the next frame reads it.
+      {
+        static int s_lastScreenshotRequest = LiveTweak::screenshot();
+        const int screenshotRequest = LiveTweak::screenshot();
+        if (screenshotRequest != s_lastScreenshotRequest) {
+          s_lastScreenshotRequest = screenshotRequest;
+          s_triggerScreenshot = true;
+          Logger::info(str::format("[LiveTweak] screenshot ", screenshotRequest, " f=", m_device->getCurrentFrameId()));
+        }
+      }
+
       const bool captureScreenImage = s_triggerScreenshot || (captureTestScreenshot && !s_capturePrePresentTestScreenshot);
       const bool captureDebugImage = RtxOptions::captureDebugImage();
       
@@ -3237,6 +3266,18 @@ namespace dxvk {
         // the right order for what is physically a lens effect.
         dispatchAutoExposurePlus(rtOutput);
 
+        // The game's heat haze bends the finished scene before its post effects run.
+        m_common->metaPostFx().dispatchHeatHaze(this,
+          getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+          rtOutput);
+
+        // Measured here, not at tone mapping: the game measures its scene before the glow goes on.
+        this->spillRenderPass(false);
+        this->unbindComputePipeline();
+        m_common->metaAutoExposure().dispatch(this,
+          getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
+          rtOutput, GlobalTime::get().deltaTimeMs());
+
         dispatchBloom(rtOutput);
 
         // Motion blur runs before tonemapping while the image is still in linear HDR space.
@@ -3252,7 +3293,14 @@ namespace dxvk {
         // dithering as the very last step. SRGB conversion is suppressed for screenshot
         // captures (WAR for TREX-553: NVTT implicitly applies sRGB during dds->png conversion
         // for 16bit float formats).
-        const bool performSRGBConversion = !captureScreenImage && g_allowSrgbConversionForOutput;
+        // NV-DXVK: not when the target is an sRGB format. TF2's backbuffer and composite
+        // target both are, so the blit encodes on write; encoding here too brightened every
+        // frame except screenshots, which skip this.
+        const bool targetEncodesSrgb = targetImage != nullptr
+          && imageFormatInfo(targetImage->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+        const bool performSRGBConversion = !captureScreenImage && !targetEncodesSrgb && g_allowSrgbConversionForOutput;
+        ONCE(Logger::info(str::format("[OutputEncode] targetFmt=", targetImage != nullptr ? uint32_t(targetImage->info().format) : 0u,
+          " targetEncodesSrgb=", targetEncodesSrgb, " performSRGBConversion=", performSRGBConversion)));
         dispatchSRGBDither(rtOutput, performSRGBConversion);
 
         // NV-DXVK [engine-post DoF, Route B]: depth of field on the tonemapped
@@ -3576,6 +3624,10 @@ namespace dxvk {
         }
       }
     }
+
+    // Pick up any live tweak config edits. This must stay immediately before
+    // applyPendingValues so a reload detected now is applied in this same frame.
+    LiveTweak::get().update();
 
     // apply changes to RtxOptions after the frame has ended
     RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
@@ -5236,7 +5288,12 @@ namespace dxvk {
     // record in arena order (SceneManager::processDeferredDrawBatch). Everything
     // below is for a draw that will be committed -- including the index stash
     // copy, which for a served draw would be GPU work whose result nothing reads.
-    if (shardInfo != nullptr && shardInfo->route == ShardedDrawInfo::Route::kResidentServed) {
+    //
+    // Nor for a sky draw handed over at its own place in the frame, which carries
+    // the camera buffer it was issued with: it only draws the sky background. Its
+    // geometry is committed at the end of the frame like any other draw.
+    if ((shardInfo != nullptr && shardInfo->route == ShardedDrawInfo::Route::kResidentServed)
+        || (drawCallState.skyProbeCubeCapture.valid && tryHandleSky(&params, &drawCallState) == TryHandleSkyResult::SkipSubmit)) {
       return;
     }
 
@@ -6476,7 +6533,7 @@ namespace dxvk {
     if (skyModeForLut == SkyMode::PhysicalAtmosphere
         || skyModeForLut == SkyMode::Hybrid) {
       if (!m_atmosphere) {
-        m_atmosphere = std::make_unique<RtxAtmosphere>(m_device.ptr());
+        m_atmosphere = livetail::makeUnique<RtxAtmosphere>(m_device.ptr());
       }
       m_atmosphere->initialize(this);
       m_atmosphere->computeLuts(this);
@@ -6848,7 +6905,7 @@ namespace dxvk {
     // Bind atmosphere LUTs - must always bind since they're declared in common_bindings.slangh
     // Initialize atmosphere if not already done (needed for dummy resources)
     if (!m_atmosphere) {
-      m_atmosphere = std::make_unique<RtxAtmosphere>(m_device.ptr());
+      m_atmosphere = livetail::makeUnique<RtxAtmosphere>(m_device.ptr());
     }
     // Always call initialize - it's idempotent (has internal m_initialized check)
     m_atmosphere->initialize(this);
@@ -8592,10 +8649,8 @@ namespace dxvk {
     this->spillRenderPass(false);
     this->unbindComputePipeline();
 
+    // Already measured, before the bloom.
     DxvkAutoExposure& autoExposure = m_common->metaAutoExposure();
-    autoExposure.dispatch(this,
-      getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
-      rtOutput, GlobalTime::get().deltaTimeMs());
 
     const bool resetToneMapperHistory = m_resetHistory || getSceneManager().getCamera().isCameraCut();
     setFramePassStage(RtxFramePassStage::ToneMapping);
@@ -10166,7 +10221,7 @@ namespace dxvk {
             // same number the event line does. -1 = not measurable.
             float lastJump = -1.0f;
           };
-          static std::unordered_map<uint64_t, FlkVs> s_flk;
+          static livestate::LiveCache<std::unordered_map<uint64_t, FlkVs>> s_flk;
           static uint32_t s_flkLastFrame = UINT32_MAX;
 
           // asState is -1 for "not observed this frame" (the face probe did not
@@ -13631,12 +13686,10 @@ namespace dxvk {
   void RtxContext::clearRenderTarget(const Rc<DxvkImageView>& imageView,
                                      VkImageAspectFlags clearAspects, VkClearValue clearValue) {
     // Capture color for skybox clear
-    if (clearAspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+    if ((clearAspects & VK_IMAGE_ASPECT_COLOR_BIT) && imageView->image().ptr() == s_skyTarget) {
       m_skyClearValue = clearValue;
 
       // Set dirty flag so that next skyprobe rasterize will clear the views.
-      // We assume that skybox drawcalls will immediately follow the clear. The logic would
-      // need to be revisited if this is not true for some game.
       m_skyClearDirty = true;
     }
 
@@ -13646,12 +13699,10 @@ namespace dxvk {
   void RtxContext::clearImageView(const Rc<DxvkImageView>& imageView, VkOffset3D offset,
                                   VkExtent3D extent, VkImageAspectFlags aspect, VkClearValue value) {
     // Capture color for skybox clear
-    if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+    if ((aspect & VK_IMAGE_ASPECT_COLOR_BIT) && imageView->image().ptr() == s_skyTarget) {
       m_skyClearValue = value;
 
       // Set dirty flag so that next skyprobe rasterize will clear the views.
-      // We assume that skybox drawcalls will immediately follow the clear. The logic would
-      // need to be revisited if this is not true for some game.
       m_skyClearDirty = true;
     }
 

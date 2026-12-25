@@ -22,7 +22,11 @@
 #include <cassert>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
 
 #include "dxvk_device.h"
 
@@ -32,8 +36,13 @@
 #include "rtx_options.h"
 
 namespace dxvk {
+  // dxvk_raytracing.cpp
+  void recompileUsedRaytracingPipelines(
+    DxvkPipelineManager& pipelineManager,
+    const std::vector<std::pair<Rc<DxvkShader>, Rc<DxvkShader>>>& replaced);
+
   namespace {
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     // Warning: These executable-related strings and paths are intentionally not configurable. By being constant expressions they may be stored in
     // a read only section of the executable's memory, protecting them from corruption or manipulation that could lead to security issues. This has
     // the downside of reducing how flexible the runtime shader recompilation system is as build-specific paths for instance will not be valid on other
@@ -49,7 +58,14 @@ namespace dxvk {
       // though, then another temporary buffer will have to be created to memcpy the found path of the Python executable and the arguments together (this
       // complexity has just been avoided unless it actually becomes a problem).
       L"python.exe " WIDEN_MACRO_LITERAL(RUNTIME_SHADER_RECOMPILATION_PYTHON_ARGUMENTS)
+      L" -only \"" WIDEN_MACRO_LITERAL(RUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH) L"/live_shaders.txt\""
     ) };
+    // Names of the loaded shaders, one per line, for -only above. A shared include reaches several hundred variants, most of
+    // which are not loaded. The skipped ones stay out of date on disk, so the next build (or reload that has them loaded)
+    // compiles them.
+    constexpr auto loadedShaderListPath{
+      RUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH "/live_shaders.txt"
+    };
     constexpr auto shaderSourcePath{
       WIDEN_MACRO_LITERAL(RUNTIME_SHADER_RECOMPILATION_SHADER_SOURCE_PATH)
     };
@@ -63,13 +79,13 @@ namespace dxvk {
   ShaderManager* ShaderManager::s_instance = nullptr;
 
   ShaderManager::ShaderManager() :
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     m_recompileShadersOnLaunch{ RtxOptions::Shader::recompileOnLaunch() },
 #endif
     m_device{ nullptr } { }
 
   ShaderManager::~ShaderManager() {
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
     // Free resources for runtime shader recompilation
 
     freeShaderChangeNotification();
@@ -92,7 +108,19 @@ namespace dxvk {
     s_instance = nullptr;
   }
 
-#ifdef REMIX_DEVELOPMENT
+#ifdef REMIX_SHADER_LIVE_EDIT
+  // The reload whose shaders are compiling in the background. Not a member, so that no layout changes.
+  struct PendingReload {
+    std::vector<std::pair<std::string, Rc<DxvkShader>>> shaders;
+    std::string result;
+    bool successful = false;
+  };
+
+  static PendingReload& pendingReload() {
+    static PendingReload& s_pending = *new PendingReload();   // never destroyed: it must not outlive the device at exit
+    return s_pending;
+  }
+
   void ShaderManager::update() {
     // Reload shaders on launch if requested
 
@@ -112,32 +140,32 @@ namespace dxvk {
 
     // Handle live edit mode
 
-    if (RtxOptions::Shader::useLiveEditMode()) {
-      // Allocate a change notification to watch the shader directory for any changes
-
-      if (!allocateShaderChangeNotification()) {
-        // Disable live edit mode if any allocation error occurs
-
-        RtxOptions::Shader::useLiveEditMode.setDeferred(false);
-      }
-
-      // Reload shaders if any shaders have changed on disk and if there is not a reload currently in progress
-
-      bool shadersChanged;
-
-      if (!checkShaderChangeNotification(shadersChanged)) {
-        // Free and disable live edit mode if any error occurs during checking the status
-
-        freeShaderChangeNotification();
-
-        RtxOptions::Shader::useLiveEditMode.setDeferred(false);
-      } else if (shadersChanged && getShaderReloadPhase() == ShaderReloadPhase::Idle) {
-        requestReloadShaders();
-      }
-    } else {
+    if (!RtxOptions::Shader::useLiveEditMode()) {
       // Free the change notification as it's no longer needed
 
       freeShaderChangeNotification();
+
+      m_shaderChangePending = false;
+      m_shaderWatchFailed = false;
+    } else if (!m_shaderWatchFailed) {
+      // Note: A failure latches here rather than turning the option off. The option can be held on by a
+      // higher priority layer (live.conf), which would override that and retry the failure every frame.
+
+      bool shadersChanged{ false };
+
+      if (!allocateShaderChangeNotification() || !checkShaderChangeNotification(shadersChanged)) {
+        freeShaderChangeNotification();
+
+        m_shaderWatchFailed = true;
+      } else if (shadersChanged) {
+        m_shaderChangePending = true;
+      } else if (m_shaderChangePending && getShaderReloadPhase() == ShaderReloadPhase::Idle) {
+        // A frame without a further notification has passed, so a multi-step save has finished
+
+        m_shaderChangePending = false;
+
+        requestReloadShaders();
+      }
     }
 
     // Attempt to finalize reloading shaders asynchronously if SPIR-V recompilation is active
@@ -147,6 +175,24 @@ namespace dxvk {
 
     if (getShaderReloadPhase() == ShaderReloadPhase::SPIRVRecompilation) {
       tryFinalizeReloadShaders(false);
+    }
+
+    // Switch to the reloaded shaders once the workers have built all of them. Until then the game runs on the
+    // old ones: using a shader that is still compiling stops the game until it is done.
+
+    if (getShaderReloadPhase() == ShaderReloadPhase::ShaderRecreation &&
+        m_device->getCommon()->pipelineManager().remixShaderCompilationCount() == 0) {
+      std::lock_guard<dxvk::mutex> shaderMapLock(m_shaderMapLock);
+
+      for (auto& [name, shader] : pendingReload().shaders) {
+        m_shaderMap.at(name).m_shader.push_back(shader);
+      }
+      pendingReload().shaders.clear();
+
+      m_lastShaderReloadStatus = pendingReload().successful ? ShaderReloadStatus::Success : ShaderReloadStatus::Failure;
+      m_shaderReloadPhase = ShaderReloadPhase::Idle;
+
+      Logger::info(str::format(pendingReload().result, " f=", m_device->getCurrentFrameId()));
     }
   }
 
@@ -195,8 +241,9 @@ namespace dxvk {
 
     // Allocate the change notification
 
+    // Note: File name changes are watched too as many editors save by renaming a temporary file over the original.
     const auto findFirstChangeNotificationResult{
-      FindFirstChangeNotificationW(shaderSourcePath, TRUE, FILE_NOTIFY_CHANGE_LAST_WRITE)
+      FindFirstChangeNotificationW(shaderSourcePath, TRUE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME)
     };
 
     if (findFirstChangeNotificationResult == INVALID_HANDLE_VALUE) {
@@ -208,6 +255,8 @@ namespace dxvk {
     }
 
     m_shaderChangeNotificationObject = findFirstChangeNotificationResult;
+
+    Logger::info(str::format("[ShaderLiveEdit] watching \"", RUNTIME_SHADER_RECOMPILATION_SHADER_SOURCE_PATH, "\""));
 
     return true;
   }
@@ -292,6 +341,28 @@ namespace dxvk {
     // Note: On success, the returned value is the length of the string not including the null terminator.
     assert(pythonExecutablePath[searchPathResult] == L'\0');
 
+    // Write the list of loaded shaders the compile is limited to
+
+    {
+      std::ofstream loadedShaderList(loadedShaderListPath, std::ios::trunc);
+
+      {
+        std::lock_guard<dxvk::mutex> shaderMapLock(m_shaderMapLock);
+
+        for (const auto& [name, info] : m_shaderMap) {
+          loadedShaderList << info.m_name << '\n';
+        }
+      }
+
+      loadedShaderList.close();
+
+      if (!loadedShaderList) {
+        Logger::err(str::format("Unable to write the loaded shader list for shader recompilation: ", loadedShaderListPath));
+
+        return false;
+      }
+    }
+
     // Make a copy of the recompile command arguments
     // Note: This must be done due to unusual design with Windows' CreateProcessW API where the argument string must be non-const as it can apparently be
     // modified by the function for some reason. We want to maintain a constexpr argument string though to prevent the possibility of corruption or modification
@@ -368,8 +439,8 @@ namespace dxvk {
     // fully executed manually or via the build system somehow (slightly annoying though as builds cannot be invoked while debugging).
 
     // Note: Development-only code sanity check, see above.
-#ifndef REMIX_DEVELOPMENT
-#error REMIX_DEVELOPMENT must be defined for runtime shader recompilation code.
+#ifndef REMIX_SHADER_LIVE_EDIT
+#error REMIX_SHADER_LIVE_EDIT must be defined for runtime shader recompilation code.
 #endif
 
     STARTUPINFOW startupInformation;
@@ -384,8 +455,10 @@ namespace dxvk {
 
     // Note: bInheritHandles set to true here to tell CreateProcess to try and inherit and inheritable handles in Remix. This is required because the standard output/error write pipe handle
     // must be inherited by the child process for it to write to this pipe properly, otherwise no data will be written to the pipe (and no error will be thrown either strangely enough).
+    // Note: No console window, as one appearing would take focus and knock the game out of exclusive fullscreen. Below normal
+    // priority (which the compiler processes inherit) so that a compile does not starve the game.
     const auto createProcessResult{
-      CreateProcessW(pythonExecutablePath.data(), recompileCommandArgumentsCopy.data(), NULL, NULL, TRUE, 0, NULL, NULL, &startupInformation, &m_spirVRecompilationDispatchInformation)
+      CreateProcessW(pythonExecutablePath.data(), recompileCommandArgumentsCopy.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &startupInformation, &m_spirVRecompilationDispatchInformation)
     };
 
     if (createProcessResult == 0) {
@@ -557,6 +630,59 @@ namespace dxvk {
     m_shaderReloadPhase = ShaderReloadPhase::Idle;
   }
 
+  // The inputs a shader declares in descriptor set 0, the set its C++ class describes.
+  static std::set<uint32_t> declaredBindings(SpirvCodeBuffer code) {
+    std::map<uint32_t, uint32_t> bindings, sets;
+
+    for (auto ins : code) {
+      if (ins.opCode() == spv::OpDecorate && ins.arg(2) == spv::DecorationBinding) {
+        bindings[ins.arg(1)] = ins.arg(3);
+      } else if (ins.opCode() == spv::OpDecorate && ins.arg(2) == spv::DecorationDescriptorSet) {
+        sets[ins.arg(1)] = ins.arg(3);
+      }
+    }
+
+    std::set<uint32_t> result;
+
+    for (const auto& [id, binding] : bindings) {
+      if (sets[id] == 0) {
+        result.insert(binding);
+      }
+    }
+
+    return result;
+  }
+
+  bool ShaderManager::hasInterface(const ShaderInfo& info, const std::vector<dxvk::DxvkResourceSlot>& slots, uint32_t pushBufferSize) {
+    return info.m_pushBufferSize == pushBufferSize &&
+      std::equal(slots.begin(), slots.end(), info.m_slots.begin(), info.m_slots.end(), [](const DxvkResourceSlot& a, const DxvkResourceSlot& b) {
+        return a.slot == b.slot && a.type == b.type && a.view == b.view && a.access == b.access && a.count == b.count && a.flags == b.flags;
+      });
+  }
+
+  void ShaderManager::changeInterface(ShaderInfo& info, const std::vector<dxvk::DxvkResourceSlot>& slots, uint32_t pushBufferSize) {
+    info.m_slots = slots;
+    info.m_pushBufferSize = pushBufferSize;
+
+    std::ifstream file((std::filesystem::path{ spirvBinaryOutputPath } / (std::string { info.m_name } + ".spv")).u8string(), std::ios::binary);
+
+    if (file) {
+      SpirvCodeBuffer code(file);
+
+      if (code.size()) {
+        info.m_staticCode = code;
+      }
+    }
+
+    info.m_shader.emplace_back(createShader(info));
+
+    // A reload still in preparation holds this shader with its old inputs.
+    auto& ready = pendingReload().shaders;
+    ready.erase(std::remove_if(ready.begin(), ready.end(), [&](const auto& s) { return s.first == info.m_name; }), ready.end());
+
+    Logger::info(str::format("[ShaderLiveEdit] new inputs for ", info.m_name, ": slots=", info.m_slots.size(), " pushBytes=", pushBufferSize));
+  }
+
   void ShaderManager::recreateShaders() {
     // Ensure shader reloading was previously the SPIR-V recompilation phase
 
@@ -566,9 +692,17 @@ namespace dxvk {
 
     m_shaderReloadPhase = ShaderReloadPhase::ShaderRecreation;
 
-    // Recreate all shaders within the shader map from the recompiled SPIR-V binaries
+    // Recreate the shaders within the shader map whose recompiled SPIR-V differs from what is loaded
+    // Note: Only those, as each new shader object makes the driver build a new pipeline from scratch. Recreating all of them
+    // turned a one line edit into a rebuild of every pipeline.
 
     bool allShaderRecreationSuccessful = true;
+    uint32_t numShadersSwapped = 0;
+    std::string swappedShaderNames;
+    std::string waitingForPatch;
+    std::vector<std::pair<Rc<DxvkShader>, Rc<DxvkShader>>> replaced;   // old, new
+
+    std::lock_guard<dxvk::mutex> shaderMapLock(m_shaderMapLock);
 
     for (auto& [name, info] : m_shaderMap) {
       const auto shaderSPIRVBinaryPath = (std::filesystem::path{ spirvBinaryOutputPath } / (std::string { info.m_name } + ".spv")).u8string();
@@ -580,8 +714,33 @@ namespace dxvk {
         SpirvCodeBuffer code(file);
 
         if (code.size()) {
-          info.m_staticCode = code; // Update the code
-          info.m_shader.emplace_back(createShader(info));
+          const bool isCodeUnchanged =
+            code.size() == info.m_staticCode.size() &&
+            std::memcmp(code.data(), info.m_staticCode.data(), code.size()) == 0;
+
+          // A new input that the C++ does not bind yet would be read unbound. Keep the old shader until
+          // the C++ is patched too: changeInterface then loads this one.
+          bool needsPatch = false;
+
+          if (!isCodeUnchanged) {
+            const std::set<uint32_t> before = declaredBindings(info.m_staticCode);
+
+            for (const uint32_t binding : declaredBindings(code)) {
+              needsPatch |= before.count(binding) == 0 &&
+                std::none_of(info.m_slots.begin(), info.m_slots.end(), [binding](const DxvkResourceSlot& s) { return s.slot == binding; });
+            }
+          }
+
+          if (needsPatch) {
+            waitingForPatch += str::format(" ", info.m_name);
+          } else if (!isCodeUnchanged) {
+            info.m_staticCode = code; // Update the code
+            pendingReload().shaders.emplace_back(name, createShader(info));   // compute: starts its background compile
+            replaced.emplace_back(info.m_shader.back(), pendingReload().shaders.back().second);
+
+            ++numShadersSwapped;
+            swappedShaderNames += str::format(" ", info.m_name);
+          }
 
           recreationSuccessful = true;
         }
@@ -594,12 +753,14 @@ namespace dxvk {
       }
     }
 
-    // Set the reload phase to Idle now that shader recreation is complete, and set the reload status based on if shaders were reloaded successfully
+    recompileUsedRaytracingPipelines(m_device->getCommon()->pipelineManager(), replaced);
 
-    m_lastShaderReloadStatus = allShaderRecreationSuccessful ? ShaderReloadStatus::Success : ShaderReloadStatus::Failure;
-    m_shaderReloadPhase = ShaderReloadPhase::Idle;
+    // The phase stays at Shader Recreation: update() finishes the reload once the compiles are done.
 
-    Logger::info(str::format("Runtime shader recompilation completed ", allShaderRecreationSuccessful ? "successfully." : "unsuccessfully."));
+    pendingReload().successful = allShaderRecreationSuccessful;
+    pendingReload().result = str::format("[ShaderLiveEdit] reload ", allShaderRecreationSuccessful ? "ok" : "INCOMPLETE",
+                                         " swapped=", numShadersSwapped, "/", m_shaderMap.size(), ":", swappedShaderNames,
+                                         waitingForPatch.empty() ? "" : " | new inputs, run live_patch.py:", waitingForPatch);
   }
 
   void ShaderManager::tryFinalizeReloadShaders(bool blockUntilComplete) {
@@ -648,13 +809,12 @@ namespace dxvk {
           m_lastShaderReloadStatus = ShaderReloadStatus::Failure;
           m_shaderReloadPhase = ShaderReloadPhase::Idle;
 
-          Logger::err("Unable to compile shader sources to SPIR-V for runtime shader recompilation.");
+          Logger::err("[ShaderLiveEdit] reload FAILED: compile error, output above. The previous shaders stay in use.");
         }
 
-        // Ensure the shader reload phase has been re-set to Idle after either recreating shaders or handling
-        // the SPIR-V recompilation failure
+        // Ensure the SPIR-V recompilation phase is over: update() finishes the reload, or it failed
 
-        assert(getShaderReloadPhase() == ShaderReloadPhase::Idle);
+        assert(getShaderReloadPhase() != ShaderReloadPhase::SPIRVRecompilation);
       }
     } else {
       // Terminate the SPIR-V recompilation in the case of an error while trying to read results

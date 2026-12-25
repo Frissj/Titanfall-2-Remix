@@ -2,6 +2,8 @@
 
 #include <mutex>
 
+#include "util_live_tail.h"
+
 namespace dxvk {
 
   /**
@@ -23,7 +25,7 @@ namespace dxvk {
       std::lock_guard lock(m_mutex);
 
       if (!m_object) {
-        m_object = std::make_unique<T>(
+        m_object = livetail::makeUnique<T>(
           std::forward<Args>(args)...);
       }
 

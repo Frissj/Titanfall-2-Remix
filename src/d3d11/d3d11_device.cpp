@@ -29,6 +29,8 @@
 
 namespace dxvk {
 
+  namespace tf2 { void followLightBuffer(uintptr_t buffer); }   // dxvk_context.cpp
+
   // NV-DXVK [DiagLogGate]: compile-time master switch for this file's
   // diagnostic logging/dumps ([BoneCreate], [VsBytecodeDump],
   // [PsBytecodeDump]). Dead-stripped when false. Flip to true to re-enable.
@@ -127,6 +129,13 @@ namespace dxvk {
                         (fData ? fData[2] : 0.0f), ")"));
         }
       }
+      // TF2's lamp list (s_globalLights: 16384 entries of 112 bytes). A level's fixed
+      // lamps are uploaded once while it loads, before anything lit is drawn, so
+      // recognising the buffer at the first lit draw missed all of them.
+      if (desc.StructureByteStride == 112u && desc.ByteWidth == 112u * 16384u) {
+        tf2::followLightBuffer(reinterpret_cast<uintptr_t>(buffer->GetBuffer().ptr()));
+        Logger::info("[EngineLights] lamp list created");
+      }
       *ppBuffer = buffer.ref();
       return S_OK;
     } catch (const DxvkError& e) {
@@ -134,8 +143,8 @@ namespace dxvk {
       return E_INVALIDARG;
     }
   }
-  
-  
+
+
   HRESULT STDMETHODCALLTYPE D3D11Device::CreateTexture1D(
     const D3D11_TEXTURE1D_DESC*   pDesc,
     const D3D11_SUBRESOURCE_DATA* pInitialData,

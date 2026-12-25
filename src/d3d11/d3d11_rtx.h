@@ -1416,6 +1416,24 @@ namespace dxvk {
     // OnPresent registers the swapchain present image (called AFTER recording the blit).
     void OnPresent(const Rc<DxvkImage>& swapchainImage);
 
+    // NV-DXVK [NoPresentGate] 2026-12-19: true while the primary swap chain has
+    // no Vulkan swap chain (minimised / alt-tabbed out of exclusive fullscreen).
+    // Present then returns OCCLUDED before EndFrame, but the game keeps drawing,
+    // so SubmitDraw had no frame boundary: the 18:23 run took 7.28M draws in one
+    // "frame" (138 s of SubmitDraw), and came back with 2,748 extra stash buffers
+    // (0.39 -> 2.05 GB free), 12k -> 17k resident records, and prepScene's merge
+    // at 11-18 ms instead of 4. SubmitDraw refuses capture while this is set and
+    // the draws raster natively. Static: deferred contexts own their own D3D11Rtx.
+    inline static std::atomic<bool> s_presentBlocked { false };
+    static void SetPresentBlocked(bool blocked);
+
+    // Destroys the state that is rebuilt on demand by the next draw (the chain
+    // worker with its slots, and the geometry batch arena), so its layout may
+    // differ afterwards. Frame thread, between frames, with the CS thread and
+    // the device already drained. Returns false, touching nothing, if a frame
+    // is still being collected. A type added here must have no other holder.
+    bool recycleReloadableState();
+
     uint32_t getDrawCallID() const { return m_drawCallID; }
     // NV-DXVK [Perf.SpinAge]: whether this frame's injectRTX has already been
     // emitted (the UI-texture early inject), i.e. sits ahead of anything the
@@ -4929,11 +4947,19 @@ namespace dxvk {
       uint32_t modelInstBound = 0;     // t31 g_modelInst SRV was bound
       std::string firstPsHash;         // first PS hash seen for this VS
     };
+    // FRAME THREAD ONLY, as is m_vsO2wPathCounts above. SubmitDrawDeferred used
+    // to insert into this from the XfChain worker while the frame thread
+    // inserted for a later draw, which corrupted a node and faulted in
+    // EndFrame's clear(). Both are now counted at the seam in SubmitDrawTail.
     std::unordered_map<std::string, VsFrameStats> m_vsFrameStats;
     // Called instead of ++m_filterCounts[X] — records the current VS hash too.
+    // Frame thread only (every call site is above the seam).
     void BumpFilter(FilterReason r);
     // Current VS hash cache (set per SubmitDraw entry; empty if no VS).
-    std::string m_currentVsHashCache;
+    // Per-DRAW scratch, so thread_local like m_drawSnapCur: the chain worker
+    // gets its draw's copy from XfChain::Slot::vsHashCache. As a plain member it
+    // was reassigned by the frame thread while the worker was reading it.
+    static thread_local std::string m_currentVsHashCache;
 
     // NV-DXVK [MeshTrace]: identity of the draw currently in SubmitDraw, set
     // at the entry reset so every one of the function's 33 return sites can be
@@ -5064,7 +5090,7 @@ namespace dxvk {
     // quintuple and the torn-read argument above is the one that applies to it.
     static std::atomic<bool>             m_foundRealProjThisFrame;
     static std::atomic<bool>             m_hasEverFoundProj;
-    static DrawCallTransforms            m_lastGoodTransforms;
+    static DrawCallTransforms&           m_lastGoodTransforms;   // rebuilt around a live patch
     // Mutex for the three static members above. Deferred-context threads
     // (materialsystem_dx11 records most BSP/prop draws on secondary
     // threads) read m_lastGoodTransforms every draw; the immediate
@@ -5203,7 +5229,8 @@ namespace dxvk {
     uint32_t m_fanoutSkyValid         = 0u;   // g_engineSkyCamOriginValid
     uint32_t m_fanoutInSubView        = 0u;   // g_vanishDiagCapturedA3 & 0x10
     // NV-DXVK: Set true during ExtractTransforms for bone draws to skip world matrix scan
-    bool                                 m_currentDrawIsBoneTransformed = false;
+    // Per-draw, read by the deferred half: travels in XfChain::Slot.
+    static thread_local bool             m_currentDrawIsBoneTransformed;
     // NV-DXVK (TF2 skinned chars): flipped in the skinned-char detection
     // block inside SubmitDraw (RasterGeometry setup), consumed later when
     // `dcs` has been constructed so we can write objectToWorld there.
@@ -5525,12 +5552,10 @@ namespace dxvk {
     bool                                 m_axisLogged   = false;
     uint32_t                             m_axisDetectFrame = 0;
 
-    // Voting counters for Z-up vs Y-up and LH vs RH.
+    // Voting counters for LH vs RH and Y flip.
     // Accumulate votes over multiple frames, settle when |votes| >= threshold.
-    int                                  m_zUpVotes     = 0;  // positive = Z-up, negative = Y-up
     int                                  m_lhVotes      = 0;  // positive = LH, negative = RH
     int                                  m_yFlipVotes   = 0;  // positive = flipped, negative = normal
-    bool                                 m_zUpSettled    = false;
     bool                                 m_lhSettled     = false;
     bool                                 m_yFlipSettled  = false;
     static constexpr int kVoteThreshold  = 5; // votes needed to settle
@@ -5860,6 +5885,8 @@ namespace dxvk {
     // the draw instead of injecting it as scene geometry. Returns false (and
     // does nothing) when the gate is off or the draw is not the post pass.
     bool HarvestEnginePostAndForward();
+    // Runs the bound heat-haze draw into HeatHaze (rtx_engine_post_state.h).
+    void captureHeatHaze(bool indexed, UINT count, UINT start, INT base);
     void SubmitInstancedDraw(bool indexed, UINT count, UINT start, INT base,
                              UINT instanceCount, UINT startInstance);
     DrawCallTransforms ExtractTransforms();

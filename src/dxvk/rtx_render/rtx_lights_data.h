@@ -131,6 +131,7 @@ namespace dxvk {
     Flags<DirtyFlags> m_dirty{};
     LightType m_lightType = Unknown;
     XXH64_hash_t m_cachedHash = kEmptyHash;
+    RtLampFade m_fade;
     // NOTE: Just add params for these without USD deserializer
     Vector3 m_position = Vector3(0.f);
     Vector3 m_xAxis = Vector3(1.f, 0.f, 0.f);
