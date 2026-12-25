@@ -136,7 +136,7 @@ public:
     External,        // m_externallyTrackedLights (USD / replacements)
     RemixApi,        // m_externalActiveLightList -> m_externalLights
     Fallback,        // m_fallbackLight (camera-attached debug light)
-    Dome,            // m_externalActiveDomeLight (sky/IBL)
+    Dome,            // m_externalDomeLights (sky/IBL)
   };
   struct SubmittedLightProbe {
     SubmittedLightSource source;

@@ -287,6 +287,15 @@ namespace dxvk {
           totalCallbacksFired++;
         }
         callbackUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tCbStart).count();
+      } else {
+        // NV-DXVK: these callbacks only raise a flag that the renderer reads later, so they are safe
+        // here. Without them a changed option of these groups would never take effect in this DLL.
+        for (RtxOptionImpl* rtxOption : dirtyOptionsVector) {
+          const std::string name = rtxOption->getFullName();
+          if (name.rfind("rtx.legacyMaterial.", 0) == 0 || name.rfind("rtx.sparseRendering.", 0) == 0 || name == "rtx.dlfg.litePreset") {
+            rtxOption->invokeOnChangeCallback(device);
+          }
+        }
       }
 
       numResolves++;

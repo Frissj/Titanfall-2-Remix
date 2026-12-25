@@ -439,7 +439,7 @@ private:
   // Slice 8b: what each surface slot was last PACKED from. The device copy of a
   // slot is a pure function of these plus the owner's RtSurface, and the owner's
   // RtSurface can only change in a frame that stamps it or bumps its BLAS's
-  // surfaceInputGen -- see uploadSurfaceData. bufRefs are the buffer
+  // surfaceInputGen -- see uploadSurfaceData. bufRefs are all the buffer
   // indices the DEVICE copy holds, so a slot that is kept rather than packed
   // still reports exactly the references the GPU will read (I7).
   struct SurfaceSlotInputs {

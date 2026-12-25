@@ -1437,24 +1437,22 @@ namespace dxvk {
     if (m_engineSunLight.has_value()) {
       buildEntry(*m_engineSunLight, SubmittedLightSource::Fallback);
     }
-    // 5) Active dome light — synthetic direction-agnostic entry.
-    if (m_externalActiveDomeLight != nullptr) {
-      auto found = m_externalDomeLights.find(m_externalActiveDomeLight);
-      if (found != m_externalDomeLights.end()) {
-        SubmittedLightProbe p{};
-        p.source             = SubmittedLightSource::Dome;
-        p.type               = RtLightType::Distant; // closest analog
-        p.hash               = 0;
-        p.bufferIdx          = 0xFFFFu;
-        p.position           = probePos;
-        p.radiance           = found->second.radiance;
-        const float M = std::max(p.radiance.x,
-                         std::max(p.radiance.y, p.radiance.z));
-        p.E_sphere           = M;
-        p.E_clamped          = M;
-        p.frameLastTouched   = kInvalidFrameIndex;
-        out.push_back(p);
-      }
+    // 5) Dome lights — synthetic direction-agnostic entries. There is no single
+    // active one: the sky compositor draws every submitted dome, so list them all.
+    for (const auto& kv : m_externalDomeLights) {
+      SubmittedLightProbe p{};
+      p.source             = SubmittedLightSource::Dome;
+      p.type               = RtLightType::Distant; // closest analog
+      p.hash               = 0;
+      p.bufferIdx          = 0xFFFFu;
+      p.position           = probePos;
+      p.radiance           = kv.second.radiance;
+      const float M = std::max(p.radiance.x,
+                       std::max(p.radiance.y, p.radiance.z));
+      p.E_sphere           = M;
+      p.E_clamped          = M;
+      p.frameLastTouched   = kInvalidFrameIndex;
+      out.push_back(p);
     }
 
     return out;

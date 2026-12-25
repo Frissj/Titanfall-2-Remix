@@ -72,8 +72,8 @@ const UvDistortion* UvDistortion::find(uint32_t id) {
 }
 
 // The default legacy material is rebuilt after an option it reads changed.
-// as() and the options' change callbacks both run on the CS thread.
-static bool s_defaultLegacyOpaqueMaterialChanged = true;
+// as() runs on the CS thread. This fork also applies option changes on the main thread, in Present.
+static std::atomic<bool> s_defaultLegacyOpaqueMaterialChanged = true;
 
 void LegacyMaterialDefaults::onDefaultChanged(DxvkDevice*) {
   s_defaultLegacyOpaqueMaterialChanged = true;
@@ -308,8 +308,7 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
   // makes exactly one full OpaqueMaterialData copy (a large struct holding ~18 TextureRefs).
   // createDefault() reads the options and hashes the material, so it runs only after one of its options changed
   static OpaqueMaterialData defaultLegacyOpaqueMaterial;
-  if (s_defaultLegacyOpaqueMaterialChanged) {
-    s_defaultLegacyOpaqueMaterialChanged = false;
+  if (s_defaultLegacyOpaqueMaterialChanged.exchange(false)) {
     defaultLegacyOpaqueMaterial = createDefault();
   }
   // Copy off the defaults, and make dynamic adjustments for the remaining params from this legacy material

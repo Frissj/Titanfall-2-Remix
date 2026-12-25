@@ -86,7 +86,7 @@ d3d11_livepp_lib = static_library('d3d11_livepp', 'd3d11_livepp.cpp',
   override_options    : ['cpp_std='+dxvk_cpp_std])
 
 d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_src,
-    glsl_generator.process(d3d11_shaders), d3d11_res,
+    glsl_generator.process(d3d11_shaders), d3d11_res, rtx_shaders_resource,
   name_prefix         : '',
   # /bigobj: d3d11_rtx.cpp has accumulated enough TF2 diagnostic /
   # camera-hook / VGUI infrastructure to exceed MSVC's default 65535

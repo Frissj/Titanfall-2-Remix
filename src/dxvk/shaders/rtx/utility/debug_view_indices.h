@@ -88,8 +88,9 @@
 // DEBUG_VIEW_PIXEL_CHECKERBOARD below — both indices being 47 caused the
 // pre-existing screen-space pixel-checker dispatch to overwrite the
 // path-color view, producing a stuck screen-space checker no matter what
-// the path-color block wrote. 52 is the first free slot after 51.
-#define DEBUG_VIEW_GRADIENT_PATH_CHECKER 52
+// the path-color block wrote. It was 52 until Remix gave that number to
+// DEBUG_VIEW_EYE_REGIONS.
+#define DEBUG_VIEW_GRADIENT_PATH_CHECKER 53
 
 #define DEBUG_VIEW_WHITE_NOISE 41
 #define DEBUG_VIEW_BLUE_NOISE 42

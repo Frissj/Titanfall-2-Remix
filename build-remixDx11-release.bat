@@ -632,7 +632,7 @@ if not exist "!PROJECT_DIR!\.git" exit /b 0
 where git >nul 2>&1
 if errorlevel 1 exit /b 0
 set "SUBMODULE_FILES=0"
-for /f %%n in ('dir /b "!PROJECT_DIR!\submodules\rtxdi" 2^>nul ^| find /c /v ""') do set "SUBMODULE_FILES=%%n"
+for /f %%n in ('dir /b "!PROJECT_DIR!\submodules\sharc" 2^>nul ^| find /c /v ""') do set "SUBMODULE_FILES=%%n"
 if !SUBMODULE_FILES! GTR 0 (
     echo Submodules: present
     exit /b 0

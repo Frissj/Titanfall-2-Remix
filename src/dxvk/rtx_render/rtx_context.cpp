@@ -6506,7 +6506,7 @@ namespace dxvk {
       // the user can read what's happening on the central wall pixel
       // without needing to move the cursor or toggle anything in ImGui.
       // Force gpuPrint on for two debug views:
-      //   52 (DEBUG_VIEW_GRADIENT_PATH_CHECKER) — our PathCheckerProbe
+      //   53 (DEBUG_VIEW_GRADIENT_PATH_CHECKER) — our PathCheckerProbe
       //   32 (DEBUG_VIEW_RAW_ALBEDO)            — existing slot 5/6/7 UV-dump
       //                                           probes in surface_interaction.slangh
       // Lets the user switch to view 32 briefly to pull per-triangle UVs at the
@@ -9214,7 +9214,7 @@ namespace dxvk {
       debugView.debugViewIdx() == DEBUG_VIEW_GRADIENT_PATH_CHECKER
       || debugView.debugViewIdx() == DEBUG_VIEW_RAW_ALBEDO;
     // NV-DXVK: null-check m_gpuPrintBuffer. The path-checker force-on
-    // wakes this readback up on the very first frame view 52 is selected,
+    // wakes this readback up on the very first frame view 53 is selected,
     // which can be earlier than RT resource allocation — dereferencing a
     // null Rc<DxvkBuffer> AVs in d3d11.dll. The original gpuPrint.enable()
     // path was protected by users having to manually enable from ImGui
@@ -9232,11 +9232,11 @@ namespace dxvk {
         std::string newString;
         const bool onPathCheckerView =
           debugView.debugViewIdx() == DEBUG_VIEW_GRADIENT_PATH_CHECKER;
-        // Slot probes 5/6/7/11/12/13 fire on BOTH view 32 and view 52, so
+        // Slot probes 5/6/7/11/12/13 fire on BOTH view 32 and view 53, so
         // disambiguate by `d.w` tag first regardless of view. PathChecker
         // packet writes are now suppressed (kEmitPathCheckerProbe=false in
         // opaque_surface_material_interaction.slangh) so any incoming
-        // packet on view 52 should be a slot probe.
+        // packet on view 53 should be a slot probe.
         const int slotTag = static_cast<int>(d.w);
         const bool isSlotProbe =
           (slotTag == 5 || slotTag == 6 || slotTag == 7
