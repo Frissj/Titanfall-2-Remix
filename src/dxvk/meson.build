@@ -379,7 +379,6 @@ dxvk_src = files([
   'rtx_render/rtx_semaphore.h',
   'rtx_render/rtx_shader_manager.cpp',
   'rtx_render/rtx_shader_manager.h',
-  'rtx_render/rtx_shader_package.cpp',
   'rtx_render/rtx_shader_package.h',
   'rtx_render/rtx_skipping_writer.h',
   'rtx_render/rtx_sky_compositor.cpp',
@@ -562,6 +561,15 @@ endif
 
 if package_shaders
   rtx_shaders_output = [ 'rtx_shaders.dat', 'rtx_shaders.h' ]
+
+  # The C++ includes only headers that this step writes within seconds, so it compiles while the shaders do.
+  rtx_shader_headers = custom_target(
+    'rtx_shader_headers',
+    build_always_stale: true,
+    output: '_shader_headers.txt',
+    command: [ python_interpreter ] + rtx_shader_headers_command_arguments
+  )
+  rtx_shaders_depends += rtx_shader_headers
 else
   rtx_shaders_output = [ '_built_shaders.txt' ]
 endif
@@ -628,13 +636,33 @@ delayimp_dep = declare_dependency(
 	dependencies : [ lib_delayimp])
 dxvk_deps += delayimp_dep
 
-dxvk_lib = static_library('dxvk', dxvk_src, dxvk_version, [generated_dxvk_shaders, rtx_shaders, dxvk_generated_embedded_files],
-  link_with           : [ util_lib, spirv_lib, usd_plugins ], 
+# Force switch statements over enums to either cover all cases or have a default case.
+dxvk_lib_cpp_args = dxvk_is_msvc ? ['/we4062', '/DREMIX_LIBRARY_EXPORTS=1'] : ['-Wswitch']
+dxvk_lib_include_path = [ dxvk_include_path, dxvk_shader_include_path, remix_api_include_path, rtxcr_include_path, submodules_include_path ]
+dxvk_lib_link_with = [ util_lib, spirv_lib, usd_plugins ]
+
+if package_shaders
+  # The only source that needs the finished shaders: rtx_shaders.h holds the size and checksum of their package.
+  # In a library of its own, because Meson makes every source of a target wait for all of the target's generated files.
+  dxvk_shader_package_lib = static_library('dxvk_shader_package', files('rtx_render/rtx_shader_package.cpp'), dxvk_version, [rtx_shader_headers, rtx_shaders[1]],
+    dependencies        : [ dxvk_deps, lzma_dep ],
+    include_directories : dxvk_lib_include_path,
+    override_options    : ['cpp_std='+dxvk_cpp_std],
+    cpp_args            : dxvk_lib_cpp_args,
+    cpp_pch             : ['pch/dxvk.pch.h']
+    )
+  dxvk_lib_link_with += dxvk_shader_package_lib
+  dxvk_lib_shaders = rtx_shader_headers
+else
+  dxvk_lib_shaders = rtx_shaders
+endif
+
+dxvk_lib = static_library('dxvk', dxvk_src, dxvk_version, [generated_dxvk_shaders, dxvk_lib_shaders, dxvk_generated_embedded_files],
+  link_with           : dxvk_lib_link_with,
   dependencies        : [ dxvk_deps, lzma_dep ],
-  include_directories : [ dxvk_include_path, dxvk_shader_include_path, remix_api_include_path, rtxcr_include_path, submodules_include_path ],
+  include_directories : dxvk_lib_include_path,
   override_options    : ['cpp_std='+dxvk_cpp_std],
-  # Force switch statements over enums to either cover all cases or have a default case.
-  cpp_args            : dxvk_is_msvc ? ['/we4062', '/DREMIX_LIBRARY_EXPORTS=1'] : ['-Wswitch'],
+  cpp_args            : dxvk_lib_cpp_args,
   cpp_pch             : ['pch/dxvk.pch.h']
   )
 

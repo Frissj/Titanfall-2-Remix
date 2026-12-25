@@ -29,7 +29,8 @@
 namespace dxvk {
 
   // Tracks which pages of a slot table changed since the last upload.
-  template<size_t SlotSize, size_t PageSize = 64 * 1024>
+  // A page is about 64 KB, rounded down to whole slots: this fork's 96 byte materials do not divide 64 KB.
+  template<size_t SlotSize, size_t PageSize = 64 * 1024 / SlotSize * SlotSize>
   struct UploadPages {
     static_assert(SlotSize > 0);
     static_assert(PageSize >= SlotSize);

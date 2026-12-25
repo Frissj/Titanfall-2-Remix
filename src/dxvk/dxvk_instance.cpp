@@ -432,16 +432,23 @@ namespace dxvk {
         implausible ? "  <- implausible VA: assembled from data, not a freed allocation"
                     : "  <- plausible VA: a real allocation, unmapped while still referenced"));
 
-      if (faultInfo.bHasResourceInfo) {
-        Logger::err(str::format(
-          "[Perf.DeviceLost] faultRes va=0x", std::hex, faultInfo.resourceInfo.gpuVa, std::dec,
-          " size=", faultInfo.resourceInfo.size,
-          " dim=", faultInfo.resourceInfo.width, "x", faultInfo.resourceInfo.height,
-          "x", faultInfo.resourceInfo.depth,
-          " mips=", faultInfo.resourceInfo.mipLevels,
-          " fmt=", faultInfo.resourceInfo.format,
-          " isBuffer=", faultInfo.resourceInfo.bIsBufferHeap ? 1 : 0,
-          " wasDestroyed=", faultInfo.resourceInfo.bWasDestroyed ? 1 : 0));
+      // One address can belong to several resources, e.g. one freed and a newer one in the same memory.
+      std::vector<GFSDK_Aftermath_GpuCrashDump_ResourceInfo> resources(faultInfo.resourceInfoCount);
+      if (!resources.empty()
+       && GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GpuCrashDump_GetPageFaultResourceInfo(
+            decoder, uint32_t(resources.size()), resources.data()))) {
+        for (const auto& resource : resources) {
+          Logger::err(str::format(
+            "[Perf.DeviceLost] faultRes va=0x", std::hex, resource.gpuVa, std::dec,
+            " size=", resource.size,
+            " dim=", resource.width, "x", resource.height,
+            "x", resource.depth,
+            " mips=", resource.mipLevels,
+            " fmt=", resource.format,
+            " isBuffer=", resource.bIsBufferHeap ? 1 : 0,
+            " wasDestroyed=", resource.bWasDestroyed ? 1 : 0,
+            " residency=", uint32_t(resource.residency)));
+        }
       }
     } else {
       Logger::err("[Perf.DeviceLost] pageFault none - not an address fault (timeout / hang / reset)");
@@ -457,7 +464,7 @@ namespace dxvk {
           Logger::err(str::format(
             "[Perf.DeviceLost] shader type=", uint32_t(shader.shaderType),
             " hash=0x", std::hex, shader.shaderHash,
-            " instance=0x", shader.shaderInstance, std::dec,
+            " debugInfoUid=0x", shader.shaderDebugInfoUid, std::dec,
             " internal=", shader.isInternal ? 1 : 0));
         }
       }

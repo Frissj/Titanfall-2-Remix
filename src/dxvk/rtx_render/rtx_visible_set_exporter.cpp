@@ -189,7 +189,7 @@ namespace dxvk {
                                   dc.getGeometryData().numBonesPerVertex > 0 &&
                                   dc.getGeometryData().blendWeightBuffer.defined();
         objBox = isGpuSkinned
-          ? skinBoundingBox(dc.getGeometryData().boundingBox, skinning.pBoneMatrices.data() + skinning.minBoneIndex,
+          ? skinBoundingBox(dc.getGeometryData().boundingBox, skinning.pBoneMatrices.vec().data() + skinning.minBoneIndex,
                             skinning.numBones - skinning.minBoneIndex)
           : dc.getGeometryData().boundingBox;
       }

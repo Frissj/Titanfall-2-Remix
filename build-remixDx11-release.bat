@@ -299,7 +299,11 @@ if not exist "_Comp64Release\build.ninja" (
     )
 )
 
-ninja -j6 -C _Comp64Release
+rem Shader compiles at once. compile_shaders.py stops at 4 by itself, because one can
+rem take 1-2 GB. If slangc crashes without a message, memory ran out: lower this.
+if not defined SLANG_MAX_JOBS set "SLANG_MAX_JOBS=16"
+
+ninja -j12 -C _Comp64Release
 if errorlevel 1 (
     echo ERROR: The build process failed.
     goto :error_build

@@ -63,9 +63,11 @@ def refuse_changed_shared_headers(since):
 def compile_new_shaders():
     """Compile the shaders the C++ includes that have never been compiled.
 
-    The game recompiles shaders it has loaded, but a brand new one has to exist as
-    a header before the C++ that uses it compiles. Uses the build's own command,
-    limited to those shaders. Once patched in, the shader is edited live like any other.
+    The game recompiles shaders it has loaded, but a brand new one has to exist before
+    the C++ that uses it runs. Its header is empty, and the shader is not in the package
+    the game was built with, so ShaderManager::getSpirvCode reads the .spv made here.
+    Uses the build's own command, limited to those shaders and without the package.
+    Once patched in, the shader is edited live like any other.
     """
     out = BUILD / "src/dxvk/rtx_shaders"
     wanted = set()
@@ -78,13 +80,15 @@ def compile_new_shaders():
         return
     print("compiling new shaders: " + ", ".join(new), flush=True)
     ninja = (BUILD / "build.ninja").read_text(encoding="utf-8", errors="replace")
-    command = re.search(r"build src/dxvk/_built_shaders\.txt:.*\n(?: .*\n)*? COMMAND = (.*)", ninja)[1]
+    command = re.search(r"build src/dxvk/rtx_shaders\.dat .*\n(?: .*\n)*? COMMAND = (.*)", ninja)[1]
     names = out / "_new_shaders.txt"
     names.write_text("\n".join(new) + "\n")
-    done = subprocess.run(command + ' "-only" "%s"' % names, capture_output=True, text=True, cwd=BUILD)
-    missing = [n for n in new if not (out / (n + ".h")).exists()]
+    done = subprocess.run(command + ' "-package" "" "-binary" "-only" "%s"' % names, capture_output=True, text=True, cwd=BUILD)
+    missing = [n for n in new if not (out / (n + ".spv")).exists()]
     if done.returncode or missing:
         sys.exit("REFUSED: a new shader did not compile:\n" + done.stdout[-3000:] + done.stderr[-1000:])
+    for n in new:
+        (out / (n + ".h")).touch()
 
 
 def per_thread_names(path):

@@ -110,7 +110,18 @@ namespace dxvk {
       return SpirvCodeBuffer(uint32_t(codeSize / sizeof(uint32_t)), staticCode);
     }
 
-    return m_shaderPackage.getSpirvCode(name);
+    SpirvCodeBuffer code = m_shaderPackage.getSpirvCode(name);
+#ifdef REMIX_SHADER_LIVE_EDIT
+    // NV-DXVK [ShaderLiveEdit]: a shader added by a live patch is newer than the package. live_patch.py compiled it to disk.
+    if (code.size() == 0) {
+      std::ifstream file(std::filesystem::path(spirvBinaryOutputPath) / (std::string(name) + ".spv"), std::ios::binary);
+      if (file) {
+        Logger::info(str::format("[ShaderLiveEdit] ", name, " is not in the shader package, using the compiled file"));
+        return SpirvCodeBuffer(file);
+      }
+    }
+#endif
+    return code;
 #endif
   }
 

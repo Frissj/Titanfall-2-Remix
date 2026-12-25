@@ -411,6 +411,8 @@ compress_packaged_shaders = package_shaders and get_option('compress_packaged_sh
 embed_shader_package = package_shaders and get_option('embed_shader_package')
 
 if package_shaders
+  rtx_shader_headers_command_arguments = rtx_shaders_command_arguments + [ '-headersonly', '@OUTPUT@' ]
+
   # Note: The package header has to be written to the custom target's declared output path rather than next to the compiled
   # shaders, otherwise Ninja has no edge producing it and the sources including it rebuild one build later than they should.
   rtx_shaders_command_arguments += [ '-package', '@OUTPUT0@', '-packageheader', '@OUTPUT1@' ]

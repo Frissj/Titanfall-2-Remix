@@ -51,7 +51,7 @@ from ctypes import (CFUNCTYPE, POINTER, Structure, byref, c_char, c_char_p,
 from pathlib import Path
 
 # GFSDK_Aftermath_Defines.h
-AFTERMATH_VERSION_API = 0x0000212  # 2.18 -- must match the vendored lib
+AFTERMATH_VERSION_API = 0x000021B  # 2.27 -- must match the vendored lib
 RESULT_SUCCESS = 0x1
 RESULT_FAIL = 0xBAD00000
 
@@ -67,7 +67,7 @@ RESULT_NAMES = {
 }
 
 # GFSDK_Aftermath_GpuCrashDumpDecoderFlags
-DECODER_FLAGS_ALL = 0x1FFF
+DECODER_FLAGS_ALL = 0x3FFF
 DECODER_FLAG_SHADER_MAPPING = 0x100
 DECODER_FLAGS_NO_MAPPING = DECODER_FLAGS_ALL & ~DECODER_FLAG_SHADER_MAPPING
 

@@ -698,6 +698,8 @@ namespace dxvk {
   }
 
   // NV-DXVK start: Per-axis vector clamping
+  // Also required by the OpaqueMaterialData macro sanitiser for the Vector2
+  // parameters in LIST_OPAQUE_MATERIAL_CONSTANTS (e.g. ScreenSpaceEmissiveTranslate).
   template <typename T>
   Vector2Base<T> clamp(const Vector2Base<T>& a, const Vector2Base<T>& lo, const Vector2Base<T>& hi) {
     return Vector2Base<T>(
@@ -718,18 +720,6 @@ namespace dxvk {
   template <typename T>
   std::ostream& operator<<(std::ostream& os, const Vector2Base<T>& v) {
     return os << "Vector2(" << v[0] << ", " << v[1] << ")";
-  }
-
-  // NV-DXVK: per-component clamp for Vector2, parallel to the Vector3 /
-  // Vector4 overloads above. Required by the OpaqueMaterialData macro
-  // sanitiser when a Vector2 parameter is added to LIST_OPAQUE_MATERIAL_
-  // CONSTANTS (e.g. ScreenSpaceEmissiveTranslate).
-  template <typename T>
-  Vector2Base<T> clamp(const Vector2Base<T>& a, const Vector2Base<T>& lo, const Vector2Base<T>& hi) {
-    Vector2Base<T> out;
-    out.x = std::clamp(a.x, lo.x, hi.x);
-    out.y = std::clamp(a.y, lo.y, hi.y);
-    return out;
   }
 
   // NV-DXVK start: JSON values

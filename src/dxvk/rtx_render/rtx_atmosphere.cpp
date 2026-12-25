@@ -940,8 +940,10 @@ void RtxAtmosphere::dispatchAerialPerspectiveLut(Rc<DxvkContext> ctx) {
     constexpr uint32_t kCapStorageImageReadWithoutFormat = 55u;
     constexpr uint32_t kCapStorageImageWriteWithoutFormat = 56u;
 
-    const uint32_t* spv = aerial_perspective_lut;
-    const size_t spvWords = sizeof(aerial_perspective_lut) / sizeof(uint32_t);
+    // Read from the loaded shader: with a shader package there is no array to read.
+    const SpirvCodeBuffer spvCode = AerialPerspectiveLutShader::getShader()->decompressCode();
+    const uint32_t* spv = spvCode.data();
+    const size_t spvWords = spvCode.dwords();
     bool spvOk = (spvWords >= 5) && (spv[0] == kSpirvMagic);
     bool capShader = false, capRead = false, capWrite = false;
     std::string capList;

@@ -45,7 +45,13 @@ parser.add_argument('-blobcompress', required=False, type=str, dest='blobcompres
                     help='Path to shader_blob_compress tool, used to compress the package.')
 parser.add_argument('-packageheader', required=False, type=str, dest='packageheader', default=None,
                     help='Path of the generated header describing the package. Defaults to rtx_shaders.h in the output directory.')
+parser.add_argument('-headersonly', required=False, type=str, dest='headersonly', default=None,
+                    help='Writes only the headers a -package build includes, then this stamp file, and compiles nothing.')
 args = parser.parse_args()
+
+# The headers are empty with a package, so they do not need the compiled shaders. A separate build step writes them first,
+# which lets the C++ compile while the shaders do.
+emptyHeaders = bool(args.package or args.headersonly)
 
 # Lower case, as the runtime looks these names up as file names and some differ from them in case.
 onlyShaders = None
@@ -65,6 +71,7 @@ if args.debug:
 if args.debuginfo:
     args.minify = None
     args.package = None
+    emptyHeaders = False
     args.blobcompress = None
     args.packageheader = None
 
@@ -117,10 +124,10 @@ os.makedirs(args.output, exist_ok = True)
 # Binary-only runs without a package do not generate headers and share the output directory,
 # so they neither read nor update the mode.
 def invalidateGeneratedHeaders():
-    if args.binary and not args.package:
+    if args.binary and not emptyHeaders:
         return
 
-    mode = 'package' if args.package else 'headers'
+    mode = 'package' if emptyHeaders else 'headers'
     modePath = os.path.join(args.output, '.header_mode')
     previousMode = None
     if os.path.exists(modePath):
@@ -238,8 +245,34 @@ class Task:
             return os.path.basename(self.outputs[0])
         return "<UnknownTask>"
 
+# Bytes of memory a new process can still get.
+def freeMemory():
+    if os.name != 'nt':
+        return sys.maxsize
+    # MEMORYSTATUSEX: length and load as 32 bit, then total/free for physical, page file, virtual, and extended.
+    status = (ctypes.c_uint64 * 8)()
+    ctypes.cast(status, ctypes.POINTER(ctypes.c_uint32))[0] = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(status):
+        return sys.maxsize
+    return min(status[2], status[4])
+
+start_lock = threading.Lock()
+runningTasks = 0
+
+# The C++ compiles at the same time, and slangc crashes without a message when memory runs out.
+# So with little memory left, no shader starts until a running one is done.
+# ponytail: looks at free memory only when starting, not at how much the running ones will still grow.
+def waitForMemory():
+    global runningTasks
+    with start_lock:
+        while runningTasks > 0 and not terminate and freeMemory() < (4 << 30):
+            time.sleep(0.5)
+        with task_lock:
+            runningTasks += 1
+
 def runTasks(tasks):
     global terminate
+    global runningTasks
     while True:
         if terminate:
             break
@@ -264,11 +297,15 @@ def runTasks(tasks):
         # Not necessary anymore
         maxAttempts = 1
         for attempt in range(maxAttempts):
+            waitForMemory()
             try:
                 exitCode, output, lastCommand = task.build()
             except:
                 terminate = True
                 raise
+            finally:
+                with task_lock:
+                    runningTasks -= 1
 
             if len(output):
                 printFromThread(f'\n{lastCommand} output for {task.getName()}:\n{output}')
@@ -309,7 +346,7 @@ def createGlslangTask(inputFile):
 
     # NOTE: rebuild shader if its SPV file or header is missing
     for output in [spvFile, headerFile]:
-        if (output != headerFile or not args.binary or args.package) and output not in task.outputs:
+        if (output != headerFile or not (args.binary or args.package)) and output not in task.outputs:
             task.outputs.append(output)
 
     task.commands = [
@@ -319,12 +356,8 @@ def createGlslangTask(inputFile):
     if args.minify is not None:
         task.commands.append(f'{spirvOpt} {spirvOptFlags} {spvFile} -o {spvFile}')
 
-    # With a package the shaders are loaded from it, so the headers are left empty.
-    if args.package:
-        script_dir = os.path.dirname(os.path.realpath(__file__))
-        shader_xxd = os.path.join(script_dir, 'shader_xxd.py')
-        task.commands.append(f'"{sys.executable}" {shader_xxd} --empty -i {spvFile} -o {headerFile}')
-    elif not args.binary:
+    # With a package the shaders are loaded from it, see writeEmptyHeaders.
+    if not args.binary and not args.package:
         script_dir = os.path.dirname(os.path.realpath(__file__))
         shader_xxd = os.path.join(script_dir, 'shader_xxd.py')
         task.commands.append(f'"{sys.executable}" {shader_xxd} -i {spvFile} -o {headerFile}')
@@ -506,15 +539,14 @@ def createSlangTask(inputFile, variantSpec):
     add_caps_script = os.path.join(script_dir, 'add_spirv_capabilities.py')
     task.commands.append(f'"{sys.executable}" "{add_caps_script}" {destFile}')
 
-    # -binary switch just writes the SPV binary, unless a package is requested, which needs (empty) headers.
-    if not args.binary or args.package:
+    # -binary switch just writes the SPV binary. With a package the headers are empty, see writeEmptyHeaders.
+    if not args.binary and not args.package:
         # NOTE: rebuild shader if its generated header is missing
         task.outputs.append(headerFile)
 
-        # Command to convert SPV into c array header, or into an empty header when packaging
+        # Command to convert SPV into c array header
         shader_xxd = os.path.join(script_dir, 'shader_xxd.py')
-        emptyFlag = '--empty ' if args.package else ''
-        task.commands.append(f'"{sys.executable}" {shader_xxd} {emptyFlag}-i {destFile} -o {headerFile}')
+        task.commands.append(f'"{sys.executable}" {shader_xxd} -i {destFile} -o {headerFile}')
 
     return task
 
@@ -856,7 +888,15 @@ def parseShaderVariants(inputFile):
         return []
     return result
 
+# Headers that are already empty are left alone, so nothing that includes them recompiles.
+def writeEmptyHeaders(shaderNames):
+    for name in shaderNames:
+        headerFile = os.path.join(args.output, name + '.h')
+        if not os.path.exists(headerFile) or os.path.getsize(headerFile) != 0:
+            open(headerFile, 'w').close()
+
 tasks = []
+shaderNames = []
 
 if onlyShaders is not None:
     # Names the source of a live reload in the log, see live_shader.py.
@@ -876,6 +916,9 @@ for root, dirs, files in os.walk(args.input):
         or name.endswith(".rahit") \
         or name.endswith(".rmiss") \
         or name.endswith(".rint"):
+            shaderNames.append(getShaderName(inputFile))
+            if args.headersonly:
+                continue
             task = createGlslangTask(inputFile)
             if task.needsBuild():
                 tasks.append(task)
@@ -889,9 +932,21 @@ for root, dirs, files in os.walk(args.input):
 
             # Create tasks for each variant
             for variantSpec in variants:
+                shaderNames.append(os.path.splitext(variantSpec[0])[0])
+                if args.headersonly:
+                    continue
                 task = createSlangTask(inputFile, variantSpec)
                 if task.needsBuild():
                     tasks.append(task)
+
+if emptyHeaders:
+    writeEmptyHeaders(shaderNames)
+
+if args.headersonly:
+    # Left untouched when it exists, so that the C++ waiting for it is not seen as out of date.
+    if not os.path.exists(args.headersonly):
+        open(args.headersonly, 'w').close()
+    sys.exit(0)
 
 if onlyShaders is not None:
     staleCount = len(tasks)

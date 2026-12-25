@@ -19,13 +19,10 @@ d3d11_src = [
   'd3d11_cuda.cpp',
   'd3d11_depth_stencil.cpp',
   'd3d11_device.cpp',
-  'd3d11_enums.cpp',
   'd3d11_gdi.cpp',
   'd3d11_initializer.cpp',
   'd3d11_input_layout.cpp',
   'd3d11_interop.cpp',
-  'd3d11_main.cpp',
-  'd3d11_multithread.cpp',
   'd3d11_options.cpp',
   'd3d11_query.cpp',
   'd3d11_rasterizer.cpp',
@@ -44,6 +41,14 @@ d3d11_src = [
   'd3d11_view_rtv.cpp',
   'd3d11_view_srv.cpp',
   'd3d11_view_uav.cpp',
+]
+
+# Built into the DLL itself, without the precompiled header: the entry points, and
+# files that do not include the renderer.
+d3d11_dll_src = [
+  'd3d11_enums.cpp',
+  'd3d11_main.cpp',
+  'd3d11_multithread.cpp',
   'tf2_decal_hook.cpp',
 ]
 
@@ -85,16 +90,27 @@ d3d11_livepp_lib = static_library('d3d11_livepp', 'd3d11_livepp.cpp',
   include_directories : [ dxvk_include_path ] + livepp_inc,
   override_options    : ['cpp_std='+dxvk_cpp_std])
 
-d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_src,
-    glsl_generator.process(d3d11_shaders), d3d11_res, rtx_shaders_resource,
-  name_prefix         : '',
+# A library of its own because of the precompiled header. With one, all files of a
+# target write their debug info to the PDB named after the target, and for the DLL
+# that is the d3d11.pdb the linker writes too.
+d3d11_core_lib = static_library('d3d11_core', d3d11_src,
+    glsl_generator.process(d3d11_shaders),
   # /bigobj: d3d11_rtx.cpp has accumulated enough TF2 diagnostic /
   # camera-hook / VGUI infrastructure to exceed MSVC's default 65535
   # COFF-section limit per object file. /bigobj raises the cap. MSVC-
   # only flag; gated on the compiler argument syntax so a non-MSVC
   # build (clang-cl / mingw) wouldn't see an unknown flag.
   cpp_args            : meson.get_compiler('cpp').get_argument_syntax() == 'msvc' ? ['/bigobj'] : [],
+  cpp_pch             : ['pch/d3d11.pch.h'],
+  dependencies        : [ lib_dxgi, dxbc_dep, dxvk_dep, aftermath_dep ],
+  include_directories : [ dxvk_include_path, dxvk_shader_include_path, usd_include_paths, d3d11_rtx_include_path ],
+  override_options    : ['cpp_std='+dxvk_cpp_std])
+
+d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_dll_src,
+    d3d11_res, rtx_shaders_resource,
+  name_prefix         : '',
   link_args           : [ usd_plugin_delay_load_args, '/DEPENDENTLOADFLAG:0x1100' ] + livepp_link_args,
+  link_whole          : [ d3d11_core_lib ],
   link_with           : [ d3d11_livepp_lib ],
   dependencies        : [ lib_dxgi, dxbc_dep, dxvk_dep, aftermath_dep ],
   include_directories : [ dxvk_include_path, dxvk_shader_include_path, usd_include_paths, d3d11_rtx_include_path ],
