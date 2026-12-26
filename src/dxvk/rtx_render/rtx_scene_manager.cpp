@@ -7317,8 +7317,11 @@ namespace dxvk {
       return;
     }
     const float det = d->uv1X[0] * d->uv1Y[1] - d->uv1X[1] * d->uv1Y[0];
+    // A shield's edge fades (rtx_uv_distortion.h): the exponents take each layer's radius scale, inner and outer take
+    // the rows below, which the shader works out from the layers' matrices for this kind.
+    const bool shield = d->intensity2[1] == -32768.0f;
     const auto addLayer = [&](uint32_t textureIndex, const float (&x)[2], const float (&y)[2],
-                              const float (&t)[2], const float (&intensity)[2]) {
+                              const float (&t)[2], const float (&intensity)[2], float fadeExponent) {
       return uint32_t(cache.track(RtSubsurfaceMaterial {
         textureIndex, kSurfaceMaterialInvalidTextureIndex, kSurfaceMaterialInvalidTextureIndex,
         Vector3((x[0] * d->uv1Y[1] - x[1] * d->uv1Y[0]) / det,
@@ -7327,16 +7330,20 @@ namespace dxvk {
         1.0f,
         Vector3((y[1] * d->uv1X[0] - y[0] * d->uv1X[1]) / det, t[0], t[1]),
         intensity[0],
-        1.0f,   // not negative: the vectors are written as they are
+        shield ? fadeExponent : 1.0f,   // not negative: the vectors are written as they are
         intensity[1] }));
     };
-    distortionIndex  = addLayer(texture,  d->uv3X, d->uv3Y, d->uv3T, d->intensity);
-    distortion2Index = addLayer(texture2, d->uv2X, d->uv2Y, d->uv2T, d->intensity2);
+    // A shield reads its distortion at the mesh's own coordinates.
+    const float firstX[2] = { shield ? 1.0f : d->uv3X[0], shield ? 0.0f : d->uv3X[1] };
+    const float firstY[2] = { shield ? 0.0f : d->uv3Y[0], shield ? 1.0f : d->uv3Y[1] };
+    const float firstT[2] = { shield ? 0.0f : d->uv3T[0], shield ? 0.0f : d->uv3T[1] };
+    distortionIndex  = addLayer(texture,  firstX, firstY, firstT, d->intensity, d->uv3X[0]);
+    distortion2Index = addLayer(texture2, d->uv2X, d->uv2Y, d->uv2T, d->intensity2, d->uv3Y[1]);
     secondaryTextureIndex = texture;
     heightTextureIndex = texture2;
     displaceIn = displaceOut = 0.0f;
-    row0 = Vector2(d->uv1X[0], d->uv1Y[1]);
-    row1 = Vector2(d->uv2X[0], d->uv2Y[1]);
+    row0 = shield ? Vector2(d->uv3X[1], d->uv3Y[0]) : Vector2(d->uv1X[0], d->uv1Y[1]);
+    row1 = shield ? Vector2(d->uv3T[0], d->uv3T[1]) : Vector2(d->uv2X[0], d->uv2Y[1]);
     translate = Vector2(d->uv1T[0], d->uv1T[1]);
   }
 

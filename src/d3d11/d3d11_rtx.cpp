@@ -17674,9 +17674,9 @@ namespace dxvk {
   // The game draws the gun, the hands and the gun's screen from the player's own camera but with a
   // field of view of their own, in the front tenth of the depth range. Where such a draw's shader
   // finds c_cameraOrigin and, right behind it, c_cameraRelativeToClip; nothing for other draws.
-  // The pass at or below ViewModel::maxZThreshold is placed by the view model code instead.
+  // The inside of a cockpit, in the front twentieth, has a camera of its own altogether: see applyOwnCamera.
   static std::optional<D3D11CommonShader::CBFieldLoc> ownFovCamera(const D3D11VertexShader* vs, float maxDepth) {
-    if (vs == nullptr || maxDepth >= 0.99f || maxDepth <= RtxOptions::ViewModel::maxZThreshold())
+    if (vs == nullptr || maxDepth >= 0.99f)
       return std::nullopt;
     const auto origin = vs->GetCommonShader()->FindCBField("CBufCommonPerCamera", "c_cameraOrigin");
     const auto clip = vs->GetCommonShader()->FindCBField("CBufCommonPerCamera", "c_cameraRelativeToClip");
@@ -17710,6 +17710,53 @@ namespace dxvk {
       widen[3][r] = origin[r] - (widen[0][r] * origin[0] + widen[1][r] * origin[1] + widen[2][r] * origin[2]);
     transforms.objectToWorld = Matrix4(widen * Matrix4d(transforms.objectToWorld));
     transforms.objectToView = transforms.worldToView * transforms.objectToWorld;
+  }
+
+  // The cockpit is a small scene of its own near the map's origin, with its own camera, drawn over the picture.
+  // Such a draw moves to where the frame's main camera sees it exactly as its own camera does: the same distance
+  // ahead, and as far to the side as covers the same pixels.
+  static void applyOwnCamera(DrawCallTransforms& transforms, const float* camera) {
+    if (camera == nullptr)
+      return;
+    const float* w = g_latchedMainW2v;   // by rows, as is the projection; latched by this frame's first draw
+    const float* p = g_latchedMainV2p;
+    if (p[0] == 0.0f || p[5] == 0.0f || p[14] == 0.0f)
+      return;
+    // Its right, up and forward (each times its zoom), and the main camera's (each over its zoom).
+    const float* from[3] = { camera + 3, camera + 7, camera + 15 };
+    const float perZoom[3] = { 1.0f / p[0], 1.0f / p[5], p[14] };
+    Matrix4d move;
+    for (int c = 0; c < 3; ++c)
+      for (int r = 0; r < 3; ++r) {
+        move[c][r] = 0.0;
+        for (int axis = 0; axis < 3; ++axis)
+          move[c][r] += double(w[4 * axis + r]) * perZoom[axis] * from[axis][c];
+      }
+    for (int r = 0; r < 3; ++r)
+      move[3][r] = -(double(w[r]) * w[3] + double(w[4 + r]) * w[7] + double(w[8 + r]) * w[11])
+                 - (move[0][r] * camera[0] + move[1][r] * camera[1] + move[2][r] * camera[2]);
+    transforms.objectToWorld = Matrix4(move * Matrix4d(transforms.objectToWorld));
+    const auto fromRows = [](const float* m) {
+      return Matrix4(m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15]);
+    };
+    transforms.worldToView = fromRows(w);
+    transforms.viewToProjection = fromRows(p);
+    transforms.objectToView = transforms.worldToView * transforms.objectToWorld;
+  }
+
+  // A draw in the front of the depth range: the gun or, in the front twentieth, the cockpit.
+  static void placeNearDraw(DrawCallTransforms& transforms, const float* camera, float maxDepth, const Matrix4d& mainProjection, uint32_t count) {
+    if (maxDepth > 0.08f)
+      return applyOwnFov(transforms, camera, mainProjection);
+    static std::atomic<uint32_t> s_logged { 0u };
+    if (camera != nullptr && s_logged.fetch_add(1u) < 24u) {
+      const auto& t = transforms.objectToWorld;
+      Logger::info(str::format("[Cockpit] count=", count, " from=(", t[3][0], ",", t[3][1], ",", t[3][2], ") x=(", t[0][0], ",", t[0][1], ",", t[0][2],
+        ") camera=(", camera[0], ",", camera[1], ",", camera[2], ") right=(", camera[3], ",", camera[4], ",", camera[5],
+        ") up=(", camera[7], ",", camera[8], ",", camera[9], ") forward=(", camera[15], ",", camera[16], ",", camera[17],
+        ") main zoom=", g_latchedMainV2p[0], ",", g_latchedMainV2p[5], ",", g_latchedMainV2p[14]));
+    }
+    applyOwnCamera(transforms, camera);
   }
 
   // Whether a camera is the 3D skybox's own (same 4 units as deriveSubViewFlags).
@@ -19863,7 +19910,339 @@ namespace dxvk {
     });
   }
 
+  // [ViewModelFx]: the Titan's shield is an effect on the first-person weapon model. The game removes all
+  // effects from that model at the first data update after it changed. When one long frame holds both the
+  // switch to the shield and its start, the shield's own effect is there by then and went with them: the
+  // shield worked but was not seen. So remove only what was on the model when the switch was made.
+  struct ViewModelFx {
+    void (*newModel)(uint8_t* entity) = nullptr;
+    void (*dataChanged)(uint8_t* net, uint32_t type) = nullptr;
+    int (*modelIndex)(uint8_t* entity) = nullptr;
+    void (*removeEffect)(uint8_t* effects, void* effect) = nullptr;
+    uint8_t (*predicting)(void* prediction) = nullptr;
+    uint8_t (*firstTime)(void* prediction) = nullptr;
+    void** prediction = nullptr;
+    const uint8_t** entities = nullptr;
+    int32_t toEntity = 0, lastIndex = 0, weapon = 0, clearsFlag = 0, effects = 0;
+    // The last switch, and the effects that were on the model then. Only the game's main thread uses these.
+    uint8_t* switchedNet = nullptr;
+    uint32_t switchedTo = ~0u;
+    std::vector<void*> before;
+  };
+  static ViewModelFx g_viewModelFx;
+
+  // [ShieldFx]: TEMPORARY. While the shield key is watched: every effect made on the first-person model, and
+  // every attachment point asked of it, with the caller in client.dll and whether the game was predicting.
+  static std::atomic<int64_t> g_shieldWatchUntil { 0 };   // steady clock, ms
+  static int (*g_shieldLookup)(void* self, const char* name) = nullptr;
+  static uint8_t (*g_shieldAttachment)(void* self, int index, void* out) = nullptr;
+  static void (*g_shieldFxMade)(void* self, const char* name, void* effect) = nullptr;
+
+  static bool shieldWatched() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < g_shieldWatchUntil.load(std::memory_order_relaxed);
+  }
+
+  static std::string shieldCallers() {
+    void* frames[14] = {};
+    const USHORT n = RtlCaptureStackBackTrace(2, 14, frames, nullptr);
+    const uintptr_t client = reinterpret_cast<uintptr_t>(GetModuleHandleA("client.dll"));
+    std::string text = str::format(" predicting=", uint32_t(g_viewModelFx.predicting(*g_viewModelFx.prediction)),
+      " first=", uint32_t(g_viewModelFx.firstTime(*g_viewModelFx.prediction)), " from", std::hex);
+    for (USHORT i = 0; i < n; ++i) {
+      const uintptr_t at = reinterpret_cast<uintptr_t>(frames[i]) - client;
+      if (at < 0x4000000) text += str::format(" ", std::hex, at, std::dec);
+    }
+    return text;
+  }
+
+  static int shieldLookup(void* self, const char* name) {
+    const int index = g_shieldLookup(self, name);
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] asked point '", name != nullptr ? name : "", "' = ", index, shieldCallers()));
+    return index;
+  }
+
+  static uint8_t shieldAttachment(void* self, int index, void* out) {
+    const uint8_t ok = g_shieldAttachment(self, index, out);
+    if ((ok & 1) == 0 && shieldWatched()) Logger::info(str::format("[ShieldFx] NO position for point ", index, shieldCallers()));
+    return ok;
+  }
+
+  static void shieldFxMade(void* self, const char* name, void* effect) {
+    g_shieldFxMade(self, name, effect);
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] made ", name != nullptr ? name : "?", shieldCallers()));
+  }
+
+  using ShieldCharge_t = int64_t (*)(uint8_t* weapon);
+  using ShieldPlay_t = int64_t (*)(uint8_t* weapon, const char* view, const char* world, const char* point, int64_t flag, int64_t extra);
+  using ShieldPlayAt_t = int64_t (*)(uint8_t* weapon, const char* view, const char* world, int64_t viewPoint, int64_t worldPoint, int64_t extra);
+  using ShieldMake_t = int64_t (*)(const uint8_t* effect, uint64_t slot);
+  static ShieldCharge_t g_shieldBegin = nullptr, g_shieldEnd = nullptr;
+  static ShieldPlay_t g_shieldPlay = nullptr;
+  static ShieldPlayAt_t g_shieldPlayAt = nullptr;
+  static ShieldMake_t g_shieldMake = nullptr;
+
+  static std::string shieldModelState() {
+    uint32_t weapon = ~0u; int effects = -1;
+    const uintptr_t net = reinterpret_cast<uintptr_t>(g_viewModelFx.switchedNet);
+    SIZE_T got = 0;
+    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(net + g_viewModelFx.weapon), &weapon, 4, &got);
+    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(net + g_viewModelFx.effects + 0x28), &effects, 4, &got);
+    return str::format(" model weapon=", std::hex, weapon, std::dec, " effects=", effects);
+  }
+  static uint32_t shieldHandle(const uint8_t* entity) { return entity != nullptr ? *reinterpret_cast<const uint32_t*>(entity + 8) : ~0u; }
+  static const char* shieldText(const char* s) { return s != nullptr ? s : "-"; }
+
+  static int64_t shieldBegin(uint8_t* weapon) {
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script start of ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
+    const int64_t r = g_shieldBegin(weapon);
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script start done, returned ", int32_t(r & 0xFF), shieldModelState()));
+    return r;
+  }
+  static int64_t shieldEnd(uint8_t* weapon) {
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script END of ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
+    return g_shieldEnd(weapon);
+  }
+  static int64_t shieldPlay(uint8_t* weapon, const char* view, const char* world, const char* point, int64_t flag, int64_t extra) {
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] play view='", shieldText(view), "' world='", shieldText(world), "' at '", shieldText(point),
+      "' on ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
+    return g_shieldPlay(weapon, view, world, point, flag, extra);
+  }
+  static int64_t shieldPlayAt(uint8_t* weapon, const char* view, const char* world, int64_t viewPoint, int64_t worldPoint, int64_t extra) {
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] play at points view=", int32_t(viewPoint), " world=", int32_t(worldPoint)));
+    return g_shieldPlayAt(weapon, view, world, viewPoint, worldPoint, extra);
+  }
+  static int64_t shieldMake(const uint8_t* effect, uint64_t slot) {
+    const int64_t r = g_shieldMake(effect, slot);
+    if (shieldWatched()) Logger::info(str::format("[ShieldFx] make effect ", *reinterpret_cast<const int32_t*>(effect + 108), " on ", std::hex,
+      *reinterpret_cast<const uint32_t*>(effect + 52), std::dec, r != 0 ? " ok" : " REFUSED", shieldModelState()));
+    return r;
+  }
+
+  // Entry detour: the first `bytes` bytes move to a page of their own, followed by a jump back.
+  template<typename T>
+  static void shieldDetourInto(T& original, const EngineSymbols::SymbolDesc& symbol, size_t bytes, T hook) {
+    uint8_t* fn = reinterpret_cast<uint8_t*>(EngineSymbols::resolve(symbol));
+    uint8_t* moved = fn == nullptr ? nullptr : static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    DWORD old = 0;
+    if (moved == nullptr || !VirtualProtect(fn, bytes, PAGE_EXECUTE_READWRITE, &old)) {
+      Logger::warn(str::format("[ShieldFx] no hook for ", symbol.name));
+      return;
+    }
+    const auto jump = [](uint8_t* at, const void* to) {
+      const uint8_t op[6] = { 0xFF, 0x25, 0, 0, 0, 0 };   // jmp [rip+0]
+      std::memcpy(at, op, 6); std::memcpy(at + 6, &to, 8);
+    };
+    std::memcpy(moved, fn, bytes);
+    jump(moved + bytes, fn + bytes);
+    uint8_t patch[32];
+    std::memset(patch, 0x90, sizeof(patch));
+    jump(patch, reinterpret_cast<const void*>(hook));
+    FlushInstructionCache(GetCurrentProcess(), moved, 64);
+    original = reinterpret_cast<T>(moved);   // before the jump goes live
+    std::memcpy(fn, patch, bytes);
+    VirtualProtect(fn, bytes, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, bytes);
+  }
+
+  static void shieldFxWatchInstall(uint8_t* entity) {
+    static bool s_detours = false;   // apart from s_done: the model hooks below went in with an earlier live patch
+    if (!std::exchange(s_detours, true)) {
+      shieldDetourInto(g_shieldBegin, dxvk::tf2sym::kShieldChargeBegin, 14, &shieldBegin);
+      shieldDetourInto(g_shieldEnd, dxvk::tf2sym::kShieldChargeEnd, 14, &shieldEnd);
+      shieldDetourInto(g_shieldPlay, dxvk::tf2sym::kShieldPlay, 15, &shieldPlay);
+      shieldDetourInto(g_shieldPlayAt, dxvk::tf2sym::kShieldPlayAt, 17, &shieldPlayAt);
+      shieldDetourInto(g_shieldMake, dxvk::tf2sym::kShieldMake, 14, &shieldMake);
+      Logger::info("[ShieldFx] script watching");
+    }
+    static bool s_done = false;
+    if (std::exchange(s_done, true)) return;
+    void** main = *reinterpret_cast<void***>(entity);              // ??_7C_BaseViewModel@@6B@
+    void** renderable = *reinterpret_cast<void***>(entity + 16);   // ..._0
+    g_shieldFxMade = reinterpret_cast<decltype(g_shieldFxMade)>(main[107]);
+    g_shieldLookup = reinterpret_cast<decltype(g_shieldLookup)>(renderable[22]);
+    g_shieldAttachment = reinterpret_cast<decltype(g_shieldAttachment)>(renderable[23]);
+    const std::pair<void**, void*> slots[] = { { &main[107], reinterpret_cast<void*>(&shieldFxMade) },
+      { &renderable[22], reinterpret_cast<void*>(&shieldLookup) }, { &renderable[23], reinterpret_cast<void*>(&shieldAttachment) } };
+    for (const auto& s : slots) {
+      DWORD old = 0;
+      if (!VirtualProtect(s.first, sizeof(void*), PAGE_READWRITE, &old)) return;
+      InterlockedExchangePointer(s.first, s.second);
+      VirtualProtect(s.first, sizeof(void*), old, &old);
+    }
+    Logger::info("[ShieldFx] watching");
+  }
+
+  static void viewModelNewModel(uint8_t* entity) {
+    ViewModelFx& fx = g_viewModelFx;
+    shieldFxWatchInstall(entity);
+    fx.newModel(entity);
+    // A repeat of a predicted switch may already have the new weapon's effects on the model.
+    if (!fx.predicting(*fx.prediction) || !fx.firstTime(*fx.prediction)) return;
+    uint8_t* net = entity - fx.toEntity;
+    fx.switchedNet = net;
+    fx.switchedTo = *reinterpret_cast<const uint32_t*>(net + fx.weapon);
+    fx.before.clear();
+    const uint8_t* effects = net + fx.effects;
+    const uint8_t* entries = *reinterpret_cast<const uint8_t* const*>(effects + 0x10);
+    for (int i = 0; i < *reinterpret_cast<const int*>(effects + 0x28); ++i)
+      fx.before.push_back(*reinterpret_cast<void* const*>(entries + size_t(i) * 0x28 + 0x20));
+  }
+
+  static void viewModelDataChanged(uint8_t* net, uint32_t type) {
+    ViewModelFx& fx = g_viewModelFx;
+    const int index = fx.modelIndex(net + fx.toEntity);
+    int& last = *reinterpret_cast<int*>(net + fx.lastIndex);
+    const uint32_t weapon = *reinterpret_cast<const uint32_t*>(net + fx.weapon);
+    if (index != last) {
+      uint8_t* effects = net + fx.effects;
+      const int& count = *reinterpret_cast<const int*>(effects + 0x28);
+      const int had = count;
+      const bool ours = net == fx.switchedNet && weapon == fx.switchedTo && (weapon & 0xFFFFu) < 0x4000u;
+      if (ours) {
+        const uint8_t* entry = *fx.entities + size_t(weapon & 0xFFFFu) * 32;
+        const uint8_t* object = *reinterpret_cast<const uint32_t*>(entry + 16) == weapon >> 16 ? *reinterpret_cast<const uint8_t* const*>(entry + 8) : nullptr;
+        // ponytail: known by address; an effect removed since the switch whose memory the new one got is taken for the old.
+        if (object != nullptr && object[fx.clearsFlag] != 0)
+          for (void* effect : fx.before)
+            if (effect != nullptr) fx.removeEffect(effects, effect);
+        fx.before.clear();
+        last = index;   // done, so the game does not remove the rest
+      }
+      if (had > 0)
+        Logger::info(str::format("[ViewModelFx] weapon ", std::hex, weapon, " switched to ", fx.switchedTo, std::dec,
+          ours ? ": kept " : ": left to the game ", count, " of ", had, " effects"));
+    }
+    fx.dataChanged(net, type);
+  }
+
+  // The one place in the read-only data that holds this function's address: its vtable slot.
+  static void** onlyVtableSlot(const EngineSymbols::ModuleView& m, uintptr_t function) {
+    void** found = nullptr;
+    for (uintptr_t at = (m.rdataBegin + 7) & ~uintptr_t(7); at + 8 <= m.rdataEnd; at += 8) {
+      if (*reinterpret_cast<const uintptr_t*>(at) != function) continue;
+      if (found != nullptr) return nullptr;
+      found = reinterpret_cast<void**>(at);
+    }
+    return found;
+  }
+
+  static void viewModelFxInstallHook() {
+    static bool s_tried = false;
+    if (s_tried) return;
+    EngineSymbols::ModuleView client;
+    if (!EngineSymbols::queryModule("client.dll", client)) return;
+    s_tried = true;
+    namespace sym = dxvk::tf2sym;
+    const uintptr_t changed = EngineSymbols::resolve(sym::kViewModelDataChanged);
+    const uintptr_t newModel = EngineSymbols::resolve(sym::kViewModelNewModel);
+    const uintptr_t remove = EngineSymbols::resolve(sym::kEffectsRemove);
+    const uintptr_t ask = EngineSymbols::resolve(sym::kPredictionAsk);
+    if (changed == 0 || newModel == 0 || remove == 0 || ask == 0
+        || !EngineSymbols::readable(reinterpret_cast<const void*>(client.rdataBegin), client.rdataEnd - client.rdataBegin)) {
+      Logger::warn("[ViewModelFx] off: not found in this client.dll");
+      return;
+    }
+    ViewModelFx fx;
+    uintptr_t modelIndex = 0, removeCalled = 0, predicting = 0, firstTime = 0, prediction = 0, entities = 0;
+    void** changedSlot = onlyVtableSlot(client, changed);
+    void** newModelSlot = onlyVtableSlot(client, newModel);
+    if (changedSlot == nullptr || newModelSlot == nullptr
+        || !EngineSymbols::decodeRel32Target(client, changed + sym::kViewModelIndexCall, modelIndex)
+        || !EngineSymbols::decodeRel32Target(client, changed + sym::kViewModelRemoveCall, removeCalled) || removeCalled != remove
+        || !EngineSymbols::decodeRel32Target(client, ask + sym::kPredictionActiveCall, predicting)
+        || !EngineSymbols::decodeRel32Target(client, ask + sym::kPredictionFirstTimeCall, firstTime)
+        || !EngineSymbols::decodeRipRelative(client, ask + sym::kPredictionObject, ask + sym::kPredictionObject + 4, prediction)
+        || !EngineSymbols::decodeRipRelative(client, changed + sym::kViewModelEntityTable, changed + sym::kViewModelEntityTable + 4, entities)) {
+      Logger::warn("[ViewModelFx] off: the code found does not fit together");
+      return;
+    }
+    const auto operand = [&](uint32_t at) { int32_t v = 0; std::memcpy(&v, reinterpret_cast<const void*>(changed + at), 4); return v; };
+    fx.toEntity = *reinterpret_cast<const int8_t*>(changed + sym::kViewModelToEntity);
+    fx.lastIndex = operand(sym::kViewModelLastIndex);
+    fx.weapon = operand(sym::kViewModelWeapon);
+    fx.clearsFlag = operand(sym::kViewModelClearsFlag);
+    fx.effects = operand(sym::kViewModelEffects);
+    fx.newModel = reinterpret_cast<decltype(fx.newModel)>(newModel);
+    fx.dataChanged = reinterpret_cast<decltype(fx.dataChanged)>(changed);
+    fx.modelIndex = reinterpret_cast<decltype(fx.modelIndex)>(modelIndex);
+    fx.removeEffect = reinterpret_cast<decltype(fx.removeEffect)>(remove);
+    fx.predicting = reinterpret_cast<decltype(fx.predicting)>(predicting);
+    fx.firstTime = reinterpret_cast<decltype(fx.firstTime)>(firstTime);
+    fx.prediction = reinterpret_cast<void**>(prediction);
+    fx.entities = reinterpret_cast<const uint8_t**>(entities);
+    g_viewModelFx = fx;
+    // Without the first hook the second one does what the game did, so this order is safe.
+    const std::pair<void**, void*> slots[] = {
+      { changedSlot, reinterpret_cast<void*>(&viewModelDataChanged) }, { newModelSlot, reinterpret_cast<void*>(&viewModelNewModel) } };
+    for (const auto& s : slots) {
+      DWORD old = 0;
+      if (!VirtualProtect(s.first, sizeof(void*), PAGE_READWRITE, &old)) {
+        Logger::warn("[ViewModelFx] off: VirtualProtect failed");
+        return;
+      }
+      InterlockedExchangePointer(s.first, s.second);
+      VirtualProtect(s.first, sizeof(void*), old, &old);
+    }
+    Logger::info("[ViewModelFx] installed");
+  }
+
+  // [ChargeStart]: the Titan's shield is a weapon being charged, and its script makes what is seen of it when
+  // the charge starts. The game runs that script when it predicts the start. At a low frame rate the server's
+  // "is charging" can arrive first; the game then finds the charge running, never runs the script, and the
+  // shield works unseen. So run the script for a charge that has started without it.
+  struct ChargeStart {
+    int64_t (*postFrame)(uint8_t* weapon, int64_t, int64_t, int64_t) = nullptr;
+    int64_t (*runScript)(uint8_t* weapon) = nullptr;
+    uint8_t (*predicting)(void* prediction) = nullptr;
+    uint8_t (*firstTime)(void* prediction) = nullptr;
+    void** prediction = nullptr;
+    int32_t state = 0, ran = 0;
+  };
+  static ChargeStart g_chargeStart;
+
+  static int64_t weaponPostFrame(uint8_t* weapon, int64_t a2, int64_t a3, int64_t a4) {
+    const ChargeStart& c = g_chargeStart;
+    if (*reinterpret_cast<const int32_t*>(weapon + c.state) == 5 && weapon[c.ran] == 0
+        && c.predicting(*c.prediction) && c.firstTime(*c.prediction)) {
+      weapon[c.ran] = 1;
+      // The script also takes the charge's starting cost, which the server has taken already; its next update puts that right.
+      c.runScript(weapon);
+      Logger::info("[ChargeStart] the server started a charge first: ran its start script");
+    }
+    return c.postFrame(weapon, a2, a3, a4);
+  }
+
+  static void chargeStartInstallHook() {
+    static bool s_tried = false;
+    if (s_tried) return;
+    EngineSymbols::ModuleView client;
+    if (!EngineSymbols::queryModule("client.dll", client)) return;
+    s_tried = true;
+    namespace sym = dxvk::tf2sym;
+    const uintptr_t start = EngineSymbols::resolve(sym::kChargeStart);
+    uintptr_t script = 0, predicting = 0, firstTime = 0, prediction = 0;
+    if (start == 0
+        || !EngineSymbols::decodeRel32Target(client, start + sym::kChargeStartScript, script)
+        || !EngineSymbols::decodeRel32Target(client, start + sym::kChargeStartPredicting, predicting)
+        || !EngineSymbols::decodeRel32Target(client, start + sym::kChargeStartFirstTime, firstTime)
+        || !EngineSymbols::decodeRipRelative(client, start + sym::kChargeStartPrediction, start + sym::kChargeStartPrediction + 4, prediction)) {
+      Logger::warn("[ChargeStart] off: not found in this client.dll");
+      return;
+    }
+    ChargeStart& c = g_chargeStart;
+    c.runScript = reinterpret_cast<decltype(c.runScript)>(script);
+    c.predicting = reinterpret_cast<decltype(c.predicting)>(predicting);
+    c.firstTime = reinterpret_cast<decltype(c.firstTime)>(firstTime);
+    c.prediction = reinterpret_cast<void**>(prediction);
+    std::memcpy(&c.state, reinterpret_cast<const void*>(start + sym::kChargeStartState), 4);
+    std::memcpy(&c.ran, reinterpret_cast<const void*>(start + sym::kChargeStartRan), 4);
+    shieldDetourInto(c.postFrame, sym::kWeaponPostFrame, 20, &weaponPostFrame);
+    if (c.postFrame != nullptr) Logger::info("[ChargeStart] installed");
+  }
+
   void D3D11Rtx::SetPresentBlocked(bool blocked) {
+    viewModelFxInstallHook();
+    chargeStartInstallHook();
     if (s_presentBlocked.exchange(blocked, std::memory_order_relaxed) != blocked) {
       Logger::info(str::format("[NoPresentGate] ", blocked
         ? "no swap chain to present to: RT capture paused, draws raster natively"
@@ -20294,16 +20673,223 @@ namespace dxvk {
       " stencil=", d.StencilEnable, " rt{", rt, "}"));
   }
 
+  // [ShieldGame]: TEMPORARY. What the game itself says about the shield: from the key press to 3 s after
+  // it is let go, one line for every change. Read only, by the game's own field names; calls nothing in it.
+  static bool shieldPeek(uintptr_t at, void* out, size_t bytes) {
+    SIZE_T got = 0;   // unlike a plain read, fails safely when the game frees the memory meanwhile
+    return at > 0xFFFF && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), out, bytes, &got) && got == bytes;
+  }
+
+  static constexpr const char* kShieldPlayerFields[] = {
+    "m_nButtons", "m_afButtonPressed", "m_weaponDisabled", "m_selectedOffhand", "m_contextAction", "m_dodging",
+    "m_sharedEnergyCount", "m_flNextAttack", "m_raiseFromMeleeEndTime" };
+  static constexpr const char* kShieldWeaponFields[] = {
+    "m_weapState", "m_ActiveState", "m_forceRelease", "m_bInReload", "m_ammoInClip", "m_nextReadyTime",
+    "m_nextPrimaryAttackTime", "m_chargeStartTime", "m_chargeEndTime", "m_lastChargeFrac", "m_lastRegenTime", "m_sustainedDischargeEndTime" };
+  static constexpr const char* kShieldLinkFields[] = {
+    "m_inventory", "activeWeapon", "offhandWeapons", "m_weaponOwner", "m_currentFramePlayer.timeBase" };
+
+  // Offset of each named field, from the tables in client.dll that the game keeps for itself. False
+  // unless every name gives exactly one.
+  static bool shieldFieldOffsets(const EngineSymbols::ModuleView& client, std::map<std::string, uint32_t>& offsets) {
+    if (!EngineSymbols::readable(reinterpret_cast<const void*>(client.dataBegin), client.dataEnd - client.dataBegin)
+        || !EngineSymbols::readable(reinterpret_cast<const void*>(client.rdataBegin), client.rdataEnd - client.rdataBegin))
+      return false;
+    for (const char* n : kShieldPlayerFields) offsets[n] = 0;
+    for (const char* n : kShieldWeaponFields) offsets[n] = 0;
+    for (const char* n : kShieldLinkFields) offsets[n] = 0;
+    for (uintptr_t at = (client.dataBegin + 0x2F) & ~uintptr_t(7); at + 16 <= client.dataEnd; at += 8) {
+      const uintptr_t text = *reinterpret_cast<const uintptr_t*>(at);
+      if (!client.containsRData(text) || text + 64 > client.rdataEnd) continue;
+      const char* name = reinterpret_cast<const char*>(text);
+      if ((name[0] != 'm' || name[1] != '_') && std::strncmp(name, "activeWeapon", 12) != 0 && std::strncmp(name, "offhandWeapons", 14) != 0) continue;
+      if (strnlen(name, 64) == 64) continue;
+      const auto it = offsets.find(name);
+      if (it == offsets.end()) continue;
+      uint32_t offset = 0;
+      if (it->first == "offhandWeapons") {
+        offset = *reinterpret_cast<const uint32_t*>(at - 0x24);   // only in the network table
+      } else {
+        const uint16_t* count = reinterpret_cast<const uint16_t*>(at + 12);   // prediction table: count, flags
+        if (count[0] == 0 || count[0] > 64 || count[1] == 0) continue;
+        offset = *reinterpret_cast<const uint32_t*>(at + 8);
+      }
+      if (offset == 0 || offset >= 0x10000) continue;
+      if (it->second != 0 && it->second != offset) {
+        Logger::warn(str::format("[ShieldGame] off: two offsets for ", name));
+        return false;
+      }
+      it->second = offset;
+    }
+    for (const auto& o : offsets) {
+      if (o.second != 0) continue;
+      Logger::warn(str::format("[ShieldGame] off: no offset for ", o.first));
+      return false;
+    }
+    return true;
+  }
+
+  static std::string shieldFieldText(uintptr_t object, const char* name, const std::map<std::string, uint32_t>& offsets) {
+    const std::string n = name;
+    const uintptr_t at = object + offsets.at(n);
+    uint8_t b = 0; uint32_t u = 0; float f = 0.0f;
+    if (n == "m_weaponDisabled" || n == "m_dodging" || n == "m_bInReload")
+      return shieldPeek(at, &b, 1) ? str::format(" ", n.substr(2), "=", uint32_t(b)) : " ?";
+    if (n.find("Time") != std::string::npos || n == "m_flNextAttack" || n == "m_lastChargeFrac")
+      return shieldPeek(at, &f, 4) ? str::format(" ", n.substr(2), "=", f) : " ?";
+    if (!shieldPeek(at, &u, 4)) return " ?";
+    if (n == "m_nButtons" || n == "m_afButtonPressed" || n == "m_selectedOffhand")
+      return str::format(" ", n.substr(2), "=", std::hex, u, std::dec);
+    return str::format(" ", n.substr(2), "=", int32_t(u));
+  }
+
+  static void shieldGameProbe(int64_t now, bool keyDown) {
+    static int s_ready = 0;   // 0 not looked yet, 1 found, -1 off
+    static uintptr_t s_list = 0;
+    static int32_t s_serialDisp = 0, s_pointerDisp = 0;
+    static std::map<std::string, uint32_t> s_offsets;
+    static int64_t s_until = 0, s_sampled = 0;
+    static std::string s_last;
+    if (s_ready == 0) {
+      EngineSymbols::ModuleView client;
+      if (!EngineSymbols::queryModule("client.dll", client)) return;
+      s_ready = -1;
+      const uintptr_t lookup = EngineSymbols::resolve(dxvk::tf2sym::kEntityByHandle);
+      s_list = reinterpret_cast<uintptr_t>(EngineSymbols::createInterface(client, "VClientEntityList", 3, 3));
+      if (lookup == 0 || s_list == 0) { Logger::warn("[ShieldGame] off: entity list not found"); return; }
+      std::memcpy(&s_serialDisp, reinterpret_cast<const void*>(lookup + dxvk::tf2sym::kEntityByHandleSerialDisp), 4);
+      std::memcpy(&s_pointerDisp, reinterpret_cast<const void*>(lookup + dxvk::tf2sym::kEntityByHandlePointerDisp), 4);
+      if (!shieldFieldOffsets(client, s_offsets)) return;
+      s_ready = 1;
+      Logger::info("[ShieldGame] ready");
+    }
+    if (s_ready < 0) return;
+    if (keyDown) s_until = now + 3000;
+    g_shieldWatchUntil.store(s_until, std::memory_order_relaxed);
+    if (now > s_until) { s_last.clear(); return; }
+    if (now - s_sampled < 8) return;
+    s_sampled = now;
+
+    const auto byHandle = [&](uint32_t handle) -> uintptr_t {
+      const uintptr_t entry = s_list + uintptr_t(handle & 0xFFFFu) * 32;
+      uint32_t serial = 0; uintptr_t p = 0;
+      return handle != ~0u && (handle & 0xFFFFu) < 0x4000u && shieldPeek(entry + s_serialDisp, &serial, 4) && serial == handle >> 16
+          && shieldPeek(entry + s_pointerDisp, &p, 8) ? p : 0;
+    };
+    DWORD frontPid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &frontPid);
+    // ponytail: entity 1 is the player in single player only; ask the engine for the index if this is ever used online.
+    uintptr_t player = 0;
+    float clock = 0.0f;
+    uint32_t held = ~0u, shield = ~0u;
+    std::string line = str::format(" key=", keyDown ? 1 : 0, " focus=", frontPid == GetCurrentProcessId() ? 1 : 0);
+    if (!shieldPeek(s_list + 32 + s_pointerDisp, &player, 8) || player == 0) {
+      line += " no player";
+    } else {
+      const uintptr_t inventory = player + s_offsets.at("m_inventory");
+      shieldPeek(player + s_offsets.at("m_currentFramePlayer.timeBase"), &clock, 4);
+      shieldPeek(inventory + s_offsets.at("activeWeapon"), &held, 4);
+      shieldPeek(inventory + s_offsets.at("offhandWeapons") + 4, &shield, 4);   // +offhand1
+      for (const char* n : kShieldPlayerFields) line += shieldFieldText(player, n, s_offsets);
+      const std::pair<const char*, uint32_t> weapons[] = { { "shield", shield }, { "held", held } };
+      for (const auto& w : weapons) {
+        const uintptr_t weapon = byHandle(w.second);
+        uint32_t owner = ~0u;
+        line += str::format(" | ", w.first, " ", std::hex, w.second, std::dec);
+        if (weapon == 0 || !shieldPeek(weapon + s_offsets.at("m_weaponOwner"), &owner, 4) || byHandle(owner) != player) {
+          line += " not the player's";
+          continue;
+        }
+        for (const char* n : kShieldWeaponFields) line += shieldFieldText(weapon, n, s_offsets);
+      }
+    }
+    int modelEffects = -1; uint32_t modelWeapon = ~0u;
+    const uintptr_t net = reinterpret_cast<uintptr_t>(g_viewModelFx.switchedNet);
+    shieldPeek(net + g_viewModelFx.effects + 0x28, &modelEffects, 4);
+    shieldPeek(net + g_viewModelFx.weapon, &modelWeapon, 4);
+    line += str::format(" | model weapon=", std::hex, modelWeapon, std::dec, " effects=", modelEffects);
+    if (line == s_last) return;
+    s_last = line;
+    Logger::info(str::format("[ShieldGame] clock=", clock, line));
+  }
+
+  // [ShieldEntry]: TEMPORARY. Every time a shield, or a see-through draw in the hand, starts again after a pause:
+  // where SubmitDraw left it and how long it lasted before. Plus the two keys that can raise a shield.
+  static void shieldEntryProbe(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t exitLine, bool captured, bool ui) {
+    struct Seen { int64_t first = 0, last = 0; };
+    static std::mutex s_mu;
+    static std::unordered_map<const void*, bool> s_isShield;
+    static std::map<std::tuple<const void*, uint32_t, uint32_t, bool>, Seen> s_seen;
+    static bool s_down[2] = {};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(s_mu);
+    const int keys[2] = { 'Q', VK_MBUTTON };
+    for (int i = 0; i < 2; ++i) {
+      const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+      if (down != s_down[i]) {
+        s_down[i] = down;
+        Logger::info(str::format("[ShieldEntry] key ", i == 0 ? "Q" : "MOUSE3", down ? " down" : " up"));
+      }
+    }
+    shieldGameProbe(now, s_down[1]);
+    if (st.ps.shader == nullptr) return;
+    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
+    const auto known = s_isShield.emplace(st.ps.shader.ptr(), false);
+    if (known.second)
+      known.first->second = psc->FindResourceSlot("uvDistortion2Texture") != UINT32_MAX && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX;
+    const float maxDepth = st.rs.viewports[0].MaxDepth;
+    const bool blend = st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable;
+    const bool hand = blend && maxDepth > 0.08f && maxDepth < 0.99f;
+    if (!known.first->second && !hand) return;
+    Seen& seen = s_seen[{ st.ps.shader.ptr(), known.first->second ? count : 0u, exitLine, hand }];
+    if (now - seen.last > 700) {
+      Logger::info(str::format("[ShieldEntry] ", known.first->second ? "shield " : "hand ", captured ? "taken" : ui ? "hud" : "dropped", " exit=", exitLine,
+        " ps=", psc->GetShader()->getShaderKeyStr().substr(0, 11), " ", how, " count=", count, " maxDepth=", maxDepth, " blend=", blend ? 1 : 0,
+        " target=", st.om.renderTargetViews[0] != nullptr ? 1 : 0, " lasted before=", seen.last - seen.first, "ms, ended ", seen.last != 0 ? now - seen.last : 0, "ms ago"));
+      seen.first = now;
+    }
+    seen.last = now;
+  }
+
   // [BlendDraw]: every see-through draw, once per pixel shader and per line SubmitDraw left it
   // at, with what became of it: taken into the scene, drawn by the game as HUD, or dropped.
   static void blendDrawProbe(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool ui) {
+    shieldEntryProbe(st, how, count, exitLine, captured, ui);
+    // [NearDraw]: the same for all that is drawn in the front of the depth range: gun, hands, cockpit.
+    if (st.rs.viewports[0].MaxDepth < 0.99f && st.rs.viewports[0].Width > 1000.0f && st.vs.shader != nullptr) {
+      static std::mutex s_nearMu;
+      static std::set<std::tuple<const void*, uint32_t, uint32_t>> s_nearSeen;
+      std::lock_guard<std::mutex> lk(s_nearMu);
+      const bool isNew = s_nearSeen.size() < 1500 && s_nearSeen.insert({ st.ps.shader.ptr(), count, exitLine }).second;
+      if (isNew && st.rs.viewports[0].MaxDepth <= 0.08f && st.ps.shader != nullptr) {
+        nativeMaterialProbe(st);
+        // The instance's colour, behind two 3x4 matrices.
+        const auto loc = st.ps.shader->GetCommonShader()->FindCBField("CBufModelInstance", "c_modelInst");
+        if (loc && loc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT && st.ps.constantBuffers[loc->slot].buffer != nullptr) {
+          const auto& cb = st.ps.constantBuffers[loc->slot];
+          size_t len = 0;
+          const uint8_t* p = stagedCbBytes(cb.buffer.ptr(), len);
+          const size_t at = size_t(cb.constantOffset) * 16 + loc->offset + 96;
+          float m[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+          if (p != nullptr && at + sizeof(m) <= len) std::memcpy(m, p + at, sizeof(m));
+          Logger::warn(str::format("[NearDraw] count=", count, " modulation=", m[0], ",", m[1], ",", m[2], ",", m[3]));
+        }
+      }
+      if (isNew)
+        Logger::warn(str::format("[NearDraw] ", captured ? "taken" : ui ? "hud" : "dropped", " exit=", exitLine,
+          " vs=", st.vs.shader->GetCommonShader()->GetShader()->getShaderKeyStr().substr(0, 11),
+          " ps=", st.ps.shader != nullptr ? st.ps.shader->GetCommonShader()->GetShader()->getShaderKeyStr().substr(0, 11) : std::string("none"),
+          " ", how, " count=", count, " instances=", instances, " depth ", st.rs.viewports[0].MinDepth, "..", st.rs.viewports[0].MaxDepth,
+          " target=", st.om.renderTargetViews[0] != nullptr ? 1 : 0,
+          " blend=", st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable ? 1 : 0));
+    }
     if (st.om.cbState == nullptr || !st.om.cbState->Desc()->RenderTarget[0].BlendEnable
         || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr)
       return;
     static std::mutex s_mu;
     static std::set<std::pair<const void*, uint32_t>> s_blendSeen;
     std::lock_guard<std::mutex> lk(s_mu);
-    if (s_blendSeen.size() >= 400 || !s_blendSeen.insert({ st.ps.shader.ptr(), exitLine }).second)
+    if (s_blendSeen.size() >= 4000 || !s_blendSeen.insert({ st.ps.shader.ptr(), exitLine }).second)
       return;
     const Rc<DxvkImageView> rt = st.om.renderTargetViews[0]->GetImageView();
     const VkExtent3D size = rt != nullptr ? rt->image()->info().extent : VkExtent3D { };
@@ -41081,7 +41667,19 @@ namespace dxvk {
   //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity * c_modelInst.diffuseModulation.a
   // The last two go in the texture factor, the mask and the vertex alpha in a UvDistortion entry
   // marked -4096 that has no flow: intensity2[0] = 1 when the vertex alpha counts.
+  //
+  // The windscreen of a Titan (PS 347d3421) is a screen that shows the picture drawn so far. It is drawn solid, as
+  //   lerp(picture, lit surface, CockpitScreenMaskTexture.x)
+  // which is a lit layer with that mask for its opacity: clear when the screen is on (2026-12-26, a grey wall).
+  // ponytail: the mask's other channels shake and split the picture while the screen starts up; not done.
+  static bool drawsCockpitScreen(const D3D11CommonShader* psc) {
+    return psc != nullptr && psc->FindResourceSlot("CockpitScreenTexture") != UINT32_MAX
+        && psc->FindResourceSlot("CockpitScreenMaskTexture") != UINT32_MAX;
+  }
+
   static bool drawsLitLayer(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (drawsCockpitScreen(psc))
+      return true;
     if (psc == nullptr || blend == nullptr
         || psc->FindResourceSlot("normalTexture") == UINT32_MAX
         // With a glow mask only that mask flows: see captureGlowLayer.
@@ -41130,7 +41728,15 @@ namespace dxvk {
 
   // Remix makes ONE + ONE a light source, but a lit layer only reflects light. ponytail: as an
   // ordinary layer it also dims what is behind it by its opacity, which the game's does not.
-  static void blendLitLayer(DxvkBlendMode& mode) {
+  static void blendLitLayer(DxvkBlendMode& mode, const D3D11CommonShader* psc) {
+    if (drawsCockpitScreen(psc)) {
+      mode.enableBlending = true;
+      mode.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+      mode.colorDstFactor = mode.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      mode.alphaSrcFactor = VK_BLEND_FACTOR_ONE;
+      mode.colorBlendOp   = mode.alphaBlendOp = VK_BLEND_OP_ADD;
+      return;
+    }
     if (mode.colorDstFactor != VK_BLEND_FACTOR_ONE) return;
     mode.colorDstFactor = mode.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     mode.alphaSrcFactor = VK_BLEND_FACTOR_ONE;
@@ -41147,7 +41753,7 @@ namespace dxvk {
       return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
     };
     const Rc<DxvkImageView> albedo = view("albedoTexture");
-    const Rc<DxvkImageView> mask = view("opacityMultiplyTexture");
+    const Rc<DxvkImageView> mask = view(drawsCockpitScreen(psc) ? "CockpitScreenMaskTexture" : "opacityMultiplyTexture");
     // The pixel shaders only declare the colour when they use it.
     const bool vertexAlpha = psc->GetInputSemanticComponentType("COLOR", 0) != D3D11CommonShader::InputCompType_Unknown;
     if (albedo == nullptr || (mask == nullptr && !vertexAlpha)) return;
@@ -41194,6 +41800,35 @@ namespace dxvk {
         && (rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || rt.DestBlend == D3D11_BLEND_ONE);
   }
 
+  // An energy shield, and the screen inside a cockpit (PS 634e84cc). With d from uvDistortion2Texture at the mesh's
+  // own coordinates, e = 1 - |N.V| and fade(x) = max(0, lerp(x inner, x outer, e^x exponent)) it writes
+  //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity * diffuseModulation.a * fade(alphaEdgeFade)
+  //   (limit(albedo * c_albedoTint * vertexColour * diffuseModulation)
+  //     + emissiveTexture * emissiveMultiplyTexture * c_emissiveTint * diffuseModulation * fade(emissiveEdgeFade)) * opacity
+  // Albedo and opacity mask are read at uv1 + d, the two glow maps at uv2 + d.
+  // Taken for a hologram, its glow was laid over the screen without the mask and the fades: solid white (2026-12-26).
+  static bool drawsShield(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (psc == nullptr || blend == nullptr
+        || psc->FindResourceSlot("uvDistortion2Texture") == UINT32_MAX
+        || psc->FindResourceSlot("uvDistortionTexture") != UINT32_MAX
+        || psc->FindResourceSlot("normalTexture") != UINT32_MAX
+        || psc->FindResourceSlot("emissiveTexture") == UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_uvDistortion2Intensity")
+        || !psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX")
+        || !psc->ReadsCBField("CBufUberStatic", "c_uv2RotScaleX")
+        || psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale")) return false;
+    D3D11_BLEND_DESC1 state = {};
+    blend->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    return rt.BlendEnable && rt.BlendOp == D3D11_BLEND_OP_ADD && rt.SrcBlend == D3D11_BLEND_ONE
+        && (rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || rt.DestBlend == D3D11_BLEND_ONE);
+  }
+
+  // Both kinds whose colours the material shader puts together itself.
+  static bool drawsGlowSheetOrShield(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    return drawsGlowSheet(psc, blend) || drawsShield(psc, blend);
+  }
+
   // c_modelInst.diffuseModulation.rgb: the colour the game gives this one instance.
   template<typename Snap>
   static Vector3 instanceColor(const Snap& snap, const D3D11CommonShader* psc) {
@@ -41205,6 +41840,12 @@ namespace dxvk {
     if (base == nullptr || at + sizeof(color) > snap.cbByteWidth(loc->slot)) return color;
     std::memcpy(&color, base + at, sizeof(color));
     return color;
+  }
+
+  // What a shield's c_albedoTint is divided by, to fit in the 8 bits of the texture factor.
+  static float shieldTintScale(const Vector3& tint) {
+    const float brightest = std::max(tint.x, std::max(tint.y, tint.z));
+    return std::isfinite(brightest) ? std::max(brightest, 1.0f) : 1.0f;
   }
 
   // The texture factor of a glow sheet: rgb = c_albedoTint * instance colour, a = c_opacity * instance alpha.
@@ -41219,6 +41860,8 @@ namespace dxvk {
         std::memcpy(&tint, base + at, sizeof(tint));
     }
     const Vector3 color = instanceColor(snap, psc);
+    if (drawsShield(psc, snap.omCbState.ptr()))
+      tint = tint / shieldTintScale(tint);   // captureShield passes the scale on
     // ponytail: 8 bits, so a tint above 1 is cut there; the glow's own tint is a float and is not.
     const auto pack = [](float v) { return uint32_t(std::lround(std::clamp(std::isfinite(v) ? v : 1.0f, 0.0f, 1.0f) * 255.0f)); };
     return (litLayerOpacity(snap, psc) << 24) | (pack(tint.x * color.x) << 16) | (pack(tint.y * color.y) << 8) | pack(tint.z * color.z);
@@ -41228,9 +41871,66 @@ namespace dxvk {
   template<typename Snap>
   static void applyGlowSheet(const Snap& snap, const D3D11CommonShader* psc, uint32_t& tFactor,
                              RtTextureArgSource& colorArg2, RtTextureArgSource& alphaArg2) {
-    if (!drawsGlowSheet(psc, snap.omCbState.ptr())) return;
+    if (!drawsGlowSheetOrShield(psc, snap.omCbState.ptr())) return;
     tFactor = glowSheetFactor(snap, psc);
     colorArg2 = alphaArg2 = RtTextureArgSource::None;
+  }
+
+  // Goes in as a UvDistortion entry marked -32768; rtx_uv_distortion.h says what is where.
+  template<typename Snap>
+  static void captureShield(const Snap& snap, const D3D11CommonShader* psc,
+                            Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    // False when the shader does not use the field, which keeps the neutral value.
+    const auto get = [&](const char* cb, const char* field, float* dst, size_t count) {
+      const auto loc = psc->FindCBField(cb, field);
+      if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base == nullptr || at + count * sizeof(float) > snap.cbByteWidth(loc->slot)) return false;
+      std::memcpy(dst, base + at, count * sizeof(float));
+      return true;
+    };
+    const Rc<DxvkImageView> flow = view("uvDistortion2Texture");
+    const Rc<DxvkImageView> glowMask = view("emissiveMultiplyTexture");
+    const Rc<DxvkImageView> opacityMask = view("opacityMultiplyTexture");
+    UvDistortion d = {};
+    if (flow == nullptr
+        || !get("CBufUberStatic", "c_uv1RotScaleX", d.uv1X, 2) || !get("CBufUberStatic", "c_uv1RotScaleY", d.uv1Y, 2)
+        || !get("CBufUberStatic", "c_uv2RotScaleX", d.uv2X, 2) || !get("CBufUberStatic", "c_uv2RotScaleY", d.uv2Y, 2)) return;
+    get("CBufUberStatic", "c_uv1Translate", d.uv1T, 2);
+    get("CBufUberStatic", "c_uv2Translate", d.uv2T, 2);
+    get("CBufUberStatic", "c_uvDistortion2Intensity", d.intensity, 2);
+    float alpha[3] = { 1.0f, 1.0f, 1.0f }, glow[3] = { 1.0f, 1.0f, 1.0f };   // exponent, inner, outer
+    get("CBufUberStatic", "c_alphaEdgeFadeExponent", &alpha[0], 1);
+    get("CBufUberStatic", "c_alphaEdgeFadeInner", &alpha[1], 1);
+    get("CBufUberStatic", "c_alphaEdgeFadeOuter", &alpha[2], 1);
+    get("CBufUberStatic", "c_emissiveEdgeFadeExponent", &glow[0], 1);
+    get("CBufUberStatic", "c_emissiveEdgeFadeInner", &glow[1], 1);
+    get("CBufUberStatic", "c_emissiveEdgeFadeOuter", &glow[2], 1);
+    d.uv3X[0] = std::max(alpha[0], 0.0f); d.uv3X[1] = alpha[1]; d.uv3Y[0] = alpha[2];
+    d.uv3Y[1] = std::max(glow[0], 0.0f);  d.uv3T[0] = glow[1];  d.uv3T[1] = glow[2];
+    float tint[3] = { 1.0f, 1.0f, 1.0f };
+    get("CBufUberStatic", "c_albedoTint", tint, 3);
+    d.intensity2[0] = shieldTintScale(Vector3(tint[0], tint[1], tint[2]));
+    d.intensity2[1] = -32768.0f;
+    float now = 0.0f;
+    if (snap.sceneManager != nullptr && get("CBufCommonPerCamera", "c_gameTime", &now, 1))
+      snap.sceneManager->setEngineGameTime(now);
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = TextureRef(flow);
+    distortion2 = glowMask != nullptr ? TextureRef(glowMask) : TextureRef();
+    detail = opacityMask != nullptr ? TextureRef(opacityMask) : TextureRef();
+    if (isNew)
+      Logger::info(str::format("[Shield] #", id, " tint scale=", d.intensity2[0], " opacity fade=", alpha[0], ",", alpha[1], ",", alpha[2],
+        " glow fade=", glow[0], ",", glow[1], ",", glow[2], " masks=", opacityMask != nullptr ? 1 : 0, glowMask != nullptr ? 1 : 0));
   }
 
   // Goes in as a UvDistortion entry marked -8192; rtx_uv_distortion.h says what is where.
@@ -41286,6 +41986,10 @@ namespace dxvk {
     if (psc == nullptr) return;
     if (drawsGlowLayer(psc, snap.omCbState.ptr())) {
       captureGlowLayer(snap, psc, entry, distortion, distortion2, detail);
+      return;
+    }
+    if (drawsShield(psc, snap.omCbState.ptr())) {
+      captureShield(snap, psc, entry, distortion, distortion2, detail);
       return;
     }
     const bool glowSheet = drawsGlowSheet(psc, snap.omCbState.ptr());
@@ -41387,7 +42091,7 @@ namespace dxvk {
   // this is one. ponytail: distances are 8-unit steps up to 8184, edge values 1/15 steps.
   template<typename Snap>
   static uint64_t engineAdditiveFade(const Snap& snap, const D3D11CommonShader* psc, const D3D11CommonShader* vsc) {
-    if (psc == nullptr || vsc == nullptr || snap.omCbState == nullptr) return 0;
+    if (psc == nullptr || vsc == nullptr || snap.omCbState == nullptr || drawsShield(psc, snap.omCbState.ptr())) return 0;
     const bool sheet = psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale")
                     || psc->ReadsCBField("CBufUberStatic", "c_alphaEdgeFadeExponent");
     const bool ray = !sheet && vsc->ReadsCBField("CBufBasicStatic", "c_godrayScale");
@@ -42606,7 +43310,7 @@ namespace dxvk {
                 float tint[3] = { 0.f, 0.f, 0.f };
                 std::memcpy(tint, base + cbBaseOff + tintLoc->offset, 12);
                 mat.sourceEmissiveTint = Vector3(tint[0], tint[1], tint[2])
-                  * (drawsGlowSheet(cs, snap.omCbState.ptr()) ? instanceColor(snap, cs) : Vector3(1.0f));
+                  * (drawsGlowSheetOrShield(cs, snap.omCbState.ptr()) ? instanceColor(snap, cs) : Vector3(1.0f));
                 // Used flag plus non-zero magnitude â†’ material is genuinely
                 // emissive. A `used=1, tint=(0,0,0)` material is one whose
                 // PS reads the field but is currently configured dark (e.g.
@@ -43162,7 +43866,7 @@ namespace dxvk {
               && rsxUsed && rsyUsed && trUsed
               && rcpRtSizeUsed
               // These read it for the antialiasing's motion only; their glow is on the mesh.
-              && !drawsGlowLayer(cs, snap.omCbState.ptr()) && !drawsGlowSheet(cs, snap.omCbState.ptr())
+              && !drawsGlowLayer(cs, snap.omCbState.ptr()) && !drawsGlowSheetOrShield(cs, snap.omCbState.ptr())
               && rsxLoc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
 
             if (patternMatch) {
@@ -43991,7 +44695,7 @@ namespace dxvk {
       mat.blendMode.alphaBlendOp   = mapD3D11BlendOp(bsig.blendOpAlpha);
       mat.blendMode.writeMask      = bsig.writeMask;
 
-      litLayer && !mat.emissiveTexture.isValid() ? blendLitLayer(mat.blendMode) : void();
+      litLayer && !mat.emissiveTexture.isValid() ? blendLitLayer(mat.blendMode, ps.shader->GetCommonShader()) : void();
 
       // AlphaToCoverage = D3D11's cutout transparency (foliage, fences, hair).
       if (bsig.alphaToCoverage) {
@@ -44241,7 +44945,7 @@ namespace dxvk {
       D3D11BlendState* bsForAlpha = snap.omCbState.ptr();
       if (!mat.alphaTestEnabled && bsForAlpha != nullptr) {
         if (!blendSigOf(bsForAlpha).blendEnable) {
-          mat.sourceForceIgnoreAlphaChannel = true;
+          mat.sourceForceIgnoreAlphaChannel = ps.shader == nullptr || !drawsCockpitScreen(ps.shader->GetCommonShader());
         }
       }
     }
@@ -44448,6 +45152,21 @@ namespace dxvk {
     };
   }
 
+  // While a shield is held, what glows in the hand is the shield's: it runs for seconds, and as a muzzle flash it lit
+  // the whole forest white (2026-12-26). The shield's own surface is in the scene and gives the light.
+  static uint32_t g_heldShieldFrame = 0;   // the last one that drew a shield with the gun's camera; frame thread only
+
+  static void noteHeldShield(const D3D11ContextState& st, D3D11BlendState* blend, uint32_t frame) {
+    if (st.rs.viewports[0].MaxDepth < 1.0f && st.ps.shader != nullptr && drawsShield(st.ps.shader->GetCommonShader(), blend)) {
+      static uint32_t s_since = 0;
+      if (frame - g_heldShieldFrame > 3u) {
+        Logger::info(str::format("[ShieldUp] game f=", frame, " last one f=", s_since, "..", g_heldShieldFrame));
+        s_since = frame;
+      }
+      g_heldShieldFrame = frame;
+    }
+  }
+
   // The cards of one particle draw as triangles in the world, for the light they give: see captureFireLight.
   struct FireCards {
     struct Vertex { float position[3]; uint32_t color; float texcoord[2]; };
@@ -44469,7 +45188,7 @@ namespace dxvk {
   // The gun's effects, muzzle flash included, are drawn with a zoom of the gun's own. They are moved to where the
   // room's camera sees the same picture, as the gun itself is (perspectiveCorrection in rtx_instance_manager.cpp).
   static FireCards readFireCards(const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base,
-                                 const Matrix4d& worldProjection) {
+                                 const Matrix4d& worldProjection, bool shieldHeld) {
     FireCards cards;
     const bool points = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
     const bool strip = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -44700,7 +45419,7 @@ namespace dxvk {
         if (dot(middle - eye, forward) < 18.0f) continue;
         const float area = 0.5f * length(cross(corner[1] - corner[0], corner[2] - corner[0]));
         const float weight = area * std::max(light.x, std::max(light.y, light.z));
-        if (cards.additive || !points) cards.flash += light * area;
+        if ((cards.additive || !points) && !shieldHeld) cards.flash += light * area;
         cards.flashAt += middle * weight;
         total += weight;
       }
@@ -44726,7 +45445,7 @@ namespace dxvk {
         " additive=", cards.additive ? 1 : 0, " ramp=", cards.ramp != nullptr ? 1 : 0, " radius=", shape[2], " colour=", c[0], ",", c[1], ",", c[2], ",", c[3],
         " uv=", uv[0], ",", uv[1], ",", uv[2], ",", uv[3], " from ", cards.bounds.minPos[0], ",", cards.bounds.minPos[1], ",", cards.bounds.minPos[2],
         " to ", cards.bounds.maxPos[0], ",", cards.bounds.maxPos[1], ",", cards.bounds.maxPos[2]));
-    if (!glows)
+    if (!glows || (gun && shieldHeld))
       cards.vertices.clear();
     return cards;
   }
@@ -44810,8 +45529,8 @@ namespace dxvk {
     if (!tint)
       return;
     const Vector3 power = flash * *tint;
-    static uint32_t s_logged = 0;
-    if (s_logged++ < 400)
+    static uint32_t s_loggedFrame = 0;   // at most one line every eight frames
+    if (ctx->getDevice()->getCurrentFrameId() - s_loggedFrame >= 8u && (s_loggedFrame = ctx->getDevice()->getCurrentFrameId(), true))
       Logger::info(str::format("[GunFlash] f=", ctx->getDevice()->getCurrentFrameId(), " power=", power.x, ",", power.y, ",", power.z, " at=", at.x, ",", at.y, ",", at.z));
     RtLight light(RtSphereLight(at, power * (kGain / (3.14159265f * kRadius * kRadius)), kRadius, RtLightShaping(), 1.0f, id));
     light.isDynamic = true;   // gone within three frames of the last flash
@@ -44827,7 +45546,8 @@ namespace dxvk {
     const auto& st = m_context->m_state;
     if (st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST || psIsSpriteCard(st.ps.shader.ptr())) {
       const FireCards cards = readFireCards(st, drawBlendState(), indexed, count, start, base,
-        m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection());
+        m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection(),
+        g_heldShieldFrame != 0 && uint32_t(m_context->m_device->getCurrentFrameId()) - g_heldShieldFrame <= 2u);
       const auto draw = gameParticleDraw(st, drawBlendState(), indexed, count, start, base, cards.gunEffect);
       if (draw == nullptr)
         return;
@@ -53764,6 +54484,7 @@ namespace dxvk {
     // enabled so no translucent geometry is submitted to the RT scene at all.
     // Heat haze is no surface either: it is recorded for the post pass instead.
     // Nor are particle cards: the game's own draw of them goes over the picture.
+    noteHeldShield(m_context->m_state, drawBlendState(), uint32_t(m_context->m_device->getCurrentFrameId()));
     const bool heatHaze = psOnlyBendsBackground(m_context->m_state.ps.shader.ptr()) || psIsSpriteCard(m_context->m_state.ps.shader.ptr());
     if (RtxOptions::tf2DisableAlphaSurfaces() || heatHaze) {
       D3D11BlendState* bs = drawBlendState();
@@ -61927,7 +62648,9 @@ namespace dxvk {
       // when ExtractTransforms defaults to identity worldToView, which
       // would misroute the PLAYER CHARACTER through the viewmodel o2w
       // path and double-shift it off-screen.
-      const bool isViewModelDraw = (vpMaxDepth <= 0.08f);
+      // A shader that says which camera it draws with is placed by applyOwnCamera, further down: its bones are in
+      // that camera's world, not in view space (2026-12-26, the Titan's cockpit was nowhere to be seen).
+      const bool isViewModelDraw = vpMaxDepth <= 0.08f && !ownFovCamera(drawVertexShaderCom().ptr(), vpMaxDepth);
 
       if (isViewModelDraw) {
         // NV-DXVK [ZigBone]: DECISIVE test for the gun zig-zag. The gun's screen
@@ -62425,9 +63148,8 @@ namespace dxvk {
     D3D11_VIEWPORT fovViewport = {};
     const auto fovCamera = drawViewport0(fovViewport)
       ? ownFovCamera(drawVertexShaderCom().ptr(), fovViewport.MaxDepth) : std::nullopt;
-    applyOwnFov(dcs.transformData,
-      fovCamera ? reinterpret_cast<const float*>(drawCbSpan(fovCamera->slot, uint32_t(fovCamera->offset), 19u * sizeof(float), true)) : nullptr,
-      m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection());
+    const float* ownCamera = fovCamera ? reinterpret_cast<const float*>(drawCbSpan(fovCamera->slot, uint32_t(fovCamera->offset), 19u * sizeof(float), true)) : nullptr;
+    placeNearDraw(dcs.transformData, ownCamera, fovViewport.MaxDepth, m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection(), count);
 
     markStg(s_perfBtSkyboxFilterAcc, s_perfBtSkyboxFilterMax);
     markStg(s_perfSubmitDrawStageBoneTrackAcc, s_perfSubmitDrawStageBoneTrackMax);
@@ -65442,7 +66164,7 @@ namespace dxvk {
             && rsx && rsy && tr && rsxUsed && rsyUsed && trUsed
             // An unlit sheet's shader has no such flag and always uses them, whatever its vertex shader.
             && (vsIsBspAllowed || drawsUnlitSheet(cs, drawBlendState())
-              || drawsGlowLayer(cs, drawBlendState()) || drawsGlowSheet(cs, drawBlendState()));
+              || drawsGlowLayer(cs, drawBlendState()) || drawsGlowSheetOrShield(cs, drawBlendState()));
           // NV-DXVK: per-unique-PS gate decision log. If the gate passes
           // (applied=1) for a PS you know is character/weapon, D3DReflect
           // is wrongly marking the UV-transform fields as used for that

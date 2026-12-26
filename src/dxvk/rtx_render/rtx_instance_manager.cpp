@@ -9982,6 +9982,39 @@ namespace dxvk {
     return flags;
   }
 
+  // [NearInstance]: what became of each cockpit draw, once per mesh and state.
+  static void logNearInstance(const DrawCallState& drawCall, const RtSurface& surface, uint32_t mask, bool unordered, uint32_t frame, const MaterialData& material) {
+    if (drawCall.maxZ >= 0.99f)
+      return;
+    static std::mutex s_mu;
+    // [ShieldUp]: a shield reached the scene. Next to the line of the same name in d3d11_rtx.cpp.
+    const UvDistortion* effect = material.getType() == MaterialDataType::Opaque
+      ? UvDistortion::find(uint32_t(material.getOpaqueMaterialData().getScreenSpaceEmissiveMatRow0().x)) : nullptr;
+    if (effect != nullptr && effect->intensity2[1] == -32768.0f) {
+      static uint32_t s_last = 0, s_since = 0, s_lastMask = 0;
+      std::lock_guard<std::mutex> lock(s_mu);
+      const auto& t = surface.objectToWorld;
+      if (frame - s_last > 3u || mask != s_lastMask) {
+        Logger::info(str::format("[ShieldUp] scene f=", frame, " mask=", mask, " unordered=", unordered ? 1 : 0, " at=", t[3][0], ",", t[3][1], ",", t[3][2],
+          " tFactor=", std::hex, drawCall.getMaterialData().tFactor, std::dec, " last one f=", s_since, "..", s_last));
+        s_since = frame;
+      }
+      s_last = frame;
+      s_lastMask = mask;
+    }
+    if (drawCall.maxZ > 0.08f)
+      return;
+    static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> s_seen;
+    const auto& m = drawCall.getMaterialData();
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_seen.size() < 200 && s_seen.insert({ drawCall.getGeometryData().indexCount, m.tFactor, mask }).second)
+      Logger::warn(str::format("[NearInstance] indices=", drawCall.getGeometryData().indexCount, " mask=", mask, " unordered=", unordered ? 1 : 0,
+        " camera=", uint32_t(drawCall.cameraType), " blendOff=", surface.alphaState.isBlendingDisabled ? 1 : 0, " opaque=", surface.alphaState.isFullyOpaque ? 1 : 0,
+        " type=", uint32_t(surface.alphaState.blendType), " test=", uint32_t(surface.alphaState.alphaTestType),
+        " tFactor=", std::hex, m.tFactor, std::dec, " alphaArg=", uint32_t(m.textureAlphaArg1Source), ",", uint32_t(m.textureAlphaArg2Source), " op=", uint32_t(m.textureAlphaOperation),
+        " blend=", m.blendMode.enableBlending ? 1 : 0, ",", uint32_t(m.blendMode.colorSrcFactor), ",", uint32_t(m.blendMode.colorDstFactor)));
+  }
+
   void InstanceManager::updateInstance(RtInstance& currentInstance,
                                        const CameraManager& cameraManager,
                                        const BlasEntry& blas,
@@ -11455,6 +11488,7 @@ namespace dxvk {
 
       currentInstance.m_vkInstance.mask = mask;
     }
+    logNearInstance(drawCall, currentInstance.surface, currentInstance.m_vkInstance.mask, currentInstance.m_isUnordered, m_device->getCurrentFrameId(), materialData);
     // This flag translates to a flip of VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR when the instance
     // is a separate BLAS instance, and to nothing if it's a part of a merged BLAS.
     // The reason is in this bit of Vulkan spec:

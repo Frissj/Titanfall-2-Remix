@@ -44,6 +44,11 @@ namespace dxvk {
     // { 1 when additive, -16384 }, uv3 = the brightness as for an unlit sheet, and the second texture is
     // ColorRamp or none.
 
+    // An energy shield (drawsShield) has intensity2 = { what c_albedoTint was divided by, -32768 }. The first
+    // texture is uvDistortion2Texture at the mesh's own coordinates, the second emissiveMultiplyTexture at uv2 + d,
+    // where the emissive texture is read too; opacityMultiplyTexture is in the detail slot, at uv1 + d. uv3 holds
+    // the edge fades: uv3X = opacity exponent, inner; uv3Y = opacity outer, glow exponent; uv3T = glow inner, outer.
+
     // Entry number of these parameters, 0 when the table is full or uv1 has no area.
     static uint32_t add(const UvDistortion& params, bool& isNew);
     // Entries never change once added, so the pointer stays valid. Null for 0.

@@ -425,6 +425,113 @@ namespace dxvk {
       SymbolKind::CodeSite, 0, 0, 0, 0, 0 };
 
     // ------------------------------------------------------------------
+    // Entity by handle: the lookup in VClientEntityList003. Never called. It is a leaf (no .pdata),
+    // and its two array operands say where the list keeps an entity's serial number and its pointer.
+    inline const SymbolDesc kEntityByHandle {
+      "client.EntityByHandle", "client.dll",
+      "44 8B 02 41 83 F8 FF 74 ?? 41 0F B7 C0 3D 00 40 00 00 7D ?? 48 C1 E0 05"
+      " 41 C1 E8 10 44 39 84 08 ?? ?? ?? ?? 75 ?? 48 8B 84 08 ?? ?? ?? ?? C3",
+      nullptr, SymbolKind::CodeSite, 0, 0, 0, 0, 0 };
+    inline constexpr uint32_t kEntityByHandleSerialDisp = 32;
+    inline constexpr uint32_t kEntityByHandlePointerDisp = 42;
+
+    // ------------------------------------------------------------------
+    // [ViewModelFx] The first-person weapon model and the effects on it (d3d11_rtx.cpp).
+    // C_BaseViewModel::OnDataChanged (0x10F5F0). When the model is not the one of its last call, it
+    // removes every effect on it. Its operands give all the offsets the hook needs.
+    inline const SymbolDesc kViewModelDataChanged {
+      "client.ViewModel.OnDataChanged", "client.dll",
+      "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B D9 48 83 C1 ?? 8B FA"
+      " E8 ?? ?? ?? ?? 8B F0 3B 83 ?? ?? ?? ?? 74 ?? 44 8B 83 ?? ?? ?? ?? 41 83 F8 FF 74 ??"
+      " 41 0F B7 C8 81 F9 00 40 00 00 7D ?? 48 8B 05 ?? ?? ?? ?? 48 C1 E1 05 41 C1 E8 10"
+      " 44 39 44 01 10 75 ?? 48 8B 44 01 08 48 85 C0 74 ?? 80 B8 ?? ?? ?? ?? 00 74 ??"
+      " 48 8D 8B ?? ?? ?? ?? 33 D2 E8 ?? ?? ?? ?? 89 B3",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    // Bytes into it: operand or call.
+    inline constexpr uint32_t kViewModelToEntity     = 0x1A;  // int8
+    inline constexpr uint32_t kViewModelIndexCall    = 0x1D;  // call: model index of an entity
+    inline constexpr uint32_t kViewModelLastIndex    = 0x26;
+    inline constexpr uint32_t kViewModelWeapon       = 0x2F;
+    inline constexpr uint32_t kViewModelEntityTable  = 0x48;  // rip-relative
+    inline constexpr uint32_t kViewModelClearsFlag   = 0x67;  // in the weapon
+    inline constexpr uint32_t kViewModelEffects      = 0x71;
+    inline constexpr uint32_t kViewModelRemoveCall   = 0x77;  // call: kEffectsRemove
+
+    // C_BaseViewModel::OnNewModel (0x10F770): called for every change of its model.
+    inline const SymbolDesc kViewModelNewModel {
+      "client.ViewModel.OnNewModel", "client.dll",
+      "40 53 48 83 EC 30 8B 81 ?? ?? ?? ?? 48 89 6C 24 40 48 89 74 24 48 48 89 7C 24 50"
+      " 4C 89 74 24 28 48 8B D9 4C 89 7C 24 20 83 F8 FF 74 ?? 0F B7 C8 81 F9 00 40 00 00 7D",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+
+    // Removes one effect, or all for null, from an entity's list (0x27DA20). The pattern also pins
+    // that list: entries at +0x10, their number at +0x28, 0x28 bytes each with the effect at +0x20.
+    inline const SymbolDesc kEffectsRemove {
+      "client.Effects.Remove", "client.dll",
+      "40 53 48 83 EC 30 48 8B DA 48 85 D2 74 ?? 4C 63 49 28 33 D2 44 8B C2 4D 85 C9 0F 8E ?? ?? ?? ??"
+      " 48 8B 41 10 48 83 C1 10 48 83 C0 20 0F 1F 40 00 48 39 18 74 ?? 49 FF C0 FF C2 48 83 C0 28",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+
+    // [ChargeStart] Starts the charge of a weapon, such as the Titan's shield (0x5A2190): runs the script's
+    // OnWeaponChargeBegin, sets the state and notes in the weapon that the script ran.
+    inline const SymbolDesc kChargeStart {
+      "client.Weapon.ChargeStart", "client.dll",
+      "40 53 48 83 EC 20 48 8B D9 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
+      " 84 C0 74 ?? 80 BB ?? ?? ?? ?? 00 74 ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ??"
+      " 48 89 74 24 30 33 F6 48 89 7C 24 38 40 38 B3 ?? ?? ?? ?? 75 ?? 89 B3 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ??"
+      " 83 BB ?? ?? ?? ?? 05",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    // Bytes into it: operand or call.
+    inline constexpr uint32_t kChargeStartPrediction = 0x0C;  // rip-relative
+    inline constexpr uint32_t kChargeStartPredicting = 0x10;  // call
+    inline constexpr uint32_t kChargeStartFirstTime  = 0x20;  // call
+    inline constexpr uint32_t kChargeStartRan        = 0x2B;  // in the weapon: the script ran
+    inline constexpr uint32_t kChargeStartScript     = 0x3D;  // call
+    inline constexpr uint32_t kChargeStartState      = 0x6F;  // in the weapon: 5 = charging
+
+    // What a weapon does for each command of its player (0x59D1E0). The first 20 bytes are whole instructions.
+    inline const SymbolDesc kWeaponPostFrame {
+      "client.Weapon.PostFrame", "client.dll",
+      "40 53 41 54 41 57 48 83 EC 60 45 33 FF 83 B9 ?? ?? ?? ?? 0C 0F 29 74 24 40 48 8B D9 75",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+
+    // [ShieldFx] TEMPORARY, log only: the way from the weapon script to an effect. Each pattern starts at the
+    // entry and pins whole instructions for the bytes that the detour moves.
+    inline const SymbolDesc kShieldChargeBegin {   // 0x5A2380, runs the script's OnWeaponChargeBegin
+      "client.Shield.ChargeBegin", "client.dll",
+      "40 53 48 83 EC 70 48 83 B9 ?? ?? ?? ?? 00 48 8B D9 75 ?? B0 01 48 83 C4 70 5B C3",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    inline const SymbolDesc kShieldChargeEnd {     // 0x5A2740, runs OnWeaponChargeEnd
+      "client.Shield.ChargeEnd", "client.dll",
+      "40 53 48 83 EC 60 48 83 B9 ?? ?? ?? ?? 00 48 8B D9 74 ?? 8B 0D ?? ?? ?? ?? 83 F9 FF 74 ?? 48 8B 15 ?? ?? ?? ??"
+      " 45 33 C0 E8 ?? ?? ?? ?? 8B C8 FF 15 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 33 D2 C6 44 24 ?? ??"
+      " 48 89 54 24 ?? 44 8D 4A ?? 48 89 54 24 ?? 48 8B 93 ?? ?? ?? ?? 4C 8D 44 24 ?? C7 44 24 ?? ?? ?? ?? ??"
+      " 48 89 44 24 ?? E8 ?? ?? ?? ?? 48 83 C4 60 5B C3 CC CC CC 48 89 5C 24",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    inline const SymbolDesc kShieldPlay {          // 0x589B10, the script's PlayWeaponEffect
+      "client.Shield.Play", "client.dll",
+      "48 89 5C 24 08 4C 89 4C 24 20 4C 89 44 24 18 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC F0 08 00 00",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    inline const SymbolDesc kShieldPlayAt {        // 0x58A3A0, the same once the attachment points are known
+      "client.Shield.PlayAt", "client.dll",
+      "44 89 4C 24 20 55 56 57 41 54 41 56 48 8D 6C 24 ?? 48 81 EC",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+    inline const SymbolDesc kShieldMake {          // 0x127A50, makes the effect
+      "client.Shield.Make", "client.dll",
+      "48 8B C4 48 89 58 20 55 57 41 57 48 8B EC 48 83 EC 70 45 33 FF",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+
+    // Where SetWeaponModel asks "in prediction, and is this the first time?" (0xD3428).
+    inline const SymbolDesc kPredictionAsk {
+      "client.Prediction.Ask", "client.dll",
+      "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 ??"
+      " 33 D2 48 8B CF E8 ?? ?? ?? ?? 48 85 F6 74 ?? 8B 46 08 89 87",
+      nullptr, SymbolKind::CodeSite, 0, 0, 0, 0, 0 };
+    inline constexpr uint32_t kPredictionObject        = 3;     // rip-relative
+    inline constexpr uint32_t kPredictionActiveCall    = 7;
+    inline constexpr uint32_t kPredictionFirstTimeCall = 0x17;
+
+    // ------------------------------------------------------------------
     // Material bind, verified against the installed v2.0.11.0 DLL on 2026-09-08
     // (SHA256 1afffb8dfe2a97a00ca3c5a68ca5277249176c2fd51ee7c5ad70f6eb699a6050).
     // Bind is a .pdata function entry: substitute the fallback for null rdx,

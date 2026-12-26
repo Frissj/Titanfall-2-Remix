@@ -692,11 +692,11 @@ float resolveVertex<T: IBasePayloadState>(
     // Stochastic alpha blend is also handled here
     if (opacity <= cb.resolveTransparencyThreshold || handleStochasticAlphaBlend)
     {
-#ifdef RAY_TRACING_PRIMARY_RAY
       // NV-DXVK: The blended layer only keeps the albedo, so its glow (embers on a wall) goes in here.
+      // On bounce rays too: what the game only adds to the picture has no opacity at all, and an energy shield
+      // was seen but lit nothing (2026-12-26).
       emissiveRadiance +=
         opaqueSurfaceMaterialInteractionEvalEmissiveRadiance(opaqueSurfaceMaterialInteraction) * radianceAttenuation;
-#endif
 
       // Note: Must call resolve final on any return which expects resolving to continue.
       resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
