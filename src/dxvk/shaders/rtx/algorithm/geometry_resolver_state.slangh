@@ -100,6 +100,12 @@ struct GeometryResolverState : IBasePayloadState
     set { _waterFlags = packedFlagAssign(_waterFlags, 1 << 0, newValue); }
   }
 
+  property uint coveringLayersPassed
+  {
+    get { return (uint(_waterFlags) >> 2) & 3u; }
+    set { _waterFlags = uint8_t((uint(_waterFlags) & ~(3u << 2)) | ((newValue & 3u) << 2)); }
+  }
+
   // Is set when the resolved surface lies under the water mesh but above the water surface, at a shore or a wave trough.
   property bool dryUnderWater
   {
@@ -544,6 +550,12 @@ struct GeometryPSRResolverState : IBasePayloadState
   property bool skipWaterSilhouette
   {
       get { return false; }
+      set { }
+  }
+
+  property uint coveringLayersPassed
+  {
+      get { return 0u; }
       set { }
   }
 

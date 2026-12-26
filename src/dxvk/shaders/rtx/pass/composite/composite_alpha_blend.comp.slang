@@ -270,7 +270,14 @@ void main(uint2 thread_id : SV_DispatchThreadID, uint2 localIndex : SV_GroupThre
 
       MinimalSurfaceInteraction surfaceInteraction = (MinimalSurfaceInteraction)0;
       surfaceInteraction.position = surfacePosition;
-      vec3 radiance = evalVolumetricNEE(VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg, cb.volumeArgs, surfaceInteraction, froxelVolumeHint);
+      // NV-DXVK: Light on the side that is seen, as calculateNeighborLight takes it: albedo / pi * irradiance along the
+      // normal. Upstream took the light from all around, so a sticker on glass glowed from the lamp behind the pane.
+      // From spherical harmonics that is (Y00 + 2/3 of the linear band) of the cached light; the lookup weakens the
+      // linear band by hanningFilter(0.7), which is undone here.
+      const vec3 towardsViewer = dot(surface.normal, primaryRayDirections.worldDirection) > 0.0f ? -surface.normal : surface.normal;
+      const float linearBand = (2.0f / 3.0f) / (0.5f * (1.0f + cos(pi / 0.7f)));
+      vec3 radiance = evalVolumetricNEE(VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg, cb.volumeArgs, surfaceInteraction,
+        towardsViewer, froxelVolumeHint, true, linearBand);
       surfaceLight = radiance * surface.color.xyz * cb.stochasticAlphaBlendRadianceVolumeMultiplier;
       alphaBlendLightSource = 2;
     }

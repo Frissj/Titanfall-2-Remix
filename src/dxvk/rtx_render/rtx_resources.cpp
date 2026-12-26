@@ -121,8 +121,10 @@ namespace dxvk {
     ctx->changeImageLayout(resource.image, VK_IMAGE_LAYOUT_GENERAL);
 
     VkImageSubresourceRange subRange = {};
-    subRange.layerCount = 1;
-    subRange.levelCount = 1;
+    // NV-DXVK: every layer and mip. With only the first one cleared, five sides of the sky probe held
+    // old video memory until the first sky draw, and the radiance cache kept that glare for minutes.
+    subRange.layerCount = numLayers;
+    subRange.levelCount = mipLevels;
     subRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 
     // Note: Initialize to zero, or we get corruption on resolution change

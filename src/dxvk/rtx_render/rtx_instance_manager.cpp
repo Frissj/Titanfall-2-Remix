@@ -7141,7 +7141,10 @@ namespace dxvk {
         drawMaterialData.normalTexture.isValid()) {
       // A layer-blend sheet is clear except for its foam: what is behind it is most of the picture.
       const UvDistortion* const flow = UvDistortion::find(uint32_t(drawMaterialData.screenSpaceEmissiveUv1RotScaleX.x));
-      blendEnabled = flow != nullptr && flow->intensity2[1] == -1024.0f;
+      // -4096 is glass and stickers (captureLitLayer in d3d11_rtx.cpp), not water.
+      // -512 is frosted glass (captureLayerBlend there).
+      // -8192 is a glowing layer such as embers on a wall (captureGlowLayer there).
+      blendEnabled = flow != nullptr && (flow->intensity2[1] == -8192.0f || flow->intensity2[1] == -512.0f || flow->intensity2[1] == -1024.0f || flow->intensity2[1] == -4096.0f);
     }
 
     if (blendEnabled) {
@@ -10623,6 +10626,8 @@ namespace dxvk {
         currentInstance.surface.isAnimatedWater = currentInstance.testCategoryFlags(InstanceCategories::AnimatedWater);
         currentInstance.surface.isSkyCamera = currentInstance.testCategoryFlags(InstanceCategories::IgnoreAntiCulling);
         currentInstance.surface.isSludge = currentInstance.testCategoryFlags(InstanceCategories::Sludge);
+        // The game keeps the front tenth of the depth range for the gun and the hands (see ownFovCamera in d3d11_rtx.cpp).
+        currentInstance.surface.isViewModel = drawCall.maxZ < 0.99f;
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());
         currentInstance.surface.isTextureFactorBlend = drawCall.getMaterialData().isTextureFactorBlend;
         currentInstance.surface.isVertexColorBakedLighting = drawCall.getMaterialData().isVertexColorBakedLighting;

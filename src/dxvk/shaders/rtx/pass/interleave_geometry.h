@@ -287,10 +287,9 @@ namespace interleaver {
       return uint3(data, 0, 0);
     }
     case SupportedVkFormats::VK_FORMAT_R32G32_UINT:
-      // NV-DXVK: Position-uint-read hijack (see rtx_geometry_utils.cpp around
-      // line 913): when source positions are R32G32_UINT, the color0 binding is
-      // repurposed as a uint read source for position decoding. Any actual
-      // color0 data path for this draw is bogus. Return full-white BGRA8 so
+      // NV-DXVK: when source positions are R32G32_UINT, the color0 binding holds the
+      // position buffer. A colour stream in a buffer of its own is then out of reach and
+      // arrives here with this format (see dispatchInterleaveGeometry). Return full-white BGRA8 so
       // that if isVertexColorBakedLighting is (incorrectly) treated as true,
       // the surface receives full baked-light = visible geometry instead of
       // near-zero (0x00000001) black. The previous fallback `uint3(1,1,1)`
@@ -511,7 +510,7 @@ namespace interleaver {
     // data often looks like denormals when interpreted as IEEE float.
     float3 position;
     if (cb.positionFormat == SupportedVkFormats::VK_FORMAT_R32G32_UINT)
-      position = convertPositionUint(srcColor0, srcVertexIndex * cb.color0Stride + cb.color0Offset);
+      position = convertPositionUint(srcColor0, srcVertexIndex * cb.positionStride + cb.positionOffset);
     else
       position = convert(cb.positionFormat, srcPosition, srcVertexIndex * cb.positionStride + cb.positionOffset);
     // NV-DXVK [GPU per-instance bone base]: read this instance's bone base GPU-side

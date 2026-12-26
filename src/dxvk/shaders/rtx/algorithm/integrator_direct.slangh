@@ -353,7 +353,7 @@ void evalNEEPrimary(
   // No need to multiply viz attenuation, it's has already been handled in the evalSssDiffusionProfile
 
   const vec3 diffuseAttenuatedRadiance = lightSample.radiance * diffuseLobeLightThroughput;
-  const vec3 specularAttenuatedRadiance = lightSample.radiance * specularLobeLightThroughput;
+  const vec3 specularAttenuatedRadiance = lightSample.radiance * lightSample.specularScale * specularLobeLightThroughput;
   const vec3 diffuseTransmissionAttenuatedRadiance = lightSample.radiance * diffuseTransmissionLobeLightThroughput;
 
   // Accumulate SSS Radiance, we are not calculating the light throughput here because it's different for every SSS sample.

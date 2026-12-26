@@ -53,25 +53,11 @@
 #define POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT 1
 #define POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT          2
 #define POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT          3
-
-#define POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT 0
-#define POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT          1
-#define POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT          2
+#define POST_FX_GAME_PARTICLES_PRIMARY_SURFACE_FLAGS_INPUT 4
+#define POST_FX_GAME_PARTICLES_GUN_FLASH_INPUT             5
+#define POST_FX_GAME_PARTICLES_GUN_SMOKE_INPUT             6
 
 #define POST_FX_TILE_SIZE 8
-
-// Exactly the 128 bytes push constants may take.
-struct PostFxEngineFogArgs {
-  float4 k0;            // c_fogParams, see post_fx_engine_fog.comp.slang
-  float4 k1;
-  float4 k2;
-  float4 k3;
-  float4 k4;
-  // float4 throughout: C++ pads its float3.
-  float4 rayCorner;     // xyz: world space ray of the top left corner, one unit deep; w: camera height
-  float4 rayRight;      // xyz: what it gains across the picture; w: this deep or deeper is sky
-  float4 rayDown;       // xyz: and down it; w: 1 to fog the sky, 0 to fog all else
-};
 
 struct PostFxGameParticlesArgs {
   uint2 imageSize;
@@ -81,6 +67,17 @@ struct PostFxGameParticlesArgs {
   float zNear;
   float viewportMaxZ;
   uint  hasParticles;
+  // The same for the gun's camera, which has the front tenth of the depth to itself. 0 until it was seen.
+  float gunZNear;
+  float gunViewportMaxZ;
+  // The muzzle flash (GunEffectLayer): how much of it shows, how far ahead of the eye it is, and how much it is
+  // spread about its middle on the screen.
+  float  gunFlash;
+  float  gunFlashDistance;
+  float  gunFlashScale;
+  float2 gunFlashMiddle;      // on an 8-byte boundary, as both compilers would have it
+  float  gunSmokeDistance;    // the same for the gun's smoke; 0 when there is none
+  float  pad;
 };
 
 struct PostFxHeatHazeArgs {

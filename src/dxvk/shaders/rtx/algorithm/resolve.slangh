@@ -306,6 +306,52 @@ void resolveVertexFinalContinue<T : IBasePayloadState>(
   }
 }
 
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR)
+// How far apart along the ray a layer and the surface it covers can be hit. The rounding error grows with the size of
+// the coordinates. geometryResolverVertex looks for layers this far to both sides of a surface.
+float coveringLayerTolerance(vec3 origin, float hitDistance)
+{
+  return 1e-5f * (max(abs(origin.x), max(abs(origin.y), abs(origin.z))) + hitDistance);
+}
+
+// NV-DXVK: The game lays stains and stickers exactly on the surface they cover. Both hits are then at the same
+// distance, so continuing past the layer also skips the surface: white holes of sky in the floor (2026-12-25).
+// geometryResolverVertex also takes a layer that lies slightly behind the surface, so the surface can be on either side
+// of it (2026-12-26, no floor where an explosion left its mark). Restart in front of both, without the layers.
+// geometryResolverVertex puts the other layers of that surface before it, one after the other.
+void restartAtCoveredSurface<T : IBasePayloadState>(
+  Ray ray, float hitDistance, SurfaceInteraction surfaceInteraction, inout T resolveVertexState)
+{
+  if (!resolveVertexState.continueResolving ||
+      (resolveVertexState.coveringLayersPassed == 0u && (resolveVertexState.rayMask & OBJECT_MASK_ALPHA_BLEND) == 0))
+  {
+    return;
+  }
+
+  const vec3 direction = vec3(ray.direction);
+  const float cosine = max(abs(dot(direction, vec3(surfaceInteraction.geometryNormal))), 0.01f);
+  const float selfIntersectionOffset = length(rayOffsetSurfaceOriginHelper(surfaceInteraction, false) - surfaceInteraction.position);
+  const float reach = coveringLayerTolerance(ray.origin, hitDistance) + selfIntersectionOffset / cosine;
+
+  RayDesc coveredRay;
+  coveredRay.Origin = surfaceInteraction.position - direction * reach;
+  coveredRay.Direction = direction;
+  coveredRay.TMin = 0.0f;
+  coveredRay.TMax = 2.0f * reach;
+  RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> coveredQuery;
+  coveredQuery.TraceRayInline(topLevelAS, 0, uint(resolveVertexState.rayMask) & OBJECT_MASK_OPAQUE, coveredRay);
+  while (coveredQuery.Proceed()) {}
+  if (coveredQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+  {
+    resolveVertexState.origin = coveredRay.Origin;
+    resolveVertexState.segmentHitDistance = max(hitDistance - reach, 0.0f);
+    resolveVertexState.continueAlongRay = false;
+    resolveVertexState.rayMask = uint8_t(resolveVertexState.rayMask & ~OBJECT_MASK_ALPHA_BLEND);
+    resolveVertexState.coveringLayersPassed = resolveVertexState.coveringLayersPassed + 1u;
+  }
+}
+#endif
+
 // Handles updating of the resolve state after an iteration when resolving is intended to stop on a hit.
 void resolveVertexFinalHit<T : IBasePayloadState>(inout T resolveVertexState)
 {
@@ -587,6 +633,25 @@ float resolveVertex<T: IBasePayloadState>(
       return 1.0f;
     }
 
+    // A game sheet that takes no light has its whole colour in its emission, opacity included. Laying it over what
+    // is behind it is all the game does, and is exact here. The stochastic path below only keeps the albedo, which
+    // is black, and as a hit it would cost a bounce per layer.
+    if (isUnlitSheet(opaqueSurfaceMaterial))
+    {
+      emissiveRadiance +=
+        opaqueSurfaceMaterialInteractionEvalEmissiveRadiance(opaqueSurfaceMaterialInteraction) * radianceAttenuation;
+      radianceAttenuation *= 1.0f - opacity;
+
+      // Note: Must call resolve final on any return which expects resolving to continue.
+      resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR)
+      restartAtCoveredSurface(ray, rayHitInfo.hitDistance, surfaceInteraction, resolveVertexState);
+#endif
+
+      return 1.0f - opacity;
+    }
+
     // Handle opaque approximations
 
     // Note: Disable opaque approximations when the separate unordered approximations flag is enabled as
@@ -627,8 +692,18 @@ float resolveVertex<T: IBasePayloadState>(
     // Stochastic alpha blend is also handled here
     if (opacity <= cb.resolveTransparencyThreshold || handleStochasticAlphaBlend)
     {
+#ifdef RAY_TRACING_PRIMARY_RAY
+      // NV-DXVK: The blended layer only keeps the albedo, so its glow (embers on a wall) goes in here.
+      emissiveRadiance +=
+        opaqueSurfaceMaterialInteractionEvalEmissiveRadiance(opaqueSurfaceMaterialInteraction) * radianceAttenuation;
+#endif
+
       // Note: Must call resolve final on any return which expects resolving to continue.
       resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR)
+      restartAtCoveredSurface(ray, rayHitInfo.hitDistance, surfaceInteraction, resolveVertexState);
+#endif
 
       return 1.0f;
     }

@@ -429,6 +429,13 @@ namespace dxvk {
         continue;
       }
       const BlasEntry* blas = inst->isUnlinkedForGC() ? nullptr : inst->getBlas();
+      // The instance must still wear this record's geometry. The engine cuts the same map
+      // surfaces into different runs from frame to frame, and a shorter run takes the instance
+      // over. When the full run came back it was served as unchanged on the shorter geometry,
+      // and the rest of the floor was missing until something else changed.
+      if (blas != nullptr && static_cast<const void*>(blas) != rec->builtBlas) {
+        return ServeVerdict::kMoved;
+      }
       if (blas != nullptr && blas->modifiedGeometryData.pendingSrcBake) {
         return ServeVerdict::kPendingBake;
       }

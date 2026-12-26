@@ -350,12 +350,12 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
     if (emissiveTexture.isValid() && !emissiveTexture.isImageEmpty()) {
       opaqueMat.setEmissiveColorTextureDeferred(emissiveTexture);
     }
-    opaqueMat.setEmissiveColorConstantDeferred(sourceEmissiveTint);
+    // The colour constant is cut at 1 and the game's tint is not (4 and 5 on embers), so the intensity
+    // carries what is above 1. Game's c_emissiveTint=(1,1,1,_) is "use texture as-is", less is dimmed.
+    const float strength = std::max(1.0f, std::max(sourceEmissiveTint.x, std::max(sourceEmissiveTint.y, sourceEmissiveTint.z)));
+    opaqueMat.setEmissiveColorConstantDeferred(sourceEmissiveTint / strength);
     opaqueMat.setEnableEmissionDeferred(true);
-    // Tint already carries the strength via its magnitude, so leave the
-    // intensity scalar at unit. Game's c_emissiveTint=(1,1,1,_) for "use
-    // texture as-is", smaller magnitudes for dimmed effects.
-    opaqueMat.setEmissiveIntensityDeferred(1.0f);
+    opaqueMat.setEmissiveIntensityDeferred(strength);
     opaqueMat.setAlphaModulateEmissiveDeferred(sourceAlphaModulatesEmissive);
     // NV-DXVK: signal the slang shader that emissiveColorConstant carries
     // a per-draw tint that must MULTIPLY the per-pixel emissive texture
@@ -394,7 +394,7 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
   // surface shader uses the resulting OPAQUE_SURFACE_MATERIAL_FLAG_TF2_
   // SKYBOX_FOG to rebuild the game's fog-blend synthesis from cb.tf2Fog*.
   // The tag hides the surface unless that rebuild is on, so only what cannot be drawn may carry it. Lit
-  // surfaces (they have a normal map: decals, trims, water, signs) need no rebuild, the engine fog pass
+  // surfaces (they have a normal map: decals, trims, water, signs) need no rebuild, the composite pass
   // fogs them. Unlit sheets have their own formula: captureUnlitSheet in d3d11_rtx.cpp, a UvDistortion entry.
   const bool hasUvDistortion = !hasScreenSpaceEmissive && screenSpaceEmissiveMaskTexture.isValid();
   if (sourceTf2FogCapable && !hasUvDistortion && !normalTexture.isValid()) {

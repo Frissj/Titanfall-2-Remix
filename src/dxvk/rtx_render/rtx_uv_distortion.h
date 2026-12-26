@@ -31,6 +31,18 @@ namespace dxvk {
     // texture is opacityMultiplyTexture at uv2, or none. The rest is: uv3 relative to uv1 = the tint's
     // r, g, b; uv3T = distance fade scale, bias; intensity = edge fade exponent, inner; intensity2[0] = outer.
     // Inner and outer already contain c_opacity.
+    //
+    // A lit layer that glows through a moving mask (captureGlowLayer) has intensity2 = { 1 when the vertex
+    // alpha counts, -8192 }. The second texture is emissiveMultiplyTexture at uv1 + d, uv2 and uv3 are the
+    // mesh's own coordinates, where every other map is read, and the detail slot has opacityMultiplyTexture.
+    //
+    // A glow sheet (drawsGlowSheet) flows like a liquid, without a mark: it is the one kind with an
+    // emissive texture and no normal map. opacityMultiplyTexture is in the detail slot and
+    // emissiveMultiplyTexture in the metallic one, both at uv1 + d.
+
+    // A fire card (readFireCards) is one of the game's particles, traced for its light only. intensity2 =
+    // { 1 when additive, -16384 }, uv3 = the brightness as for an unlit sheet, and the second texture is
+    // ColorRamp or none.
 
     // Entry number of these parameters, 0 when the table is full or uv1 has no area.
     static uint32_t add(const UvDistortion& params, bool& isNew);

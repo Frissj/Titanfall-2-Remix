@@ -583,6 +583,13 @@ struct Surface
     set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 26) : packedFlagUnset(data13.z, 1 << 26); }
   }
 
+  // Blended surface whose back face the game never draws. Set in AccelManager when surfaces are uploaded.
+  property bool skipsBackFace
+  {
+    get { return packedFlagGet(data13.z, 1 << 28); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 28) : packedFlagUnset(data13.z, 1 << 28); }
+  }
+
   property bool isEye
   {
     get { return packedFlagGet(data13.z, 1 << 14); }

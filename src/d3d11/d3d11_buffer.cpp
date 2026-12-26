@@ -243,6 +243,13 @@ namespace dxvk {
       info.access |= VK_ACCESS_INDEX_READ_BIT;
     }
     
+    // Remix's compute shaders read the meshes from these buffers, so uploads must wait for them too.
+    if (pDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) {
+      info.usage  |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+      info.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      info.access |= VK_ACCESS_SHADER_READ_BIT;
+    }
+
     if (pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) {
       info.usage  |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
       info.stages |= m_parent->GetEnabledShaderStages();

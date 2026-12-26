@@ -461,6 +461,12 @@ struct PathState : IBasePayloadState
       set { }
   }
 
+  property uint coveringLayersPassed
+  {
+      get { return 0u; }
+      set { }
+  }
+
   // Indirect rays continue from the offset ray origin
   property bool continueAlongRay
   {

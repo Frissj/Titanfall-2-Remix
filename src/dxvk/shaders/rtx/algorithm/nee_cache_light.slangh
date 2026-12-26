@@ -194,6 +194,7 @@ struct NEECacheUtils
     const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
 
     LightSample lightSample = {};
+    lightSample.specularScale = 1.0f;
     lightSample.position = surfaceInteraction.position;
     lightSample.normal = surfaceInteraction.geometryNormal;
     float lightPdf = trianglePdf;

@@ -75,6 +75,7 @@
 #include "../util/util_global_time.h"
 #include "../util/util_struct_hash.h"
 #include "rtx_uv_distortion.h"
+#include "rtx_geometry_source.h"
 
 #include "rtx/pass/particles/particle_system_common.h"
 
@@ -1255,6 +1256,7 @@ namespace dxvk {
     }
     // NV-DXVK [perf, GPU index stash]: drop cached free buffers while the
     // device is still alive — DxvkBuffer holds a raw DxvkDevice*.
+    geometrysource::release();
     if (m_indexStashPool) {
       m_indexStashPool->shutdown();
     }
@@ -5076,7 +5078,7 @@ namespace dxvk {
     }
   }
 
-  RtInstance* SceneManager::processDrawCallState(const Rc<DxvkContext>& ctx, const DrawCallState& drawCallState, MaterialData& renderMaterialData, ReplacementInstance* replacementInstance, RtInstance* existingInstance, const RtxParticleSystemDesc* pParticleSystemDesc) {
+  RtInstance* SceneManager::processDrawCallState(const Rc<DxvkContext>& ctx, const DrawCallState& drawCallState, MaterialData& renderMaterialData,ReplacementInstance* replacementInstance, RtInstance* existingInstance, const RtxParticleSystemDesc* pParticleSystemDesc) {
     ScopedCpuProfileZone();
 
     // NV-DXVK [MeshTrace] funnel stage 2: survived submitDrawState's filters.
@@ -8459,6 +8461,9 @@ namespace dxvk {
       std::optional<LightData> lightData = LightData::tryCreate(light);
       if (lightData.has_value()) {
         converted.rtLight = lightData->toRtLight();
+        // The game hands over all its own lamps every frame, and they flicker and dim on purpose. Any other
+        // light is put to sleep once it has stood still for a while, and then keeps its brightness for good.
+        converted.rtLight->isDynamic = light.Fade.mode != 0u;
         converted.pReplacements = m_pReplacer->getReplacementsForLight(converted.rtLight->getInitialHash());
       }
       if (converted.pReplacements) {

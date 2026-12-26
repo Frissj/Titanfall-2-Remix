@@ -38,6 +38,7 @@
 
 #include "dxvk_device.h"
 #include "dxvk_context.h"
+#include "rtx_render/rtx_geometry_source.h"
 #include "dxvk_bone_diag.h"
 #include "rtx_render/rtx_cb_types.h"
 #include "rtx_render/rtx_spec_constants.h"
@@ -1287,6 +1288,11 @@ namespace dxvk {
           " sharedRot=", (sharedRot ? 1 : 0),
           " captured=", (captured ? 1 : 0)));
       }
+    }
+
+    if (geometrysource::isProtected(dstBuffer)) {
+      this->spillRenderPass(true);
+      geometrysource::saveBeforeWrite(this, dstBuffer, dstOffset, numBytes);
     }
 
     // When overwriting small buffers, we can allocate a new slice in order to
@@ -3071,12 +3077,17 @@ namespace dxvk {
       }
     }
 
+    if (geometrysource::isProtected(buffer)) {
+      this->spillRenderPass(true);
+      geometrysource::saveBeforeWrite(this, buffer, offset, size);
+    }
+
     bool replaceBuffer = this->tryInvalidateDeviceLocalBuffer(buffer, size);
     auto bufferSlice = buffer->getSliceHandle(offset, size);
 
     if (!replaceBuffer) {
       this->spillRenderPass(true);
-    
+
       if (m_execBarriers.isBufferDirty(bufferSlice, DxvkAccess::Write))
         m_execBarriers.recordCommands(m_cmd);
     }

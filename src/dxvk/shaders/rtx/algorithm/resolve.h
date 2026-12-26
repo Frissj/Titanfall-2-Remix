@@ -80,6 +80,8 @@ interface IBasePayloadState
   property float waterSurfaceDistance { get; set; }
   // Whether the next water hit skips the silhouette test.
   property bool skipWaterSilhouette { get; set; }
+  // How many blended layers lying exactly on the next surface are already resolved, 0 to 3 (primary G-buffer pass only).
+  property uint coveringLayersPassed { get; set; }
   // Whether to continue along the same ray past the previous hit
   property bool continueAlongRay { get; set; }
 

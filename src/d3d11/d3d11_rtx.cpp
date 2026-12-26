@@ -1379,6 +1379,7 @@ namespace dxvk { namespace tf2 {
 #include "../dxvk/rtx_render/rtx_engine_fog.h"
 #include "../dxvk/rtx_render/rtx_engine_bloom.h"
 #include "../dxvk/rtx_render/rtx_uv_distortion.h"
+#include "../dxvk/rtx_render/rtx_geometry_source.h"
 #include "../dxvk/rtx_render/rtx_matrix_helpers.h"
 
 #include <cstring>
@@ -17670,10 +17671,64 @@ namespace dxvk {
     return false;
   }
 
+  // The game draws the gun, the hands and the gun's screen from the player's own camera but with a
+  // field of view of their own, in the front tenth of the depth range. Where such a draw's shader
+  // finds c_cameraOrigin and, right behind it, c_cameraRelativeToClip; nothing for other draws.
+  // The pass at or below ViewModel::maxZThreshold is placed by the view model code instead.
+  static std::optional<D3D11CommonShader::CBFieldLoc> ownFovCamera(const D3D11VertexShader* vs, float maxDepth) {
+    if (vs == nullptr || maxDepth >= 0.99f || maxDepth <= RtxOptions::ViewModel::maxZThreshold())
+      return std::nullopt;
+    const auto origin = vs->GetCommonShader()->FindCBField("CBufCommonPerCamera", "c_cameraOrigin");
+    const auto clip = vs->GetCommonShader()->FindCBField("CBufCommonPerCamera", "c_cameraRelativeToClip");
+    if (!origin || !clip || origin->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+        || clip->slot != origin->slot || clip->offset != origin->offset + 12)
+      return std::nullopt;
+    return origin;
+  }
+
+  // Widens such a draw across the view, about its own camera, by as much as its field of view is
+  // narrower than the main one. Seen through the main camera it then covers the pixels it does in the game.
+  // ponytail: the main field of view is last frame's, so a zoom is one frame late.
+  static void applyOwnFov(DrawCallTransforms& transforms, const float* camera, const Matrix4d& mainProjection) {
+    if (camera == nullptr)
+      return;
+    const Vector3d origin(camera[0], camera[1], camera[2]);
+    Matrix4d widen;
+    for (int axis = 0; axis < 2; ++axis) {   // the matrix's first two rows: right and up, times the zoom
+      const float* row = camera + 3 + 4 * axis;
+      const Vector3d direction(row[0], row[1], row[2]);
+      const double zoom = length(direction);
+      const double main = std::abs(double(mainProjection[axis][axis]));
+      const double ratio = zoom / main;
+      if (!std::isfinite(ratio) || ratio < 0.1 || ratio > 10.0)
+        return;
+      for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r)
+          widen[c][r] += (ratio - 1.0) * direction[c] * direction[r] / (zoom * zoom);
+    }
+    for (int r = 0; r < 3; ++r)
+      widen[3][r] = origin[r] - (widen[0][r] * origin[0] + widen[1][r] * origin[1] + widen[2][r] * origin[2]);
+    transforms.objectToWorld = Matrix4(widen * Matrix4d(transforms.objectToWorld));
+    transforms.objectToView = transforms.worldToView * transforms.objectToWorld;
+  }
+
+  // Whether a camera is the 3D skybox's own (same 4 units as deriveSubViewFlags).
+  static bool isSkyCamera(const float origin[3]) {
+    float distSq = 0.0f;
+    for (int i = 0; i < 3; ++i)
+      distSq += (origin[i] - g_engineSkyCamOrigin[i]) * (origin[i] - g_engineSkyCamOrigin[i]);
+    return g_engineSkyCamOriginValid != 0u && distSq < 4.0f * 4.0f;
+  }
+
   // Whether this draw is the 3D skybox's dome, by the verdict the classifier
-  // reached for its vertex shader.
-  static bool isSkyDome(XXH64_hash_t vsHash) {
+  // reached for its vertex shader. The main camera draws with the same shaders, so
+  // the draw's camera must be the skybox's own.
+  static bool psPerCameraFloats(const D3D11ContextState& st, const char* field, float* v, size_t count);
+  static bool isSkyDome(const D3D11ContextState& st, XXH64_hash_t vsHash) {
     if ((g_vanishDiagCapturedA3 & 0x10u) == 0u)
+      return false;
+    float origin[3];
+    if (g_engineSkyCamOriginValid != 0u && st.ps.shader != nullptr && psPerCameraFloats(st, "c_cameraOrigin", origin, 3) && !isSkyCamera(origin))
       return false;
     std::lock_guard<std::mutex> lock(g_subViewSkyboxByVsMu);
     const auto it = g_subViewSkyboxByVs.find(vsHash);
@@ -17737,8 +17792,10 @@ namespace dxvk {
       const auto& skyShader = skyVs->GetCommonShader()->GetShader();
       const XXH64_hash_t vsHash = skyShader != nullptr ? XXH64_hash_t(skyShader->getHash()) : 0;
       const bool sky = RtxOptions::tagTF2SkyShaders() && !RtxOptions::disableSkyTagging() && paintsSky(m_context->m_state, skyVs->GetCommonShader());
-      isSkyDome(vsHash) ? captureSkyFog(m_context->m_state) : void();
-      if ((sky || isSkyDome(vsHash)) && !lookupHash(RtxOptions::hideVertexShaders(), vsHash)) {
+      const bool dome = isSkyDome(m_context->m_state, vsHash);
+      if (dome)
+        captureSkyFog(m_context->m_state);
+      if ((sky || dome) && !lookupHash(RtxOptions::hideVertexShaders(), vsHash)) {
         DrawCallState skyDraw;
         skyDraw.cameraType = sky ? CameraType::Sky : CameraType::Unknown;
         skyDraw.usesVertexShader = true;
@@ -40856,7 +40913,9 @@ namespace dxvk {
   // Returns the factor as packed ARGB; opaque white = no tint.
   template<typename Snap>
   static uint32_t engineAlbedoTint(const Snap& snap, const D3D11CommonShader* psc, bool hasEmissive) {
-    if (psc == nullptr || hasEmissive || psc->FindResourceSlot("g_modelInst") == UINT32_MAX) return 0xFFFFFFFFu;
+    // World shaders do the same (PS 53a4b67a). Those with no normal map are unlit and carry their tint elsewhere.
+    if (psc == nullptr || hasEmissive || (psc->FindResourceSlot("g_modelInst") == UINT32_MAX
+        && psc->FindResourceSlot("normalTexture") == UINT32_MAX)) return 0xFFFFFFFFu;
     const auto loc = psc->FindCBField("CBufUberStatic", "c_albedoTint");
     if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return 0xFFFFFFFFu;
     const uint8_t* base = snap.cbBase(loc->slot);
@@ -40908,13 +40967,23 @@ namespace dxvk {
     UvDistortion d = {};
     d.uv1X[0] = d.uv1Y[1] = d.uv2X[0] = d.uv2Y[1] = d.uv3X[0] = d.uv3Y[1] = 1.0f;
     std::memcpy(&d.intensity2[0], base + at, sizeof(float));
-    d.intensity2[1] = -1024.0f;
+    // Frosted glass (PS 53a4b67a, e7c4234a, 32cc66ae) blends to a second albedo and has an opacity mask.
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* v = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return v != nullptr && v->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? v->GetImageView() : Rc<DxvkImageView>();
+    };
+    const Rc<DxvkImageView> mask = view("opacityMultiplyTexture");
+    const Rc<DxvkImageView> albedo2 = view("albedo2Texture");
+    const bool twoLayers = mask != nullptr && albedo2 != nullptr;
+    d.intensity2[1] = twoLayers ? -512.0f : -1024.0f;
     bool isNew;
     const uint32_t id = UvDistortion::add(d, isNew);
     if (id == 0) return;
     entry = Vector2(float(id), 0.0f);
-    distortion = distortion2 = TextureRef(srv->GetImageView());
-    detail = TextureRef();
+    distortion2 = TextureRef(srv->GetImageView());
+    distortion = twoLayers ? TextureRef(mask) : distortion2;
+    detail = twoLayers ? TextureRef(albedo2) : TextureRef();   // ponytail: its own detailTexture has no slot left
   }
 
   // The game's unlit blended sheets (clouds, mist, waterfalls, haze; PS 102b2a1d, 8bcd6129): no normal
@@ -40923,19 +40992,23 @@ namespace dxvk {
   //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity
   //           * saturate(distance * DistanceFadeScale + Bias) * max(0, lerp(Inner, Outer, (1-|N.V|)^Exponent))
   // Goes in as a UvDistortion entry marked -2048; rtx_uv_distortion.h says what is where.
+  static bool drawsUnlitSheet(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (blend == nullptr || psc->FindResourceSlot("normalTexture") != UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_albedoTint")) return false;
+    // Some take their coordinates as they come (PS 785e832d). Those look like the game's screen
+    // and panel UI, which is the one kind that is never fogged.
+    if (!psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX") && !psc->ReadsCBField("CBufUberStatic", "c_fogColorFactor")) return false;
+    D3D11_BLEND_DESC1 state = {};
+    blend->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    return rt.BlendEnable && rt.SrcBlend == D3D11_BLEND_ONE && rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA;
+  }
+
   template<typename Snap>
   static void captureUnlitSheet(const Snap& snap, const D3D11CommonShader* psc,
                                 Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
-    if (snap.omCbState == nullptr || psc->FindResourceSlot("normalTexture") != UINT32_MAX
-        || !psc->ReadsCBField("CBufUberStatic", "c_albedoTint")) return;
-    // Some take their coordinates as they come (PS 785e832d). Those look like the game's screen
-    // and panel UI, which is the one kind that is never fogged.
+    if (!drawsUnlitSheet(psc, snap.omCbState.ptr())) return;
     const bool scrolls = psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX");
-    if (!scrolls && !psc->ReadsCBField("CBufUberStatic", "c_fogColorFactor")) return;
-    D3D11_BLEND_DESC1 state = {};
-    snap.omCbState->GetDesc1(&state);
-    const auto& rt = state.RenderTarget[0];
-    if (!rt.BlendEnable || rt.SrcBlend != D3D11_BLEND_ONE || rt.DestBlend != D3D11_BLEND_INV_SRC_ALPHA) return;
     const auto view = [&](const char* name) {
       const uint32_t s = psc->FindResourceSlot(name);
       auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
@@ -40961,7 +41034,19 @@ namespace dxvk {
     get("c_uv1Translate", d.uv1T, 2);
     get("c_albedoTint", tint, 3);
     get("c_opacity", &opacity, 1);
-    if (get("c_alphaDistanceFadeScale", &scale, 1)) get("c_alphaDistanceFadeBias", &bias, 1);
+    if (get("c_alphaDistanceFadeScale", &scale, 1)) {
+      get("c_alphaDistanceFadeBias", &bias, 1);
+      // The 3D skybox's distances are in its own small units; Remix draws it at full size.
+      const auto loc = psc->FindCBField("CBufCommonPerCamera", "c_cameraOrigin");
+      const uint8_t* base = loc && loc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ? snap.cbBase(loc->slot) : nullptr;
+      const size_t at = base != nullptr ? size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset : 0;
+      float origin[3];
+      if (base != nullptr && at + sizeof(origin) <= snap.cbByteWidth(loc->slot)) {
+        std::memcpy(origin, base + at, sizeof(origin));
+        if (isSkyCamera(origin))
+          scale /= std::max(RtxOptions::skyReprojectScale(), 1e-3f);
+      }
+    }
     if (get("c_alphaEdgeFadeExponent", &exponent, 1)) { get("c_alphaEdgeFadeInner", &inner, 1); get("c_alphaEdgeFadeOuter", &outer, 1); }
     // The mask has coordinates of its own in some of them, and shares the albedo's in the rest.
     if (!get("c_uv2RotScaleX", d.uv2X, 2) || !get("c_uv2RotScaleY", d.uv2Y, 2) || !get("c_uv2Translate", d.uv2T, 2)) {
@@ -40991,12 +41076,221 @@ namespace dxvk {
         " distance=", scale, ",", bias, " edge=", exponent, ",", inner, ",", outer));
   }
 
+  // The game's lit see-through surfaces: glass, stickers, stains (PS 73ebeb99, 4d68c89d, 280245a4). The
+  // shader multiplies its finished lit colour by the opacity itself, then blends ONE + INV_SRC_ALPHA or ONE + ONE:
+  //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity * c_modelInst.diffuseModulation.a
+  // The last two go in the texture factor, the mask and the vertex alpha in a UvDistortion entry
+  // marked -4096 that has no flow: intensity2[0] = 1 when the vertex alpha counts.
+  static bool drawsLitLayer(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (psc == nullptr || blend == nullptr
+        || psc->FindResourceSlot("normalTexture") == UINT32_MAX
+        // With a glow mask only that mask flows: see captureGlowLayer.
+        || (psc->FindResourceSlot("uvDistortionTexture") != UINT32_MAX && psc->FindResourceSlot("emissiveMultiplyTexture") == UINT32_MAX)
+        || psc->FindResourceSlot("layerBlendTexture") != UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_opacity")) return false;
+    D3D11_BLEND_DESC1 state = {};
+    blend->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    // Additive ones with fades are engineAdditiveFade's.
+    const bool fades = psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale")
+                    || psc->ReadsCBField("CBufUberStatic", "c_alphaEdgeFadeExponent");
+    return rt.BlendEnable && rt.BlendOp == D3D11_BLEND_OP_ADD && rt.SrcBlend == D3D11_BLEND_ONE
+        && (rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || (rt.DestBlend == D3D11_BLEND_ONE && !fades));
+  }
+
+  // c_opacity * diffuseModulation.a of a lit layer, 0..255.
+  template<typename Snap>
+  static uint32_t litLayerOpacity(const Snap& snap, const D3D11CommonShader* psc) {
+    // Offset of the alpha in the engine's ModelInstance: two 3x4 matrices, then diffuseModulation.
+    static constexpr size_t kModulationAlpha = 96 + 3 * sizeof(float);
+    const auto get = [&](const char* cb, const char* field, size_t extra) {
+      const auto loc = psc->FindCBField(cb, field);
+      if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return 1.0f;
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset + extra;
+      float v = 1.0f;
+      if (base == nullptr || at + sizeof(v) > snap.cbByteWidth(loc->slot)) return 1.0f;
+      std::memcpy(&v, base + at, sizeof(v));
+      return std::isfinite(v) ? v : 1.0f;
+    };
+    const float opacity = get("CBufUberStatic", "c_opacity", 0) * get("CBufModelInstance", "c_modelInst", kModulationAlpha);
+    return uint32_t(std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
+  }
+
+  template<typename Snap>
+  static bool applyLitLayerOpacity(const Snap& snap, const D3D11CommonShader* psc, uint32_t& tFactor,
+                                   RtTextureArgSource& alphaArg2, DxvkRtTextureOperation& alphaOp, bool& premultiplied) {
+    if (!drawsLitLayer(psc, snap.omCbState.ptr())) return false;
+    tFactor       = (tFactor & 0x00FFFFFFu) | (litLayerOpacity(snap, psc) << 24);
+    alphaArg2     = RtTextureArgSource::TFactor;
+    alphaOp       = DxvkRtTextureOperation::Modulate;
+    premultiplied = false;   // the shader multiplies, not the texture
+    return true;
+  }
+
+  // Remix makes ONE + ONE a light source, but a lit layer only reflects light. ponytail: as an
+  // ordinary layer it also dims what is behind it by its opacity, which the game's does not.
+  static void blendLitLayer(DxvkBlendMode& mode) {
+    if (mode.colorDstFactor != VK_BLEND_FACTOR_ONE) return;
+    mode.colorDstFactor = mode.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    mode.alphaSrcFactor = VK_BLEND_FACTOR_ONE;
+    mode.alphaBlendOp   = VK_BLEND_OP_ADD;
+  }
+
+  template<typename Snap>
+  static void captureLitLayer(const Snap& snap, const D3D11CommonShader* psc,
+                              Vector2& entry, TextureRef& distortion, TextureRef& distortion2) {
+    if (!drawsLitLayer(psc, snap.omCbState.ptr())) return;
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    const Rc<DxvkImageView> albedo = view("albedoTexture");
+    const Rc<DxvkImageView> mask = view("opacityMultiplyTexture");
+    // The pixel shaders only declare the colour when they use it.
+    const bool vertexAlpha = psc->GetInputSemanticComponentType("COLOR", 0) != D3D11CommonShader::InputCompType_Unknown;
+    if (albedo == nullptr || (mask == nullptr && !vertexAlpha)) return;
+    // ponytail: the mask is read at the albedo's own coordinates, as in every lit shader seen.
+    UvDistortion d = {};
+    d.uv1X[0] = d.uv1Y[1] = d.uv2X[0] = d.uv2Y[1] = d.uv3X[0] = d.uv3Y[1] = 1.0f;
+    d.intensity2[0] = vertexAlpha ? 1.0f : 0.0f;
+    d.intensity2[1] = -4096.0f;
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = TextureRef(albedo);
+    distortion2 = mask != nullptr ? TextureRef(mask) : TextureRef();
+  }
+
+  // A lit layer that glows through a moving mask: embers on burning walls (PS 1eadad2b, 11ce7b40, 19aa29e9).
+  //   glow = emissiveTexture * c_emissiveTint * emissiveMultiplyTexture(uv1 + d), d from uvDistortionTexture
+  // Every other map, d's own included, is read at the mesh's coordinates.
+  static bool drawsGlowLayer(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    return psc != nullptr && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX
+        && psc->FindResourceSlot("emissiveMultiplyTexture") != UINT32_MAX
+        && psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX")
+        && drawsLitLayer(psc, blend);
+  }
+
+  // An unlit flowing sheet that glows: flames as a mesh (PS 3c63b442). With every map at uv1 + d it writes
+  //   opacity = albedo.a * opacityMultiplyTexture * vertexAlpha * c_opacity * diffuseModulation.a
+  //   (limit(albedo * c_albedoTint * vertexColour * diffuseModulation)
+  //     + emissiveTexture * emissiveMultiplyTexture * c_emissiveTint * diffuseModulation) * opacity
+  static bool drawsGlowSheet(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (psc == nullptr || blend == nullptr
+        || psc->FindResourceSlot("uvDistortionTexture") == UINT32_MAX
+        || psc->FindResourceSlot("normalTexture") != UINT32_MAX
+        || psc->FindResourceSlot("emissiveTexture") == UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_uvDistortionIntensity")
+        // Those with fades are engineAdditiveFade's.
+        || psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale")
+        || psc->ReadsCBField("CBufUberStatic", "c_alphaEdgeFadeExponent")) return false;
+    D3D11_BLEND_DESC1 state = {};
+    blend->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    return rt.BlendEnable && rt.BlendOp == D3D11_BLEND_OP_ADD && rt.SrcBlend == D3D11_BLEND_ONE
+        && (rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || rt.DestBlend == D3D11_BLEND_ONE);
+  }
+
+  // c_modelInst.diffuseModulation.rgb: the colour the game gives this one instance.
+  template<typename Snap>
+  static Vector3 instanceColor(const Snap& snap, const D3D11CommonShader* psc) {
+    Vector3 color(1.0f);
+    const auto loc = psc->FindCBField("CBufModelInstance", "c_modelInst");
+    if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return color;
+    const uint8_t* base = snap.cbBase(loc->slot);
+    const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset + 96;   // two 3x4 matrices before it
+    if (base == nullptr || at + sizeof(color) > snap.cbByteWidth(loc->slot)) return color;
+    std::memcpy(&color, base + at, sizeof(color));
+    return color;
+  }
+
+  // The texture factor of a glow sheet: rgb = c_albedoTint * instance colour, a = c_opacity * instance alpha.
+  template<typename Snap>
+  static uint32_t glowSheetFactor(const Snap& snap, const D3D11CommonShader* psc) {
+    Vector3 tint(1.0f);
+    const auto loc = psc->FindCBField("CBufUberStatic", "c_albedoTint");
+    if (loc && loc->used && loc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base != nullptr && at + sizeof(tint) <= snap.cbByteWidth(loc->slot))
+        std::memcpy(&tint, base + at, sizeof(tint));
+    }
+    const Vector3 color = instanceColor(snap, psc);
+    // ponytail: 8 bits, so a tint above 1 is cut there; the glow's own tint is a float and is not.
+    const auto pack = [](float v) { return uint32_t(std::lround(std::clamp(std::isfinite(v) ? v : 1.0f, 0.0f, 1.0f) * 255.0f)); };
+    return (litLayerOpacity(snap, psc) << 24) | (pack(tint.x * color.x) << 16) | (pack(tint.y * color.y) << 8) | pack(tint.z * color.z);
+  }
+
+  // The material shader reads a glow sheet's factor itself, so the texture stage must not.
+  template<typename Snap>
+  static void applyGlowSheet(const Snap& snap, const D3D11CommonShader* psc, uint32_t& tFactor,
+                             RtTextureArgSource& colorArg2, RtTextureArgSource& alphaArg2) {
+    if (!drawsGlowSheet(psc, snap.omCbState.ptr())) return;
+    tFactor = glowSheetFactor(snap, psc);
+    colorArg2 = alphaArg2 = RtTextureArgSource::None;
+  }
+
+  // Goes in as a UvDistortion entry marked -8192; rtx_uv_distortion.h says what is where.
+  template<typename Snap>
+  static void captureGlowLayer(const Snap& snap, const D3D11CommonShader* psc,
+                               Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? snap.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    const auto get = [&](const char* field, float* dst) {
+      const auto loc = psc->FindCBField("CBufUberStatic", field);
+      if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base == nullptr || at + 2 * sizeof(float) > snap.cbByteWidth(loc->slot)) return false;
+      std::memcpy(dst, base + at, 2 * sizeof(float));
+      return true;
+    };
+    const Rc<DxvkImageView> glowMask = view("emissiveMultiplyTexture");
+    const Rc<DxvkImageView> flow = view("uvDistortionTexture");
+    const Rc<DxvkImageView> opacityMask = view("opacityMultiplyTexture");
+    UvDistortion d = {};
+    d.uv2X[0] = d.uv2Y[1] = d.uv3X[0] = d.uv3Y[1] = 1.0f;
+    if (glowMask == nullptr || !get("c_uv1RotScaleX", d.uv1X) || !get("c_uv1RotScaleY", d.uv1Y)) return;
+    get("c_uv1Translate", d.uv1T);
+    if (flow != nullptr) get("c_uvDistortionIntensity", d.intensity);
+    float now = 0.0f;
+    const auto time = psc->FindCBField("CBufCommonPerCamera", "c_gameTime");
+    const uint8_t* camera = time && time->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ? snap.cbBase(time->slot) : nullptr;
+    const size_t timeAt = camera != nullptr ? size_t(snap.ps.constantBuffers[time->slot].constantOffset) * 16 + time->offset : 0;
+    if (snap.sceneManager != nullptr && camera != nullptr && timeAt + sizeof(now) <= snap.cbByteWidth(time->slot)) {
+      std::memcpy(&now, camera + timeAt, sizeof(now));
+      snap.sceneManager->setEngineGameTime(now);
+    }
+    // The pixel shaders only declare the colour when they use it.
+    d.intensity2[0] = psc->GetInputSemanticComponentType("COLOR", 0) != D3D11CommonShader::InputCompType_Unknown ? 1.0f : 0.0f;
+    d.intensity2[1] = -8192.0f;
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0) return;
+    entry = Vector2(float(id), 0.0f);
+    distortion = TextureRef(flow != nullptr ? flow : glowMask);   // without a flow its strength is 0
+    distortion2 = TextureRef(glowMask);
+    detail = opacityMask != nullptr ? TextureRef(opacityMask) : TextureRef();   // ponytail: its own detailTexture has no slot left
+  }
+
   // The game's flowing liquids: see rtx_uv_distortion.h for what the shader does.
   template<typename Snap>
   static void captureUvDistortion(const Snap& snap, const D3D11CommonShader* psc,
-                                  Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+                                  Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail, TextureRef& metallic) {
     if (psc == nullptr) return;
+    if (drawsGlowLayer(psc, snap.omCbState.ptr())) {
+      captureGlowLayer(snap, psc, entry, distortion, distortion2, detail);
+      return;
+    }
+    const bool glowSheet = drawsGlowSheet(psc, snap.omCbState.ptr());
     if (!psc->ReadsCBField("CBufUberStatic", "c_uvDistortionIntensity")) {
+      captureLitLayer(snap, psc, entry, distortion, distortion2);
       captureLayerBlend(snap, psc, entry, distortion, distortion2, detail);
       psc->FindResourceSlot("layerBlendTexture") == UINT32_MAX ? captureUnlitSheet(snap, psc, entry, distortion, distortion2, detail) : void();
       return;
@@ -41031,6 +41325,11 @@ namespace dxvk {
     const Rc<DxvkImageView> texture = view(slot);
     Rc<DxvkImageView> texture2 = view(slot2);
     if (texture == nullptr || !read(first->slot, first->offset, &d, sizeof(d))) return;
+    // Without a third set of coordinates the distortions are read at uv2 and uv1.
+    if (glowSheet && !psc->ReadsCBField("CBufUberStatic", "c_uv3RotScaleX")) {
+      std::memcpy(d.uv3X, d.uv2X, sizeof(d.uv2X) * 3);
+      std::memcpy(d.uv2X, d.uv1X, sizeof(d.uv1X) * 3);
+    }
     // Blended only: an unblended shader mixes two sets of maps with it, which is something else.
     const auto ramp = psc->FindCBField("CBufUberStatic", "c_layerBlendRamp");
     D3D11_BLEND_DESC1 state = {};
@@ -41052,6 +41351,13 @@ namespace dxvk {
     // must never hold a colour overlay. ponytail: none of the game's flowing shaders seen has one.
     const Rc<DxvkImageView> ripples = view(psc->FindResourceSlot("detailNormalTexture"));
     detail = ripples != nullptr ? TextureRef(ripples) : TextureRef();
+    if (glowSheet) {
+      // Its two masks take slots that nothing unlit uses.
+      const Rc<DxvkImageView> opacityMask = view(psc->FindResourceSlot("opacityMultiplyTexture"));
+      const Rc<DxvkImageView> glowMask = view(psc->FindResourceSlot("emissiveMultiplyTexture"));
+      detail = opacityMask != nullptr ? TextureRef(opacityMask) : TextureRef();
+      metallic = glowMask != nullptr ? TextureRef(glowMask) : TextureRef();
+    }
     if (isNew)
       Logger::info(str::format("[UvDistortion] #", id,
         " uv1=(", d.uv1X[0], ",", d.uv1X[1], " ", d.uv1Y[0], ",", d.uv1Y[1], ") t=(", d.uv1T[0], ",", d.uv1T[1], ")",
@@ -41061,12 +41367,15 @@ namespace dxvk {
         " tex2=", texture2 != nullptr ? 1 : 0, " time=", now));
   }
 
-  // The shader of a captureLayerBlend surface. Those lie flat on a solid one and the game draws them
-  // over it, so they go in as decals: as plain geometry a ray hits either at random.
+  // The shader of a captureLayerBlend surface that glows. As an ordinary see-through layer it would lose
+  // its light, which only the decal pass keeps. One that does not glow must not be a decal: that pass
+  // paints it on whatever is behind it, however far (2026-12-25, frosted glass over a whole room).
+  // ponytail: glowing glass away from a wall would still be painted on what is behind it.
   static bool isLayerBlendTrim(const D3D11PixelShader* ps) {
     const D3D11CommonShader* psc = ps != nullptr ? const_cast<D3D11PixelShader*>(ps)->GetCommonShader() : nullptr;
     return psc != nullptr && psc->FindResourceSlot("layerBlendTexture") != UINT32_MAX
         && psc->FindResourceSlot("uvDistortionTexture") == UINT32_MAX
+        && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX
         && psc->ReadsCBField("CBufUberStatic", "c_layerBlendRamp");
   }
 
@@ -42200,7 +42509,7 @@ namespace dxvk {
     const bool rdefHit = classifyFromRdef();
     dropNonAlbedoTextures(mat.cloudMaskTexture, mat.ambientOcclusionTexture, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr);
     captureUvDistortion(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
-      mat.screenSpaceEmissiveUv1RotScaleX, mat.screenSpaceEmissiveMaskTexture, mat.cloudMaskTexture, mat.detailTexture);
+      mat.screenSpaceEmissiveUv1RotScaleX, mat.screenSpaceEmissiveMaskTexture, mat.cloudMaskTexture, mat.detailTexture, mat.metallicTexture);
     markFm(s_perfFmRdefAcc, s_perfFmRdefMax);
     // markFm set tFm to "now" again; this is the post-resolve stamp.
     const auto tFmSplitResolve1 = tFm;
@@ -42296,7 +42605,8 @@ namespace dxvk {
               if (base != nullptr && cbBaseOff + tintLoc->offset + 12 <= bufLen) {
                 float tint[3] = { 0.f, 0.f, 0.f };
                 std::memcpy(tint, base + cbBaseOff + tintLoc->offset, 12);
-                mat.sourceEmissiveTint = Vector3(tint[0], tint[1], tint[2]);
+                mat.sourceEmissiveTint = Vector3(tint[0], tint[1], tint[2])
+                  * (drawsGlowSheet(cs, snap.omCbState.ptr()) ? instanceColor(snap, cs) : Vector3(1.0f));
                 // Used flag plus non-zero magnitude â†’ material is genuinely
                 // emissive. A `used=1, tint=(0,0,0)` material is one whose
                 // PS reads the field but is currently configured dark (e.g.
@@ -42851,6 +43161,8 @@ namespace dxvk {
               && rsxLoc.has_value() && rsyLoc.has_value() && trLoc.has_value()
               && rsxUsed && rsyUsed && trUsed
               && rcpRtSizeUsed
+              // These read it for the antialiasing's motion only; their glow is on the mesh.
+              && !drawsGlowLayer(cs, snap.omCbState.ptr()) && !drawsGlowSheet(cs, snap.omCbState.ptr())
               && rsxLoc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
 
             if (patternMatch) {
@@ -43656,6 +43968,10 @@ namespace dxvk {
     mat.textureColorArg2Source  = additiveFade != 0 ? RtTextureArgSource::None : mat.textureColorArg2Source;
     mat.tFactor                 = additiveFade != 0 ? uint32_t(additiveFade)
                                 : withWaterOpacity(mat.tFactor, snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr);
+    const bool litLayer = additiveFade == 0 && ps.shader != nullptr && applyLitLayerOpacity(snap, ps.shader->GetCommonShader(),
+      mat.tFactor, mat.textureAlphaArg2Source, mat.textureAlphaOperation, mat.sourceAlbedoIsPremultiplied);
+    applyGlowSheet(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
+      mat.tFactor, mat.textureColorArg2Source, mat.textureAlphaArg2Source);
     mat.diffuseColorSource      = RtTextureArgSource::None;
     mat.specularColorSource     = RtTextureArgSource::None;
 
@@ -43674,6 +43990,8 @@ namespace dxvk {
       mat.blendMode.alphaDstFactor = mapD3D11Blend(bsig.destBlendAlpha, true);
       mat.blendMode.alphaBlendOp   = mapD3D11BlendOp(bsig.blendOpAlpha);
       mat.blendMode.writeMask      = bsig.writeMask;
+
+      litLayer && !mat.emissiveTexture.isValid() ? blendLitLayer(mat.blendMode) : void();
 
       // AlphaToCoverage = D3D11's cutout transparency (foliage, fences, hair).
       if (bsig.alphaToCoverage) {
@@ -44051,7 +44369,7 @@ namespace dxvk {
   // empty while Remix draws the world. DxvkPostFx puts the layer over Remix's picture.
   // Returns the draw, for the CS thread, or nothing if it cannot be shown.
   static std::function<void(DxvkContext*)> gameParticleDraw(
-      const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base) {
+      const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base, const GunEffectDraw& gunEffect) {
     D3D11RenderTargetView* rtv = st.om.renderTargetViews[0].ptr();
     if ((st.gs.shader == nullptr && st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) || st.ps.shader == nullptr
         || rtv == nullptr || rtv->GetImageView() == nullptr || rtv->GetImageView()->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT
@@ -44082,12 +44400,19 @@ namespace dxvk {
       cSrc = rt.SrcBlend  == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
       cDst = rt.DestBlend == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
       cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
-      readsDepth, zNear, viewportMaxZ, indexed, count, start, base
+      readsDepth, zNear, viewportMaxZ, indexed, count, start, base, gunEffect
     ] (DxvkContext* ctx) {
       GameParticles& particles = GameParticles::get();
       particles.prepare(ctx, cExtent);
-      particles.zNear        = zNear;
-      particles.viewportMaxZ = viewportMaxZ;
+      // The scene depth is in the world camera's terms. The gun's effects are drawn last, by a camera whose
+      // depth ends at 0.1: with its values every flame in the room counted as behind a wall (2026-12-25).
+      if (viewportMaxZ >= particles.viewportMaxZ) {
+        particles.zNear        = zNear;
+        particles.viewportMaxZ = viewportMaxZ;
+      } else {
+        GameParticles::gunZNear        = zNear;
+        GameParticles::gunViewportMaxZ = viewportMaxZ;
+      }
 
       DxvkBlendMode blend = {};
       blend.enableBlending = VK_TRUE;
@@ -44101,8 +44426,17 @@ namespace dxvk {
       ctx->setBlendMode(0, blend);
 
       DxvkRenderTargets targets;
-      targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
-      targets.depth    = { particles.depthTarget, VK_IMAGE_LAYOUT_GENERAL };
+      if (gunEffect.distance > 0.0f) {
+        // No depth: the gun hides them later.
+        GunEffectLayer& flash = GunEffectLayer::flash();
+        GunEffectLayer& smoke = GunEffectLayer::smoke();
+        const bool isFlash = flash.begin(ctx, gunEffect);
+        if (!isFlash) smoke.begin(ctx, gunEffect);
+        targets.color[0] = { isFlash ? flash.layer : smoke.layer, VK_IMAGE_LAYOUT_GENERAL };
+      } else {
+        targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
+        targets.depth    = { particles.depthTarget, VK_IMAGE_LAYOUT_GENERAL };
+      }
       ctx->bindRenderTargets(targets);
       setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
       if (readsDepth)
@@ -44114,8 +44448,375 @@ namespace dxvk {
     };
   }
 
+  // The cards of one particle draw as triangles in the world, for the light they give: see captureFireLight.
+  struct FireCards {
+    struct Vertex { float position[3]; uint32_t color; float texcoord[2]; };
+    std::vector<Vertex>   vertices;
+    std::vector<uint32_t> indices;    // a list of triangles
+    AxisAlignedBoundingBox bounds;
+    float tint = 0.0f;                // c_overbrightFactor * c_intensity, and what the shaders multiply in themselves
+    bool  additive = false;
+    Rc<DxvkImageView> texture, ramp;  // BaseTexture; ColorRamp, or none
+    Vector3 flash, flashAt;           // muzzle flash: light given times area, before the ramp's colour; and its middle
+    GunEffectDraw gunEffect;          // the same for the picture, smoke included
+  };
+
+  // Does in numbers what the game's particle shaders do: a card per point (VS 06fb7b3b and its geometry shader), or
+  // a strip along a curve for lightning and beams (VS 59360e9f). Empty for anything else, and for particles that
+  // only show light falling on them, such as smoke.
+  // Left out on purpose: the fades and limits by distance. They keep cards out of the player's face, and a fire
+  // must not go dark when walked up to.
+  // The gun's effects, muzzle flash included, are drawn with a zoom of the gun's own. They are moved to where the
+  // room's camera sees the same picture, as the gun itself is (perspectiveCorrection in rtx_instance_manager.cpp).
+  static FireCards readFireCards(const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base,
+                                 const Matrix4d& worldProjection) {
+    FireCards cards;
+    const bool points = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+    const bool strip = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    if (st.vs.shader == nullptr || st.ps.shader == nullptr || bs == nullptr || st.ia.inputLayout == nullptr || st.om.depthStencilView == nullptr
+        || points == indexed || (!points && !strip && st.ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) || count == 0 || count > 65536u)
+      return cards;
+    const D3D11CommonShader* vsc = st.vs.shader->GetCommonShader();
+    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
+    const auto read = [](const auto& stage, const D3D11CommonShader* cs, const char* buffer, const char* field, float* dst, size_t n) {
+      const auto loc = cs->FindCBField(buffer, field);
+      if (!loc || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const auto& cb = stage.constantBuffers[loc->slot];
+      if (cb.buffer == nullptr) return false;
+      const auto mapped = cb.buffer->GetMappedSlice();
+      const size_t at = size_t(cb.constantOffset) * 16 + loc->offset;
+      if (mapped.mapPtr == nullptr || at + n * sizeof(float) > cb.buffer->Desc()->ByteWidth) return false;
+      memcpyFromWC(dst, reinterpret_cast<const uint8_t*>(mapped.mapPtr) + at, n * sizeof(float));
+      return true;
+    };
+
+    float model[12], camera[3], clip[16], crop[2] = { 1.0f, 1.0f }, viewportMaxZ = 0.0f, overbright = 1.0f, intensity = 1.0f, additiveWeight = 0.0f;
+    if (!read(st.vs, vsc, "CBufSpriteCard", points ? "c_sizeFactorMin" : "c_cropFactor", crop, points ? 1 : 2)
+        || !read(st.vs, vsc, "CBufModelInstance", "c_modelInst", model, 12)
+        || !read(st.vs, vsc, "CBufCommonPerCamera", "c_cameraOrigin", camera, 3)
+        || !read(st.vs, vsc, "CBufCommonPerCamera", "c_cameraRelativeToClip", clip, 16)
+        || !read(st.ps, psc, "CBufCommonPerCamera", "c_viewportMaxZ", &viewportMaxZ, 1)
+        || isSkyCamera(camera))   // the small-scale sky
+      return cards;
+    const bool gun = viewportMaxZ < 1.0f;   // the gun's camera has the front tenth of the depth to itself
+    read(st.ps, psc, "CBufSpriteCard", "c_overbrightFactor", &overbright, 1);
+    read(st.ps, psc, "CBufSpriteCard", "c_intensity", &intensity, 1);
+    const auto view = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? st.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    cards.additive = bs->Desc()->RenderTarget[0].BlendEnable && bs->Desc()->RenderTarget[0].DestBlend == D3D11_BLEND_ONE;
+    cards.texture = view("BaseTexture");
+    cards.ramp = view("ColorRamp");
+    if (cards.texture == nullptr)
+      return cards;
+    if (cards.additive && read(st.ps, psc, "CBufSpriteCard", "c_additiveBlendWeight", &additiveWeight, 1))
+      intensity *= 1.0f + additiveWeight;
+    cards.tint = overbright * intensity * 4.0f;   // the vertex shader's colour is the square of the point's, times 4
+
+    // What the game wrote this frame, or the copy kept of a buffer that never changes.
+    const auto readable = [](D3D11Buffer* buffer) -> const uint8_t* {
+      if (buffer == nullptr) return nullptr;
+      const void* mapped = buffer->GetMappedSlice().mapPtr;
+      if (mapped != nullptr) return reinterpret_cast<const uint8_t*>(mapped);
+      const auto& kept = buffer->GetImmutableData();
+      return kept.size() >= buffer->Desc()->ByteWidth ? kept.data() : reinterpret_cast<const uint8_t*>(buffer->GetBuffer()->mapPtr(0));   // null in video memory
+    };
+
+    // The triangles of a strip, and which vertices they need.
+    UINT first = start, vertexCount = count;
+    if (indexed) {
+      const auto& ib = st.ia.indexBuffer;
+      const size_t size = ib.format == DXGI_FORMAT_R32_UINT ? 4 : 2;
+      const uint8_t* const data = readable(ib.buffer.ptr());
+      if (data == nullptr || ib.offset + (size_t(start) + count) * size > ib.buffer->Desc()->ByteWidth) {
+        ONCE(Logger::warn(str::format("[FireLight] indices of a strip not readable, usage=", ib.buffer != nullptr ? uint32_t(ib.buffer->Desc()->Usage) : 99u,
+          " bytes=", ib.buffer != nullptr ? ib.buffer->Desc()->ByteWidth : 0u, " start=", start, " count=", count)));
+        return cards;
+      }
+      std::vector<uint8_t> bytes(count * size);
+      memcpyFromWC(bytes.data(), data + ib.offset + size_t(start) * size, bytes.size());
+      const uint32_t cut = size == 4 ? UINT32_MAX : 0xFFFFu;
+      uint32_t last[2] = { cut, cut }, lowest = UINT32_MAX, highest = 0;
+      for (UINT i = 0; i < count; ++i) {
+        uint32_t index = 0;
+        std::memcpy(&index, &bytes[i * size], size);
+        if (index != cut) { lowest = std::min(lowest, index); highest = std::max(highest, index); }
+        if (!strip) { cards.indices.push_back(index); continue; }
+        // Which way round does not matter: both sides glow.
+        if (index != cut && last[0] != cut && last[1] != cut && index != last[0] && index != last[1] && last[0] != last[1])
+          cards.indices.insert(cards.indices.end(), { last[0], last[1], index });
+        last[0] = index == cut ? cut : last[1];
+        last[1] = index;
+      }
+      if (cards.indices.size() < 3 || highest - lowest >= 65536u || int64_t(base) + lowest < 0)
+        return cards;
+      cards.indices.resize(cards.indices.size() / 3 * 3);
+      for (uint32_t& index : cards.indices) index -= lowest;
+      first = UINT(base + int64_t(lowest));
+      vertexCount = highest - lowest + 1;
+    }
+
+    // A point: position, colour, one frame's corners, the next frame's, and { blend, spin, radius, flip }.
+    // A strip, in the shader's own order: { along, across, along the picture }, first colour, four points of the
+    // curve with their widths, the picture's corners, last colour.
+    struct Field { const uint8_t* data = nullptr; uint32_t stride = 0; VkFormat format = VK_FORMAT_UNDEFINED; } fields[8];
+    const auto& semantics = st.ia.inputLayout->GetRtxSemantics();
+    std::string layout;
+    uint32_t order = 0;
+    for (const auto& s : semantics) {
+      layout += str::format(" ", s.name, s.index, "/f", uint32_t(s.format), "@", s.inputSlot, ":", s.byteOffset, s.perInstance ? "i" : "");
+      const bool texcoord = std::strcmp(s.name, "TEXCOORD") == 0;
+      const uint32_t field = !points ? order++ : std::strcmp(s.name, "POSITION") == 0 && s.index == 0 ? 0u : std::strcmp(s.name, "COLOR") == 0 && s.index == 0 ? 1u
+                           : texcoord && s.index < 3 ? 2u + s.index : 8u;
+      if (field >= 8u || s.perInstance || s.inputSlot >= st.ia.vertexBuffers.size()) continue;
+      const auto& vb = st.ia.vertexBuffers[s.inputSlot];
+      const uint8_t* const data = vb.stride != 0 ? readable(vb.buffer.ptr()) : nullptr;
+      if (data == nullptr || size_t(vb.offset) + (size_t(first) + vertexCount) * vb.stride > vb.buffer->Desc()->ByteWidth) continue;
+      fields[field].data = data + vb.offset + size_t(first) * vb.stride + s.byteOffset;
+      fields[field].stride = vb.stride;
+      fields[field].format = s.format;
+    }
+    const auto decode = [](const Field& f, UINT i, float (&v)[4]) {
+      const size_t size = f.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : f.format == VK_FORMAT_R32G32B32_SFLOAT ? 12
+                        : f.format == VK_FORMAT_R32G32_SFLOAT ? 8 : f.format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 0;
+      if (f.data == nullptr || size == 0) return false;
+      uint8_t bytes[16];
+      memcpyFromWC(bytes, f.data + size_t(i) * f.stride, size);
+      if (size == 4) for (int c = 0; c < 4; ++c) v[c] = bytes[c] / 255.0f;
+      else std::memcpy(v, bytes, size);
+      return true;
+    };
+
+    const Vector3 right = normalize(Vector3(clip[0], clip[1], clip[2])), up = normalize(Vector3(clip[4], clip[5], clip[6]));
+    const Vector3 forward = normalize(Vector3(clip[12], clip[13], clip[14]));
+    float p[4] = {}, c[4] = {}, uv[4] = {}, uvNext[4] = {}, shape[4] = {}, brightest = 0.0f;
+    const auto byte = [](float x) { return uint32_t(std::clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    const auto add = [&](const Vector3& q, float r, float g, float b, float a, float u, float v) {
+      cards.vertices.push_back({ { q.x, q.y, q.z }, byte(b) | byte(g) << 8 | byte(r) << 16 | byte(a) << 24, { u, v } });
+      for (int axis = 0; axis < 3; ++axis) {
+        cards.bounds.minPos[axis] = std::min(cards.bounds.minPos[axis], q[axis]);
+        cards.bounds.maxPos[axis] = std::max(cards.bounds.maxPos[axis], q[axis]);
+      }
+    };
+    const auto toWorld = [&](const Vector3& q) {
+      return Vector3(model[0] * q.x + model[1] * q.y + model[2]  * q.z + model[3]  + camera[0],
+                     model[4] * q.x + model[5] * q.y + model[6]  * q.z + model[7]  + camera[1],
+                     model[8] * q.x + model[9] * q.y + model[10] * q.z + model[11] + camera[2]);
+    };
+    cards.vertices.reserve(points ? size_t(count) * 4 : size_t(vertexCount));
+
+    for (UINT i = 0; !points && i < vertexCount; ++i) {
+      float where[4] = {}, curve[4][4], end[4];
+      if (!decode(fields[0], i, where) || !decode(fields[1], i, c) || !decode(fields[2], i, curve[0]) || !decode(fields[3], i, curve[1])
+          || !decode(fields[4], i, curve[2]) || !decode(fields[5], i, curve[3]) || !decode(fields[6], i, uv) || !decode(fields[7], i, end)) {
+        ONCE(Logger::warn(str::format("[FireLight] strip not readable:", layout)));
+        cards.vertices.clear();
+        return cards;
+      }
+      // The game's curve through the middle two of the four points (centripetal Catmull-Rom), width included.
+      const float t = where[0];
+      float step[3] = {}, at[4], slope[4];
+      for (int s = 0; s < 3; ++s) {
+        for (int k = 0; k < 4; ++k) step[s] += (curve[s + 1][k] - curve[s][k]) * (curve[s + 1][k] - curve[s][k]);
+        step[s] = std::pow(step[s], 0.25f) + 0.001f;
+      }
+      for (int k = 0; k < 4; ++k) {
+        const float d0 = curve[1][k] - curve[0][k], d1 = curve[2][k] - curve[1][k], d2 = curve[3][k] - curve[2][k];
+        const float m1 = step[1] * (d0 / step[0] - (d0 + d1) / (step[0] + step[1])) + d1;
+        const float m2 = step[1] * (d2 / step[2] - (d1 + d2) / (step[1] + step[2])) + d1;
+        const float a = m1 + m2 - 2.0f * d1, b = 3.0f * d1 - 2.0f * m1 - m2;
+        at[k] = ((a * t + b) * t + m1) * t + curve[1][k];
+        slope[k] = (3.0f * a * t + 2.0f * b) * t + m1;
+      }
+      const Vector3 middle(at[0], at[1], at[2]);
+      const Vector3 side = cross(middle - Vector3(camera[0], camera[1], camera[2]), Vector3(slope[0], slope[1], slope[2]));
+      const float reach = length(side);
+      const float width = (where[1] - 0.5f) * at[3] * (1.0f + t * (crop[1] - 1.0f));
+      // The first colour is squared and times 4 as a point's is; the last one is not. Kept as the root of a quarter.
+      float color[3];
+      for (int k = 0; k < 3; ++k) color[k] = std::sqrt(std::max(c[k] * c[k] * (1.0f - t) + end[k] * 0.25f * t, 0.0f));
+      const float strongest = std::max(color[0], std::max(color[1], color[2]));
+      brightest = std::max(brightest, strongest * strongest * cards.tint);
+      // Some go far above what the vertex can hold (24 for a ribbon of fire). Keep the colour, not a cut-off white.
+      for (int k = 0; k < 3; ++k) color[k] /= std::max(strongest, 1.0f);
+      add(toWorld(reach > 0.0f ? middle + side * (width / reach) : middle), color[0], color[1], color[2],
+          (c[3] + (end[3] - c[3]) * t) * (1.0f + t * (crop[0] - 1.0f)), uv[2] + (uv[0] - uv[2]) * where[1], uv[1] + (uv[3] - uv[1]) * where[2]);
+    }
+
+    for (UINT i = 0; points && i < count; ++i) {
+      if (!decode(fields[0], i, p) || !decode(fields[1], i, c) || !decode(fields[2], i, uv) || !decode(fields[3], i, uvNext) || !decode(fields[4], i, shape)) {
+        ONCE(Logger::warn(str::format("[FireLight] points not readable:", layout)));
+        cards.vertices.clear();
+        return cards;
+      }
+      const float radius = shape[2];
+      if (!(radius > 0.0f) || !(c[3] > 0.0f) || !(std::max(c[0], std::max(c[1], c[2])) > 0.0f)) continue;
+      const float strongest = std::max(c[0], std::max(c[1], c[2]));
+      brightest = std::max(brightest, strongest * strongest * cards.tint);
+      const float cw = std::cos(shape[3]) * radius, sw = std::sin(shape[3]) * radius, cy = std::cos(shape[1]), sy = std::sin(shape[1]);
+      const Vector3 u = right * (-cw * cy) - up * (sy * radius) + forward * (sw * cy);
+      const Vector3 v = right * (-cw * sy) + up * (cy * radius) + forward * (sw * sy);
+      const Vector3 at = toWorld(Vector3(p[0], p[1], p[2]));
+      // ponytail: the nearer of the two frames, not their mix. As light nobody can tell.
+      const float (&frame)[4] = shape[0] < 0.5f ? uv : uvNext;
+      for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
+        cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
+      for (int corner = 0; corner < 4; ++corner) {
+        const float su = corner == 1 || corner == 2 ? 1.0f : -1.0f, sv = corner >= 2 ? 1.0f : -1.0f;
+        add(at + u * su + v * sv, c[0], c[1], c[2], c[3], su > 0.0f ? frame[0] : frame[2], sv > 0.0f ? frame[1] : frame[3]);
+      }
+    }
+
+    if (gun && !cards.vertices.empty()) {
+      const float across = length(Vector3(clip[0], clip[1], clip[2])) / std::max(std::abs(float(worldProjection[0][0])), 1e-3f);
+      const float upward = length(Vector3(clip[4], clip[5], clip[6])) / std::max(std::abs(float(worldProjection[1][1])), 1e-3f);
+      const Vector3 eye(camera[0], camera[1], camera[2]);
+      cards.bounds = AxisAlignedBoundingBox();
+      for (auto& vertex : cards.vertices) {
+        const Vector3 seen = Vector3(vertex.position[0], vertex.position[1], vertex.position[2]) - eye;
+        const Vector3 q = eye + right * (dot(seen, right) * across) + up * (dot(seen, up) * upward) + forward * dot(seen, forward);
+        for (int axis = 0; axis < 3; ++axis) {
+          vertex.position[axis] = q[axis];
+          cards.bounds.minPos[axis] = std::min(cards.bounds.minPos[axis], q[axis]);
+          cards.bounds.maxPos[axis] = std::max(cards.bounds.maxPos[axis], q[axis]);
+        }
+      }
+
+      // What adds light out at the barrel is the muzzle flash, and so is a streak leaving it. Blended points are smoke.
+      // ponytail: 18 units ahead is past the wrist and short of every barrel. An effect held further out than that
+      // counts as a flash too; the attachment the game puts an effect on would tell, but it does not reach D3D11.
+      float total = 0.0f;
+      for (size_t i = 0; i + 2 < cards.indices.size(); i += 3) {
+        Vector3 corner[3], light;
+        for (int k = 0; k < 3; ++k) {
+          const FireCards::Vertex& vertex = cards.vertices[cards.indices[i + k]];
+          corner[k] = Vector3(vertex.position[0], vertex.position[1], vertex.position[2]);
+          const Vector3 color = Vector3(float(vertex.color >> 16 & 255u), float(vertex.color >> 8 & 255u), float(vertex.color & 255u)) / 255.0f;
+          light += color * color * (float(vertex.color >> 24) / 255.0f * cards.tint / 3.0f);
+        }
+        const Vector3 middle = (corner[0] + corner[1] + corner[2]) / 3.0f;
+        if (dot(middle - eye, forward) < 18.0f) continue;
+        const float area = 0.5f * length(cross(corner[1] - corner[0], corner[2] - corner[0]));
+        const float weight = area * std::max(light.x, std::max(light.y, light.z));
+        if (cards.additive || !points) cards.flash += light * area;
+        cards.flashAt += middle * weight;
+        total += weight;
+      }
+      // A little ahead, clear of the barrel's own walls.
+      if (total > 0.0f) {
+        cards.flashAt = cards.flashAt / total;
+        const Vector3 seen = cards.flashAt - eye;
+        cards.gunEffect.strength = std::max(cards.flash.x, std::max(cards.flash.y, cards.flash.z));
+        cards.gunEffect.distance = dot(seen, forward);
+        cards.gunEffect.u = 0.5f + 0.5f * dot(seen, right) * std::abs(float(worldProjection[0][0])) / cards.gunEffect.distance;
+        cards.gunEffect.v = 0.5f - 0.5f * dot(seen, up) * std::abs(float(worldProjection[1][1])) / cards.gunEffect.distance;
+        cards.flashAt += forward * 2.0f;
+      }
+    }
+
+    // Light of its own: more than white paper gives back (a point's 128 of 255 is white). The rest is smoke, or
+    // the glare around a lamp that is in the scene already.
+    const bool glows = brightest > 1.05f;
+    static std::set<std::tuple<const void*, const void*, bool>> s_cardLooks;   // frame thread only
+    if (!cards.vertices.empty() && s_cardLooks.size() < 256 && s_cardLooks.insert({ st.ps.shader.ptr(), cards.texture.ptr(), glows }).second)
+      Logger::info(str::format("[FireLight] glows=", glows ? 1 : 0, " brightest=", brightest, " ps=", psc->GetShader()->debugName(),
+        gun ? " gun" : "", points ? " points" : " strip", " last=", cards.vertices.back().color, " vertices=", cards.vertices.size(), " triangles=", cards.indices.size() / 3, " layout:", layout, " tint=", cards.tint,
+        " additive=", cards.additive ? 1 : 0, " ramp=", cards.ramp != nullptr ? 1 : 0, " radius=", shape[2], " colour=", c[0], ",", c[1], ",", c[2], ",", c[3],
+        " uv=", uv[0], ",", uv[1], ",", uv[2], ",", uv[3], " from ", cards.bounds.minPos[0], ",", cards.bounds.minPos[1], ",", cards.bounds.minPos[2],
+        " to ", cards.bounds.maxPos[0], ",", cards.bounds.maxPos[1], ",", cards.bounds.maxPos[2]));
+    if (!glows)
+      cards.vertices.clear();
+    return cards;
+  }
+
   // What HeatHaze::ramp was made for. CS thread only.
   static float g_hazeRampScaleX = 0.0f, g_hazeRampScaleY = 0.0f;
+
+  // The colour a particle's ColorRamp glows in: its brighter parts count for more. Nothing for the few frames
+  // that the copy takes to come back from video memory. CS thread only.
+  static std::optional<Vector3> rampColour(DxvkContext* ctx, const Rc<DxvkImageView>& ramp) {
+    constexpr uint32_t kSize = 8;
+    struct Copy { Rc<DxvkImage> source; Rc<DxvkBuffer> buffer; uint32_t frame = 0; std::optional<Vector3> colour; };
+    static std::map<const DxvkImage*, Copy>& s_copies = *new std::map<const DxvkImage*, Copy>();   // must not outlive the device at exit
+    const Rc<DxvkImage>& source = ramp->image();
+    const uint32_t frame = ctx->getDevice()->getCurrentFrameId();
+    Copy& copy = s_copies[source.ptr()];
+    if (copy.source == nullptr) {
+      copy.source = source;   // held, so that the pointer stays this image's
+      copy.frame = frame;
+      DxvkImageCreateInfo info = {};
+      info.type        = VK_IMAGE_TYPE_2D;
+      info.format      = VK_FORMAT_R8G8B8A8_UNORM;
+      info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+      info.extent      = { kSize, kSize, 1 };
+      info.numLayers   = 1;
+      info.mipLevels   = 1;
+      info.usage       = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      info.stages      = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      info.access      = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+      info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+      const Rc<DxvkImage> shrunk = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "ramp colour");
+      DxvkBufferCreateInfo bufferInfo = {};
+      bufferInfo.size   = kSize * kSize * 4;
+      bufferInfo.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      bufferInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+      bufferInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+      copy.buffer = ctx->getDevice()->createBuffer(bufferInfo,
+        VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), DxvkMemoryStats::Category::RTXBuffer, "ramp colour copy");
+
+      const VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      const VkExtent3D extent = source->info().extent;
+      VkImageBlit region = {};
+      region.srcSubresource = region.dstSubresource = layer;
+      region.srcOffsets[1] = { int32_t(extent.width), int32_t(extent.height), 1 };
+      region.dstOffsets[1] = { int32_t(kSize), int32_t(kSize), 1 };
+      ctx->blitImage(shrunk, VkComponentMapping(), source, VkComponentMapping(), region, VK_FILTER_LINEAR);
+      ctx->copyImageToBuffer(copy.buffer, 0, 4u, 4u, shrunk, layer, { 0, 0, 0 }, { kSize, kSize, 1 });
+    } else if (!copy.colour && frame - copy.frame >= 4u && !copy.buffer->isInUse()) {
+      // The blit turns an sRGB image into plain numbers; an image only viewed as sRGB still has to be.
+      const bool encoded = !imageFormatInfo(source->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb)
+                        &&  imageFormatInfo(ramp->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+      uint8_t pixels[kSize * kSize * 4];
+      memcpyFromWC(pixels, copy.buffer->mapPtr(0), sizeof(pixels));
+      Vector3 sum;
+      float total = 0.0f;
+      for (uint32_t i = 0; i < kSize * kSize; ++i) {
+        Vector3 c = Vector3(float(pixels[i * 4]), float(pixels[i * 4 + 1]), float(pixels[i * 4 + 2])) / 255.0f;
+        if (encoded) c = Vector3(std::pow(c.x, 2.2f), std::pow(c.y, 2.2f), std::pow(c.z, 2.2f));
+        const float brightest = std::max(c.x, std::max(c.y, c.z));
+        sum += c * brightest;
+        total += brightest;
+      }
+      copy.colour = total > 0.0f ? sum / total : Vector3(1.0f);
+      Logger::info(str::format("[GunFlash] ramp ", source->info().extent.width, "x", source->info().extent.height, " colour=", copy.colour->x, ",", copy.colour->y, ",", copy.colour->z));
+    }
+    return copy.colour;
+  }
+
+  // The muzzle flash lights the room. Its cards are too small and too short-lived for a ray to find by chance,
+  // so a lamp stands at the barrel for as long as they are drawn. CS thread only.
+  static void lightMuzzleFlash(DxvkContext* ctx, const Vector3& flash, const Vector3& at, const Rc<DxvkImageView>& ramp, XXH64_hash_t id) {
+    // Only what went onto the flash's layer, just before this: its sparks fly on for a while and light nothing.
+    const GunEffectLayer& shown = GunEffectLayer::flash();
+    if (shown.age != 0 || std::max(flash.x, std::max(flash.y, flash.z)) < 0.3f * shown.drawn.strength)
+      return;
+    // A burning powder charge outshines its picture by far. At 2500 a wall within reach went white and the
+    // flash could not be seen against it.
+    constexpr float kRadius = 1.5f, kGain = 400.0f;
+    const std::optional<Vector3> tint = ramp != nullptr ? rampColour(ctx, ramp) : Vector3(1.0f);
+    if (!tint)
+      return;
+    const Vector3 power = flash * *tint;
+    static uint32_t s_logged = 0;
+    if (s_logged++ < 400)
+      Logger::info(str::format("[GunFlash] f=", ctx->getDevice()->getCurrentFrameId(), " power=", power.x, ",", power.y, ",", power.z, " at=", at.x, ",", at.y, ",", at.z));
+    RtLight light(RtSphereLight(at, power * (kGain / (3.14159265f * kRadius * kRadius)), kRadius, RtLightShaping(), 1.0f, id));
+    light.isDynamic = true;   // gone within three frames of the last flash
+    static_cast<RtxContext*>(ctx)->getSceneManager().getLightManager().addLight(light, RtLightAntiCullingType::Ignore);
+  }
 
   // The game's haze shader outputs picture(bentUv) * tint, alpha-blended. Run that same draw
   // twice with the picture (RefractTexture) swapped: for a texture holding its own coordinates,
@@ -44125,10 +44826,81 @@ namespace dxvk {
   void D3D11Rtx::captureHeatHaze(bool indexed, UINT count, UINT start, INT base) {
     const auto& st = m_context->m_state;
     if (st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST || psIsSpriteCard(st.ps.shader.ptr())) {
-      const auto draw = gameParticleDraw(st, drawBlendState(), indexed, count, start, base);
+      const FireCards cards = readFireCards(st, drawBlendState(), indexed, count, start, base,
+        m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection());
+      const auto draw = gameParticleDraw(st, drawBlendState(), indexed, count, start, base, cards.gunEffect);
       if (draw == nullptr)
         return;
       m_context->EmitCs([draw](DxvkContext* ctx) { draw(ctx); });
+
+      // The layer is laid over the finished picture and lights nothing. The cards that are light go into the
+      // traced scene as well, where only bounces and reflections see them (the player model's mask).
+      if (cards.flash.x + cards.flash.y + cards.flash.z > 0.0f)
+        m_context->EmitCs([cFlash = cards.flash, cAt = cards.flashAt, cRamp = cards.ramp,
+                           cId = XXH64_hash_t(reinterpret_cast<uintptr_t>(cards.texture.ptr()))](DxvkContext* ctx) {
+          lightMuzzleFlash(ctx, cFlash, cAt, cRamp, cId);
+        });
+      UvDistortion look = {};
+      look.uv1X[0] = look.uv1Y[1] = look.uv2X[0] = look.uv2Y[1] = 1.0f;
+      look.uv3X[0] = look.uv3X[1] = look.uv3Y[0] = cards.tint;
+      look.intensity2[0] = cards.additive ? 1.0f : 0.0f;
+      look.intensity2[1] = -16384.0f;
+      bool isNew;
+      const uint32_t lookId = cards.vertices.empty() ? 0u : UvDistortion::add(look, isNew);
+      if (lookId != 0) {
+        LegacyMaterialData mat;
+        mat.colorTextures[0] = TextureRef(cards.texture);
+        mat.samplers[0] = getDefaultSampler();
+        mat.screenSpaceEmissiveUv1RotScaleX = Vector2(float(lookId), 0.0f);
+        mat.screenSpaceEmissiveMaskTexture = TextureRef(cards.texture);
+        mat.cloudMaskTexture = cards.ramp != nullptr ? TextureRef(cards.ramp) : TextureRef();
+        mat.blendMode.enableBlending = VK_TRUE;
+        mat.blendMode.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;   // the kind that Remix looks for light in
+        mat.blendMode.colorDstFactor = VK_BLEND_FACTOR_ONE;
+        mat.blendMode.colorBlendOp = VK_BLEND_OP_ADD;
+        mat.blendMode.writeMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        mat.isVertexColorBakedLighting = false;
+        mat.updateCachedHash();
+
+        const size_t vertexBytes = cards.vertices.size() * sizeof(FireCards::Vertex), indexBytes = cards.indices.size() * sizeof(uint32_t);
+        DxvkBufferCreateInfo info = {};
+        info.size   = vertexBytes + indexBytes;
+        info.usage  = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        const Rc<DxvkBuffer> buffer = m_context->m_device->createBuffer(info,
+          VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), DxvkMemoryStats::Category::RTXBuffer, "fire light cards");
+        std::memcpy(buffer->mapPtr(0), cards.vertices.data(), vertexBytes);
+        std::memcpy(buffer->mapPtr(vertexBytes), cards.indices.data(), indexBytes);
+
+        DrawCallState card;
+        RasterGeometry& geometry = card.geometryData;
+        const DxvkBufferSlice vertices(buffer, 0, vertexBytes), indices(buffer, vertexBytes, indexBytes);
+        geometry.indexBuffer    = RasterBuffer(indices, 0, sizeof(uint32_t), VK_INDEX_TYPE_UINT32);
+        geometry.positionBuffer = RasterBuffer(vertices, offsetof(FireCards::Vertex, position), sizeof(FireCards::Vertex), VK_FORMAT_R32G32B32_SFLOAT);
+        geometry.color0Buffer   = RasterBuffer(vertices, offsetof(FireCards::Vertex, color), sizeof(FireCards::Vertex), VK_FORMAT_B8G8R8A8_UNORM);
+        geometry.texcoordBuffer = RasterBuffer(vertices, offsetof(FireCards::Vertex, texcoord), sizeof(FireCards::Vertex), VK_FORMAT_R32G32_SFLOAT);
+        geometry.indexCount  = uint32_t(cards.indices.size());
+        geometry.vertexCount = uint32_t(cards.vertices.size());
+        geometry.topology  = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        geometry.cullMode  = VK_CULL_MODE_NONE;
+        geometry.frontFace = VK_FRONT_FACE_CLOCKWISE;
+        geometry.boundingBox = cards.bounds;
+        // The same triangles with the same look are the same mesh, moved.
+        geometry.hashes[HashComponents::Indices] = XXH3_64bits_withSeed(cards.indices.data(), indexBytes, mat.getHash());
+        geometry.hashes[HashComponents::VertexPosition] = XXH3_64bits(cards.vertices.data(), vertexBytes);
+        geometry.hashes.precombine(RtxOptions::geometryAssetHashRule().raw());
+        card.materialData = mat;
+        card.categories.set(InstanceCategories::Particle);
+        card.categories.set(InstanceCategories::ThirdPersonPlayerModel);
+        m_context->EmitCs([card](DxvkContext* ctx) {
+          SceneManager& scene = static_cast<RtxContext*>(ctx)->getSceneManager();
+          DrawCallState draw = card;
+          draw.transformData.viewToProjection = scene.getCamera().getViewToProjection();
+          draw.transformData.worldToView = draw.transformData.objectToView = scene.getCamera().getWorldToView();
+          scene.submitDrawState(ctx, draw, nullptr);
+        });
+      }
 
       // Put the game's own state back.
       m_context->BindFramebuffer();
@@ -44244,8 +45016,11 @@ namespace dxvk {
         ctx->DxvkContext::clearRenderTarget(haze.depth, VK_IMAGE_ASPECT_DEPTH_BIT, clear);
       }
       haze.pending      = true;
-      haze.zNear        = zNear;
-      haze.viewportMaxZ = viewportMaxZ;
+      // The world camera's, not the gun's: see gameParticleDraw.
+      if (viewportMaxZ >= haze.viewportMaxZ) {
+        haze.zNear        = zNear;
+        haze.viewportMaxZ = viewportMaxZ;
+      }
 
       // The game's own colour blend; alpha keeps how much of the background is left.
       DxvkBlendMode blend = {};
@@ -56203,6 +56978,9 @@ namespace dxvk {
       geo.frontFace = rsDesc->FrontCounterClockwise
         ? VK_FRONT_FACE_COUNTER_CLOCKWISE
         : VK_FRONT_FACE_CLOCKWISE;
+      // Remix shows blended surfaces from both sides unless told otherwise. The game says which are:
+      // its glass and stickers skip their backs, which doubled every pane (2026-12-25).
+      geo.forceCullBit = true;
     }
 
     // Compute vertex count â€” must cover the highest vertex index accessed by
@@ -56226,7 +57004,7 @@ namespace dxvk {
       // the full VB capacity â€” measured to make TF2 SLOWER when blindly removed.
       //
       // Layered cache (cheapest first, all bounded):
-      //   (1) Bounded scan: count > 50000 â†’ skip and use maxVBVertices. Caps
+      //   (1) Bounded scan: count > 2^24â†’ skip and use maxVBVertices. Caps
       //       worst-case cold scan time at a sane bound.
       //   (2) Tiny 4-entry thread_local fast-cache (consecutive-draw common case).
       //       Linear scan over 4 64-bit keys is a single SSE compare or 4 reg
@@ -56245,7 +57023,9 @@ namespace dxvk {
       const auto& ib = m_context->m_state.ia.indexBuffer;
 
       // (1) Bounded scan â€” refuse pathological huge draws.
-      const bool tooLargeToScan = (count > 50000u);
+      // Without a scan the draw is given the whole vertex buffer: with a limit of 50000 the map's
+      // larger meshes kept 1.5 million vertices each, 2.5 GB in all, to save about 1 ms of scanning.
+      const bool tooLargeToScan = (count > (1u << 24));
       if (tooLargeToScan) ++s_cvTooLarge;
       else if (ib.buffer == nullptr) ++s_cvNoIb;
 
@@ -61642,6 +62422,13 @@ namespace dxvk {
       // Fall through to submit, NOT filter.
     }
 
+    D3D11_VIEWPORT fovViewport = {};
+    const auto fovCamera = drawViewport0(fovViewport)
+      ? ownFovCamera(drawVertexShaderCom().ptr(), fovViewport.MaxDepth) : std::nullopt;
+    applyOwnFov(dcs.transformData,
+      fovCamera ? reinterpret_cast<const float*>(drawCbSpan(fovCamera->slot, uint32_t(fovCamera->offset), 19u * sizeof(float), true)) : nullptr,
+      m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection());
+
     markStg(s_perfBtSkyboxFilterAcc, s_perfBtSkyboxFilterMax);
     markStg(s_perfSubmitDrawStageBoneTrackAcc, s_perfSubmitDrawStageBoneTrackMax);
     // NV-DXVK: TLAS coherence filter + matrix finiteness guard.
@@ -64652,8 +65439,10 @@ namespace dxvk {
             || vsH_allow == 0xe7abcf4ea24b0fa7ull
             || vsH_allow == 0x448e372f6d5e78e1ull;
           const bool psReadsUvFields = !kKillSwitch_DisableUvTransform
-            && vsIsBspAllowed
-            && rsx && rsy && tr && rsxUsed && rsyUsed && trUsed;
+            && rsx && rsy && tr && rsxUsed && rsyUsed && trUsed
+            // An unlit sheet's shader has no such flag and always uses them, whatever its vertex shader.
+            && (vsIsBspAllowed || drawsUnlitSheet(cs, drawBlendState())
+              || drawsGlowLayer(cs, drawBlendState()) || drawsGlowSheet(cs, drawBlendState()));
           // NV-DXVK: per-unique-PS gate decision log. If the gate passes
           // (applied=1) for a PS you know is character/weapon, D3DReflect
           // is wrongly marking the UV-transform fields as used for that
@@ -70750,12 +71539,7 @@ namespace dxvk {
       constexpr uint8_t  kNotCaptured = RasterGeometry::GeometryCapture::kStreamNotCaptured;
       // One capture range: a source window to copy, and where its pooled
       // stash lands in the GeometryCapture (index slot or a vertex group).
-      struct GeomCaptureRange {
-        Rc<DxvkBuffer> buf;
-        VkDeviceSize   off = 0;
-        VkDeviceSize   len = 0;
-        int8_t         vtxGroup = -1;   // -1 = index range
-      };
+      using GeomCaptureRange = geometrysource::Range;
       GeomCaptureRange ranges[1 + kMaxVtxGroups];
       uint32_t numRanges = 0;
       uint8_t streamGroup[5] = { kNotCaptured, kNotCaptured, kNotCaptured,
@@ -71016,98 +71800,13 @@ namespace dxvk {
           packet.numRanges = numRanges;
 
           // Recorded at THIS position in the CS stream — the entire fix.
-          m_context->EmitCs([cap, packet](DxvkContext* ctx) {
-            auto& pool = static_cast<RtxContext*>(ctx)->getSceneManager().getIndexStashPool();
-            bool ok = true;
-            bool barrierEmitted = false;
-            for (uint32_t i = 0; i < packet.numRanges && ok; ++i) {
-              const auto& r = packet.ranges[i];
-              auto stash = pool.acquire(r.len);
-              if (stash == nullptr) {
-                // A failed acquire invalidates the whole capture (the bake
-                // falls back to the live source and the feedback loop keeps
-                // retrying) — if this fires persistently, non-convergence
-                // is a VRAM/pool problem, not a theory problem. Say so.
-                static std::atomic<uint32_t> sAcqFail { 0u };
-                const uint32_t n = sAcqFail.fetch_add(1u, std::memory_order_relaxed);
-                if (n < 16u || (n & 0x3FFu) == 0u) {
-                  Logger::warn(str::format("[GeoCapture] stash acquire FAILED",
-                    " len=", r.len, " failCount=", n + 1));
-                }
-                ok = false;
-                break;
-              }
-              if (!barrierEmitted) {
-                barrierEmitted = true;
-                // Order the engine's upload (transfer or compute write,
-                // recorded earlier in this stream) before our copy reads
-                // the source; srcStage also covers prior stash READS so a
-                // recycled pool buffer can't be rewritten under a pending
-                // consumer (WAR needs only the execution dependency).
-                ctx->emitMemoryBarrier(0,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-              }
-              ctx->copyBuffer(stash->buffer, 0, r.buf, r.off, r.len);
-              if (r.vtxGroup < 0) {
-                cap->index = std::move(stash);
-              } else {
-                cap->vertex[r.vtxGroup] = std::move(stash);
-              }
-            }
-            cap->valid = ok;
+          // Copies nothing unless the game overwrites a range before the bake
+          // (rtx_geometry_source.h). Copying every range here took 500 MB per
+          // frame of a still scene, and 3 GB of video memory for the frames in flight.
+          m_context->EmitCs([cap, packet, fid](DxvkContext* ctx) {
+            for (uint32_t i = 0; i < packet.numRanges; ++i)
+              geometrysource::protect(ctx, fid, cap, packet.ranges[i]);
           });
-
-          // [GeoCapture] heartbeat: aggregate only (any per-draw logging on
-          // the affected VSes perturbs timing and masks the bug — V8 §2).
-          // fbDraws counts captures triggered by the CS feedback ring — the
-          // number that proves the steady-state recovery loop is closing
-          // (warm-window captures cannot cover re-batch bakes).
-          static thread_local uint64_t sCapDraws = 0, sCapBytes = 0, sCapFbDraws = 0;
-          static thread_local std::chrono::steady_clock::time_point sCapLast{};
-          static thread_local bool sCapInit = false;
-          // Frame id at the start of the current window, so bytes/draws can be
-          // normalised per frame at emit time (the window is wall-clock).
-          static thread_local uint32_t sCapFrameFirst = UINT32_MAX;
-          ++sCapDraws;
-          if (feedbackWantsCapture) {
-            ++sCapFbDraws;
-          }
-          for (uint32_t i = 0; i < numRanges; ++i) {
-            sCapBytes += ranges[i].len;
-          }
-          const auto nowCap = std::chrono::steady_clock::now();
-          if (!sCapInit) {
-            sCapLast = nowCap;
-            sCapFrameFirst = m_context->m_device->getCurrentFrameId();
-            sCapInit = true;
-          }
-          if (std::chrono::duration_cast<std::chrono::milliseconds>(nowCap - sCapLast).count() >= 5000) {
-            // The window is 5 s of WALL CLOCK, not frames — bytes must be
-            // divided by the frames that actually elapsed before it means
-            // anything per-frame. Both are stamped here so a line can be read
-            // on its own, and hotVeto is stamped so an A/B log cannot be
-            // attributed to the wrong configuration.
-            const uint32_t capFrameNow = m_context->m_device->getCurrentFrameId();
-            const uint32_t capFrames = (sCapFrameFirst != UINT32_MAX && capFrameNow > sCapFrameFirst)
-              ? (capFrameNow - sCapFrameFirst) : 0u;
-            Logger::info(str::format("[GeoCapture] window capturedDraws=", sCapDraws,
-              " fbDraws=", sCapFbDraws,
-              " bytes=", sCapBytes,
-              " windowFrames=", capFrames,
-              " bytesPerFrame=", (capFrames ? (sCapBytes / capFrames) : 0ull),
-              " drawsPerFrame=", (capFrames ? (sCapDraws / capFrames) : 0ull),
-              " hotVeto=", (RtxOptions::captureSourceHotVeto() ? 1 : 0),
-              " stableKeys=", m_geomCaptureStableSnapshot.size(),
-              " wantedKeys=", m_geomCaptureWantedSnapshot.size()));
-            sCapFrameFirst = capFrameNow;
-            sCapLast = nowCap;
-            sCapDraws = 0;
-            sCapBytes = 0;
-            sCapFbDraws = 0;
-          }
         }
       }
     }
@@ -75110,6 +75809,13 @@ namespace dxvk {
         L.Fade.range     = range;
         L.Fade.linear    = f[13];
         L.Fade.quadratic = f[14];
+        L.Fade.specular  = std::isfinite(f[24]) ? std::clamp(f[24], 0.0f, 1000.0f) : 1.0f;
+        // shadowIndex 16384 = no shadow map: the game lets such a lamp shine through walls, and places
+        // them behind walls on purpose. A lamp that is not real time had its shadows baked, so it keeps them.
+        int32_t shadowIndex = 0, realTime = 0;
+        std::memcpy(&shadowIndex, entry + 3 * 4, 4);
+        std::memcpy(&realTime, entry + 27 * 4, 4);
+        L.Fade.castsShadows = shadowIndex != 16384 || realTime == 0 || !RtxOptions::engineLampShadowFlags();
 
         // emitterRadius (off 92, f[23]) â€” physical light source size.
         // For a path tracer this controls soft-shadow penumbra width

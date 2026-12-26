@@ -74,7 +74,13 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(
     }
   }
 
-  Surface surface = surfaces[uint(rayInteraction.surfaceIndex)]; 
+  Surface surface = surfaces[uint(rayInteraction.surfaceIndex)];
+
+  // Visibility rays do not cull, so both faces of a see-through sheet are hit here and would dim the light twice.
+  if (surface.skipsBackFace && !rayInteraction.frontHit)
+  {
+    return vec3(1.0f);
+  }
 
   // Since during visibility testing, we dont need all the data, we can just explicitly
   //   initialize these values and  help the compiler generate more optimal code paths.

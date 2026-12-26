@@ -266,6 +266,7 @@ GeometryResolverState geometryResolverStateCreateEmpty(u16vec2 pixelCoordinate, 
   geometryResolverState.firstHitDecalsResolved = false;
   geometryResolverState.waterSurfaceDistance = 0.0f;
   geometryResolverState.skipWaterSilhouette = false;
+  geometryResolverState.coveringLayersPassed = 0u;
   geometryResolverState.dryUnderWater = false;
   geometryResolverState.continueAlongRay = false;
 
@@ -810,7 +811,8 @@ void geometryResolverOutputSurface<
 
     // Write out screen-space static bit in surface flags
     MotionBlurSurfaceFlags motionBlurSurfaceFlags;
-    motionBlurSurfaceFlags.isViewModel = isViewModel;
+    // The gun is part of the world here, so only its surface tells.
+    motionBlurSurfaceFlags.isViewModel = isViewModel || surface.isViewModel;
     // A static eye still moves when its texture turns, see geometryResolverAddEyeTextureMotion.
     motionBlurSurfaceFlags.isStatic = surface.isStatic && (!surface.isEye || all(surfaceInteraction.motion == 0.0f));
     motionBlurSurfaceFlags.isEmissive = isRadianceOutput;
@@ -2586,6 +2588,54 @@ void geometryResolverVertex(
   {
     geometryResolverState.continueResolving = false;
     return;
+  }
+#endif
+
+#ifndef GBUFFER_PSR
+  // NV-DXVK: The game lays stains, stickers and embers exactly on the surface they cover and draws them after it, so
+  // the layer always shows. Here the two are at the same distance, and which one a ray hit was up to rounding, triangle
+  // by triangle (2026-12-25, half a wall without its embers). The layers go first, one per resolve and the last one in
+  // the scene on top; resolveVertex finds the surface under them and counts them.
+  // ponytail: three layers per spot, a fourth needs another bit in coveringLayersPassed.
+  const uint layersPassed = geometryResolverState.coveringLayersPassed;
+  if (rayHitInfo.hasHit && layersPassed < 3u &&
+      (layersPassed != 0u || (geometryResolverState.rayMask & OBJECT_MASK_ALPHA_BLEND) != 0))
+  {
+    const vec3 origin = vec3(geometryResolverState.origin);
+    const float tolerance = coveringLayerTolerance(origin, rayHitInfo.hitDistance);
+    RayDesc layerRay;
+    layerRay.Origin = origin;
+    layerRay.Direction = geometryResolverState.direction;
+    layerRay.TMin = max(rayHitInfo.hitDistance - tolerance, 0.0f);
+    layerRay.TMax = rayHitInfo.hitDistance + tolerance;
+    const uint layerRayFlags = geometryResolverState.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+
+    RayHitInfo layerHit = rayHitInfo;
+    uint layerSurfaceIndex = ~0u;
+    bool layerFound = true;
+    for (uint i = 0u; i <= layersPassed && layerFound; ++i)
+    {
+      const uint previousSurfaceIndex = layerSurfaceIndex;
+      layerFound = false;
+      RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_NON_OPAQUE> layerQuery;
+      layerQuery.TraceRayInline(topLevelAS, layerRayFlags, OBJECT_MASK_ALPHA_BLEND, layerRay);
+      while (layerQuery.Proceed())
+      {
+        RayHitInfo candidate;
+        RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(candidate, layerQuery)
+        const uint candidateSurfaceIndex = calculateSurfaceIndex(candidate);
+        if (candidateSurfaceIndex < previousSurfaceIndex && (!layerFound || candidateSurfaceIndex > layerSurfaceIndex))
+        {
+          layerFound = true;
+          layerSurfaceIndex = candidateSurfaceIndex;
+          layerHit = candidate;
+        }
+      }
+    }
+    if (layerFound)
+    {
+      rayHitInfo = layerHit;
+    }
   }
 #endif
 

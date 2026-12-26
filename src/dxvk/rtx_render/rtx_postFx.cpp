@@ -31,7 +31,6 @@
 #include "rtx_engine_post_state.h"
 #include "rtx_game_particles.h"
 #include "rtx_engine_fog.h"
-#include <rtx_shaders/post_fx_engine_fog.h>
 #include <rtx_shaders/post_fx_game_particles.h>
 #include <rtx_shaders/post_fx_heat_haze.h>
 #include <rtx_shaders/post_fx_highlight.h>
@@ -90,25 +89,13 @@ namespace dxvk {
         TEXTURE2D(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT)
         RW_TEXTURE2D(POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT)
         RW_TEXTURE2D(POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT)
+        TEXTURE2D(POST_FX_GAME_PARTICLES_PRIMARY_SURFACE_FLAGS_INPUT)
+        TEXTURE2D(POST_FX_GAME_PARTICLES_GUN_FLASH_INPUT)
+        TEXTURE2D(POST_FX_GAME_PARTICLES_GUN_SMOKE_INPUT)
       END_PARAMETER()
     };
 
     PREWARM_SHADER_PIPELINE(PostFxGameParticlesShader);
-
-    class PostFxEngineFogShader : public ManagedShader
-    {
-      SHADER_SOURCE(PostFxEngineFogShader, VK_SHADER_STAGE_COMPUTE_BIT, post_fx_engine_fog)
-
-      PUSH_CONSTANTS(PostFxEngineFogArgs)
-
-      BEGIN_PARAMETER()
-        TEXTURE2D(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT)
-        RW_TEXTURE2D(POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT)
-        TEXTURE2D(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT)
-      END_PARAMETER()
-    };
-
-    PREWARM_SHADER_PIPELINE(PostFxEngineFogShader);
 
     class PostFxMotionBlurShader : public ManagedShader
     {
@@ -322,6 +309,9 @@ namespace dxvk {
     return s_haze;
   }
 
+  float GameParticles::gunZNear = 0.0f;
+  float GameParticles::gunViewportMaxZ = 0.0f;
+
   GameParticles& GameParticles::get() {
     // Never destroyed: the views must not outlive the device at exit.
     static GameParticles& s_particles = *new GameParticles();
@@ -395,6 +385,60 @@ namespace dxvk {
     ctx->copyBufferToImage(depthTarget->image(), { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent, depthCopy, 0, 4u, 4u);
   }
 
+  GunEffectLayer& GunEffectLayer::flash() {
+    static GunEffectLayer& s_flash = *new GunEffectLayer();   // never destroyed, as GameParticles
+    return s_flash;
+  }
+
+  GunEffectLayer& GunEffectLayer::smoke() {
+    static GunEffectLayer& s_smoke = *new GunEffectLayer();
+    return s_smoke;
+  }
+
+  bool GunEffectLayer::begin(DxvkContext* ctx, const GunEffectDraw& draw) {
+    // The sparks are gone within a second.
+    if (this == &flash() && (draw.strength <= 0.0f
+        || (GlobalTime::get().absoluteTimeMs() - drawnMs < 1000u && draw.strength < 0.3f * drawn.strength))) {
+      return false;
+    }
+
+    const Rc<DxvkImageView>& model = GameParticles::get().layer;
+    const bool isNew = layer == nullptr || layer->imageInfo().extent.width != model->imageInfo().extent.width
+                    || layer->imageInfo().extent.height != model->imageInfo().extent.height;
+    if (isNew) {
+      layer = ctx->getDevice()->createImageView(
+        ctx->getDevice()->createImage(model->imageInfo(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "gun flash layer"),
+        model->info());
+    }
+    if (isNew || age != 0) {
+      VkClearValue clear = {};
+      clear.color.float32[3] = 1.0f;
+      ctx->DxvkContext::clearRenderTarget(layer, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+      drawn = draw;
+    }
+    const float nearest = std::min(drawn.distance, draw.distance);
+    if (draw.strength > drawn.strength) {
+      drawn = draw;
+    }
+    drawn.distance = nearest;
+    age = 0;
+    drawnMs = GlobalTime::get().absoluteTimeMs();
+    return true;
+  }
+
+  float GunEffectLayer::show(bool held, float& scale) {
+    scale = 1.0f;
+    if (layer == nullptr || age > (held ? 2u : 0u)) {
+      return 0.0f;
+    }
+    // Held only where a frame takes longer than a flash lives, some 40 ms. It spreads and fades as the game's does.
+    const uint64_t passedMs = GlobalTime::get().absoluteTimeMs() - drawnMs;
+    const float shown = age == 0 ? 1.0f : passedMs >= 40u * age ? 1.0f - 0.3f * float(age) : 0.0f;
+    scale += 0.5f * float(age);
+    ++age;
+    return shown;
+  }
+
   static void applyGameParticles(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput) {
     GameParticles& particles = GameParticles::get();
     if (particles.layer == nullptr) {
@@ -416,6 +460,15 @@ namespace dxvk {
     args.zNear        = particles.zNear;
     args.viewportMaxZ = particles.viewportMaxZ;
     args.hasParticles = particles.pending ? 1u : 0u;
+    args.gunZNear        = GameParticles::gunZNear;
+    args.gunViewportMaxZ = GameParticles::gunViewportMaxZ;
+    GunEffectLayer& flash = GunEffectLayer::flash();
+    GunEffectLayer& smoke = GunEffectLayer::smoke();
+    float smokeScale;
+    args.gunFlash         = flash.show(true, args.gunFlashScale);
+    args.gunFlashDistance = flash.drawn.distance;
+    args.gunFlashMiddle   = { flash.drawn.u, flash.drawn.v };
+    args.gunSmokeDistance = smoke.show(false, smokeScale) > 0.0f ? smoke.drawn.distance : 0.0f;
     particles.pending = false;
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
@@ -425,6 +478,9 @@ namespace dxvk {
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
     ctx->bindResourceView(POST_FX_GAME_PARTICLES_SCENE_DEPTH_OUTPUT, particles.sceneDepth, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_PRIMARY_SURFACE_FLAGS_INPUT, rtOutput.m_downscaled.primarySurfaceFlags.view, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_GUN_FLASH_INPUT, flash.layer != nullptr ? flash.layer : particles.layer, nullptr);
+    ctx->bindResourceView(POST_FX_GAME_PARTICLES_GUN_SMOKE_INPUT, smoke.layer != nullptr ? smoke.layer : particles.layer, nullptr);
 
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxGameParticlesShader::getShader());
 
@@ -443,69 +499,13 @@ namespace dxvk {
     return s_fog;
   }
 
-  static void dispatchEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput, const EngineFog::Params& fog, bool sky);
-
-  static void applyEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput) {
-    const EngineFog::Params fog = EngineFog::get().read();
-    // [EngineFog.use]: a steady scene must read empty=0 or empty=calls, never in between.
-    static uint32_t s_fogCalls = 0, s_fogEmpty = 0;
-    s_fogEmpty += fog.k[0][3] > 0.0f ? 0 : 1;
-    if (++s_fogCalls == 200) {
-      Logger::info(str::format("[EngineFog.use] calls=200 empty=", s_fogEmpty, " k0=", fog.k[0][0], ",", fog.k[0][1], ",", fog.k[0][2], ",", fog.k[0][3], " k1=", fog.k[1][0], ",", fog.k[1][3]));
-      s_fogCalls = s_fogEmpty = 0;
-    }
-    dispatchEngineFog(ctx, rtOutput, fog, false);
-    // Every layer of the 3D skybox is fogged alike, down to the dome behind them all, so
-    // fogging the finished sky once comes to the same.
-    dispatchEngineFog(ctx, rtOutput, EngineFog::sky().read(), true);
-  }
-
-  static void dispatchEngineFog(Rc<RtxContext> ctx, const Resources::RaytracingOutput& rtOutput, const EngineFog::Params& fog, bool sky) {
-    if (!(fog.k[0][3] > 0.0f)) {
-      return;
-    }
-
-    ScopedGpuProfileZone(ctx, "PostFx Engine Fog");
-    ctx->setFramePassStage(RtxFramePassStage::PostFX);
-
-    const RtCamera& camera = ctx->getSceneManager().getCamera();
-    const auto cornerRay = [&](double x, double y) {
-      Vector4d view = camera.getProjectionToView() * Vector4d(x, y, 0.5, 1.0);
-      const double depth = std::abs(view.z);
-      const Vector4d ray = camera.getViewToWorld() * Vector4d(view.x / depth, view.y / depth, view.z / depth, 0.0);
-      return Vector3(float(ray.x), float(ray.y), float(ray.z));
-    };
-    const Vector3 topLeft = cornerRay(-1.0, 1.0);
-    const Vector3 right = cornerRay(1.0, 1.0) - topLeft;
-    const Vector3 down = cornerRay(-1.0, -1.0) - topLeft;
-
-    PostFxEngineFogArgs args = {};
-    static_assert(sizeof(args) == 128 && sizeof(fog) == 80);
-    std::memcpy(&args, &fog, sizeof(fog));
-    args.rayCorner = { topLeft.x, topLeft.y, topLeft.z, sky ? 0.0f : float(camera.getPosition().z) };
-    args.rayRight  = { right.x, right.y, right.z, 500000.0f };   // NRDContext::getNrdArgs puts misses one unit beyond this
-    args.rayDown   = { down.x, down.y, down.z, sky ? 1.0f : 0.0f };
-
-    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
-    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-    ctx->pushConstants(0, sizeof(args), &args);
-    ctx->bindResourceView(POST_FX_ENGINE_FOG_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
-    ctx->bindResourceView(POST_FX_ENGINE_FOG_COLOR_INPUT_OUTPUT, inOutColorTexture.view, nullptr);
-    ctx->bindResourceView(POST_FX_ENGINE_FOG_SHARED_FLAGS_INPUT, rtOutput.m_downscaled.sharedFlags.view, nullptr);
-    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxEngineFogShader::getShader());
-
-    const VkExtent3D workgroups = util::computeBlockCount(inOutColorTexture.image->info().extent, VkExtent3D { POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1 });
-    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-  }
-
   void DxvkPostFx::dispatchHeatHaze(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
     const Resources::RaytracingOutput& rtOutput)
   {
-    // In the game's order: the fog is part of its surfaces, the particles go over those, and
-    // the haze bends it all.
-    applyEngineFog(ctx, rtOutput);
+    // In the game's order: the fog is part of its surfaces (composite.comp.slang), the particles
+    // go over those, and the haze bends it all.
     applyGameParticles(ctx, rtOutput);
 
     HeatHaze& haze = HeatHaze::get();

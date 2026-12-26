@@ -883,7 +883,7 @@ float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample lightSample, RAB_Sur
   SurfaceMaterialInteractionSplitWeight weight = opaqueSurfaceMaterialInteractionCalcProjectedWeight(
     surface.opaqueSurfaceMaterialInteraction, surface.minimalRayInteraction, L);
 
-  const vec3 scatteredRadiance = lightSample.radiance * (weight.diffuseReflectionWeight + weight.specularReflectionWeight + weight.diffuseTransmissionWeight);
+  const vec3 scatteredRadiance = lightSample.radiance * (weight.diffuseReflectionWeight + weight.specularReflectionWeight * lightSample.specularScale + weight.diffuseTransmissionWeight);
   float targetPdf = calcBt709Luminance(scatteredRadiance) / lightSample.solidAnglePdf;
 
   // Make sure we don't produce any weird PDF values which then propagate through ReSTIR

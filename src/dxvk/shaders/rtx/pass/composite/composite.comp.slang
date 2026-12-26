@@ -441,6 +441,51 @@ vec3 integrateVolumetricTransmittance(
   return accumulatedTransmittance;
 }
 
+// The game's own distance fog, as its surface shaders apply it to their finished light
+// (read out of FS_dc9fe386c04fec32cd31d3f21339b64a94998ba1). Returns its colour and coverage.
+//
+//   k0 = density below the fog's bottom height, density above its top, top - bottom, most coverage
+//   k1 = fog colour, offset added to the distance
+//   k2 = colour added towards the sun, start of that
+//   k3 = sun direction, scale of that
+//   k4 = bottom height, top height, 1 / (top - bottom)
+//
+// ray goes from the camera to the surface. sky picks the 3D skybox camera's fog.
+vec4 calculateEngineFog(vec3 ray, bool sky)
+{
+  EngineFogArgs fog = cb.engineFog;
+  if (sky)
+  {
+    fog = cb.engineSkyFog;
+  }
+  if (!(fog.k0.w > 0.0f))
+  {
+    return vec4(0.0f);
+  }
+
+  const float eps = 1e-5f;
+  const float rayLength = length(ray);
+  const float cameraHeight = sky ? 0.0f : cameraGetWorldPosition(cb.camera).z;
+  const float surfaceHeight = cameraHeight + ray.z;
+  const float travelled = max(rayLength + fog.k1.w, eps);
+
+  // How much of the way lies below the bottom, between the two heights, and above the top.
+  const float high = max(surfaceHeight, cameraHeight);
+  const float low = min(surfaceHeight, cameraHeight);
+  const vec2 share = saturate((fog.k4.xy - low) / max(high - low, eps));
+  const float below = travelled * share.x;
+  const float between = travelled * share.y - below;
+  const float above = travelled - travelled * share.y;
+
+  const vec2 climb = saturate(vec2(high - low, low - fog.k4.x) * fog.k4.z) * fog.k0.z;
+  const float amount = (between * climb.x / travelled * 0.5f + climb.y + fog.k0.x) * between
+                     + above * fog.k0.y + below * fog.k0.x;
+  const float coverage = (1.0f - exp2(-amount)) * fog.k0.w;
+
+  const float towardsSun = saturate((dot(fog.k3.xyz, ray / max(rayLength, eps)) - fog.k2.w) * fog.k3.w);
+  return vec4(fog.k1.xyz + fog.k2.xyz * towardsSun * towardsSun, coverage);
+}
+
 void applyVolumetricLighting(
   uint2 pixelCoordinate,
   inout RNG randomState,
@@ -612,8 +657,13 @@ void applyVolumetricLighting(
 
       if (surface.hasEmissive)
       {
-        alphaBlendOutput += sharedRadiance;
+        // NV-DXVK: The rest of it is in the background, which is multiplied by backgroundAlpha.
+        alphaBlendOutput += sharedRadiance * (1.0f - backgroundAlpha);
       }
+
+      // The game fogs a see-through surface for its own distance. Clouds are in the 3D skybox.
+      const vec4 engineFog = calculateEngineFog(primaryRayDirections.worldDirection * surface.hitT, surface.isUnlitCloud);
+      alphaBlendOutput = lerp(alphaBlendOutput, engineFog.rgb * (1 - backgroundAlpha), engineFog.a);
     }
 
     updateAlphaBlendDebugView(pixelCoordinate, surface);
@@ -981,7 +1031,17 @@ vec4 compositeResult(
 
   // Apply fog 
   vec3 fogRadiance;
-  const float fogTransmittance = applyFog(viewDistance, radianceScale, radianceOutput, fogRadiance);
+  float fogTransmittance = applyFog(viewDistance, radianceScale, radianceOutput, fogRadiance);
+
+  // The game fogs every surface before the glass in front of it is drawn. What the 3D skybox's camera
+  // drew, and nothing at all, has that camera's fog: all its layers are fogged alike, down to the dome.
+  const bool isEngineSky = primaryLinearViewZ == cb.primaryDirectMissLinearViewZ || geometryFlags.isSkyCamera;
+  vec4 engineFog = calculateEngineFog(primaryRayDirections.worldDirection * viewDistance, isEngineSky);
+  engineFog.rgb *= radianceScale;
+  radianceOutput = lerp(radianceOutput, engineFog.rgb, engineFog.a);
+  fogRadiance = lerp(fogRadiance, engineFog.rgb, engineFog.a);
+  fogTransmittance *= 1.0f - engineFog.a;
+
   sampledRadiance *= fogTransmittance;
   if (isSparseMiss)
   {

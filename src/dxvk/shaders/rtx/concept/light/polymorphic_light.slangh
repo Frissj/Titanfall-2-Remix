@@ -133,6 +133,9 @@ LightSample decodedPolymorphicLightSampleArea(
 {
   LightSample lightSample = decodedPolymorphicLightSampleShape(decodedPolymorphicLight, sampleCoordinates, viewSurfaceInteraction);
   lightSample.shadowExcludedRayMask = (decodedPolymorphicLight.data3.w >> lightFlagShadowExcludedRayMaskOffset) & lightFlagShadowExcludedRayMaskBits;
+  lightSample.specularScale = uint(decodedPolymorphicLight.polymorphicType) == uint(lightTypeSphere)
+    ? uint16BitsToF32(unpack16(decodedPolymorphicLight.data0.w).y)
+    : 1.0f;
 
   return lightSample;
 }

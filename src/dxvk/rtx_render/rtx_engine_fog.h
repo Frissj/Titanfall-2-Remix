@@ -5,7 +5,7 @@
 namespace dxvk {
 
   // The level's distance fog, c_fogParams k0..k4 as the main camera last had it. The game's
-  // surface shaders apply it themselves; DxvkPostFx applies it to Remix's picture instead.
+  // surface shaders apply it themselves; composite.comp.slang applies it to Remix's surfaces instead.
   // Written by captureEngineFog in d3d11_rtx.cpp on the game's threads, read on the CS thread.
   struct EngineFog {
     struct Params { float k[5][4]; };

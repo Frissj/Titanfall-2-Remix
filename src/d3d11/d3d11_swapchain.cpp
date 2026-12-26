@@ -624,6 +624,8 @@ namespace dxvk {
       common->rebuildScene();
       immediateContext->m_rtxBlock.create(immediateContext);
       immediateContext->m_rtx.Initialize();
+      // The game binds only what changes, so a slot the old code damaged would stay damaged.
+      immediateContext->RestoreState();
     }
     const auto t5 = std::chrono::steady_clock::now();
 

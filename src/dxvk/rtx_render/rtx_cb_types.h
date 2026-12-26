@@ -58,6 +58,8 @@ namespace dxvk {
     float    range = 0.0f;
     float    linear = 0.0f;            // attenLinear and attenQuadratic, over distance / range
     float    quadratic = 0.0f;
+    float    specular = 1.0f;          // specularIntensity: 0 lights surfaces but never shows in reflections
+    bool     castsShadows = true;
   };
 
   struct RtxLegacyLight {

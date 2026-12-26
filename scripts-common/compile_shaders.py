@@ -11,7 +11,9 @@ import time
 import threading
 import zlib
 import ctypes
+import hashlib
 import depfile
+import shader_cache
 
 report_lock = threading.Lock()
 task_lock = threading.Lock()
@@ -38,7 +40,7 @@ parser.add_argument('-only', required=False, type=str, dest='only',
                     help='File listing the shader names to compile, one per line. Out of date shaders not in it are left out of date.')
 parser.add_argument('-debuginfo', action='store_true', dest='debuginfo')
 parser.add_argument('-minify', nargs='?', const=0, default=None, type=int, choices=[0, 1], dest='minify',
-                    help='Run spirv-opt on compiled shaders. 0: strips the debug info and optimizes ids for compression (default), 1: additionally applies -O optimization passes.')
+                    help='Run spirv-opt on compiled shaders. 0: strips the debug info (default), 1: additionally applies -O optimization passes and renumbers ids for compression.')
 parser.add_argument('-package', required=False, type=str, dest='package', default=None,
                     help='Packs all compiled .spv shaders and compresses the result into a package at this path.')
 parser.add_argument('-blobcompress', required=False, type=str, dest='blobcompress', default=None,
@@ -92,7 +94,10 @@ if useOptConfig and not os.path.isfile(spirvOptConfig):
     sys.exit(f'Error: spirv-opt config not found at {spirvOptConfig}')
 
 spirvOptConfigFlag = f'-Oconfig="{spirvOptConfig}"' if useOptConfig else ''
-spirvOptFlags = f' --target-env=vulkan1.2 --scalar-block-layout {spirvOptConfigFlag} --cfg-cleanup --unify-const --remove-duplicates --eliminate-dead-const --canonicalize-ids --strip-nonsemantic'
+# --canonicalize-ids only renumbers ids so that the package compresses better, and takes longer than compiling the shader
+# (15 s against 11 s for integrate_indirect_miss), so only full minification does it.
+spirvOptIdsFlag = '--canonicalize-ids' if useOptConfig else ''
+spirvOptFlags = f' --target-env=vulkan1.2 --scalar-block-layout {spirvOptConfigFlag} --cfg-cleanup --unify-const --remove-duplicates --eliminate-dead-const {spirvOptIdsFlag} --strip-nonsemantic'
 
 tools = [args.glslang, args.slangc, slangDll, __file__]
 if args.minify is not None:
@@ -159,6 +164,7 @@ class Task:
     inputs = []
     commands = []
     customName = None
+    seconds = 0     # Expected duration. The longest start first.
 
     def needsBuild(self):
         if args.force:
@@ -245,34 +251,57 @@ class Task:
             return os.path.basename(self.outputs[0])
         return "<UnknownTask>"
 
-# Bytes of memory a new process can still get.
-def freeMemory():
-    if os.name != 'nt':
-        return sys.maxsize
-    # MEMORYSTATUSEX: length and load as 32 bit, then total/free for physical, page file, virtual, and extended.
-    status = (ctypes.c_uint64 * 8)()
-    ctypes.cast(status, ctypes.POINTER(ctypes.c_uint32))[0] = ctypes.sizeof(status)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(status):
-        return sys.maxsize
-    return min(status[2], status[4])
+shaderCache = shader_cache.Cache()
+# A build compiles C++ at the same time, a live reload has only the game beside it.
+memoryPool = shader_cache.Pool((2 if args.only else 4) << 30)
+compilerHash = None
 
-start_lock = threading.Lock()
-runningTasks = 0
+# Compiles a slang shader, unless the same preprocessed source was compiled with the same flags before.
+# command writes destFile and depFile, postCommands then change destFile in place.
+# recipe holds everything else the result depends on.
+def createSlangStep(shaderName, inputFile, command, preprocessCommand, postCommands, recipe, destFile, depFile, useCache):
+    def step():
+        step.__name__ = 'slangc'
+        key = None
+        if useCache:
+            started = time.time()
+            process = subprocess.run(preprocessCommand, stdout = subprocess.PIPE, stderr = subprocess.DEVNULL)
+            # The compile reports what is wrong with a source that does not preprocess.
+            if process.returncode == 0:
+                key = hashlib.sha256(f'{shader_cache.FORMAT}\n{compilerHash}\n{recipe}\n'.encode() + process.stdout).hexdigest()
+                cached = shaderCache.get(key)
+                if cached is not None:
+                    dependencies = shader_cache.scan_dependencies(inputFile, args.includes)
+                    with open(destFile, 'wb') as file:
+                        file.write(cached)
+                    shader_cache.write_depfile(depFile, destFile, dependencies)
+                    step.__name__ = 'cached'
+                    return (0, '')
 
-# The C++ compiles at the same time, and slangc crashes without a message when memory runs out.
-# So with little memory left, no shader starts until a running one is done.
-# ponytail: looks at free memory only when starting, not at how much the running ones will still grow.
-def waitForMemory():
-    global runningTasks
-    with start_lock:
-        while runningTasks > 0 and not terminate and freeMemory() < (4 << 30):
-            time.sleep(0.5)
-        with task_lock:
-            runningTasks += 1
+        returnCode, output, seconds, peak = memoryPool.run(command, shaderCache.memory(shaderName),
+                                                           shaderCache.seconds(shaderName), lambda: terminate)
+        if returnCode != 0:
+            return (returnCode, output)
+        shaderCache.measured(shaderName, seconds, peak)
+
+        for postCommand in postCommands:
+            process = subprocess.run(postCommand, stdout = subprocess.PIPE, stderr = subprocess.STDOUT)
+            output += process.stdout.decode('utf-8', errors = 'replace').strip()
+            if process.returncode != 0:
+                return (process.returncode, output)
+
+        # A source saved in between may be in the result but not in the key.
+        if key is not None:
+            with open(depFile, 'r') as file:
+                dependencies = depfile.parse(file.readlines(), destFile)
+            if dependencies and all(os.path.getmtime(x) < started for x in dependencies):
+                with open(destFile, 'rb') as file:
+                    shaderCache.put(key, file.read())
+        return (0, output)
+    return step
 
 def runTasks(tasks):
     global terminate
-    global runningTasks
     while True:
         if terminate:
             break
@@ -297,15 +326,11 @@ def runTasks(tasks):
         # Not necessary anymore
         maxAttempts = 1
         for attempt in range(maxAttempts):
-            waitForMemory()
             try:
                 exitCode, output, lastCommand = task.build()
             except:
                 terminate = True
                 raise
-            finally:
-                with task_lock:
-                    runningTasks -= 1
 
             if len(output):
                 printFromThread(f'\n{lastCommand} output for {task.getName()}:\n{output}')
@@ -527,17 +552,30 @@ def createSlangTask(inputFile, variantSpec):
 
     script_dir = os.path.dirname(os.path.realpath(__file__))
 
-    task.commands = [command1]
+    postCommands = []
 
     if args.minify is not None:
-        task.commands.append(f'{spirvOpt} {spirvOptFlags} {destFile} -o {destFile}')
+        postCommands.append(f'{spirvOpt} {spirvOptFlags} {destFile} -o {destFile}')
 
     # NV-DXVK: post-process the .spv to inject StorageImage{Read,Write}
     # WithoutFormat capability declarations slangc fails to auto-emit.
     # See add_spirv_capabilities.py for details. Runs in-place; idempotent.
     # Last step to touch the .spv, so the header and the package both get the result.
     add_caps_script = os.path.join(script_dir, 'add_spirv_capabilities.py')
-    task.commands.append(f'"{sys.executable}" "{add_caps_script}" {destFile}')
+    postCommands.append(f'"{sys.executable}" "{add_caps_script}" {destFile}')
+
+    # The preprocessed source stands for the files, so the result does not depend on any path.
+    recipe = command1
+    for path in [includePaths, f'-depfile {depFile}', f'-o {destFile}', inputFile, args.slangc]:
+        recipe = recipe.replace(path, '')
+    recipe += f'\n{args.minify} {spirvOptFlags if args.minify is not None else ""}'
+
+    # Debug info names files and lines, which the preprocessed source does not have.
+    hasDebugInfo = bool(slangDebugFlags) or variantName in SHADER_SOURCE_DEBUG_INFO or generateSlangRepro
+    preprocessCommand = command1.replace(f'-depfile {depFile}', '').replace(f'-o {destFile}', '') + ' -E'
+    task.seconds = shaderCache.seconds(variantName)
+    task.commands = [createSlangStep(variantName, inputFile, command1, preprocessCommand, postCommands, recipe,
+                                     destFile, depFile, bool(shaderCache.path) and not args.force and not hasDebugInfo)]
 
     # -binary switch just writes the SPV binary. With a package the headers are empty, see writeEmptyHeaders.
     if not args.binary and not args.package:
@@ -956,15 +994,17 @@ if onlyShaders is not None:
 
 if len(tasks):
     threads = []
-    # Cap parallelism: each slangc subprocess can consume 1-2 GB of RAM
-    # while compiling heavy raygen variants (NRC + WBOIT + path tracing).
-    # On many-core hosts cpu_count() spawns enough concurrent slangcs to
-    # exhaust system memory, manifesting as access-violation / stack-
-    # overflow crashes (0xC0000005 / 0xC0000409) inside slangc with no
-    # output. Cap at 4 to stay under that ceiling on typical 16-32 GB
-    # workstations. Override via SLANG_MAX_JOBS env var if needed.
+    tasks.sort(key = lambda task: -task.seconds)
+    # spirv-opt and the script below change the result, so they are part of what compiles it.
+    toolDir = os.path.dirname(args.slangc)
+    compilerHash = shader_cache.hash_files(
+        [args.slangc] + [os.path.join(toolDir, x) for x in ['slang.dll', 'slang-glslang.dll', 'slang-glsl-module.dll']] +
+        [spirvOpt + ('.exe' if os.name == 'nt' else ''), spirvOptConfig,
+         os.path.join(os.path.dirname(os.path.abspath(__file__)), 'add_spirv_capabilities.py')])
+    # Memory is what limits this on most machines, and memoryPool looks after that: slangc crashes
+    # (0xC0000005 / 0xC0000409) with no output when it runs out.
     threadCount = (
-        min(int(os.environ.get('SLANG_MAX_JOBS', '4')), multiprocessing.cpu_count())
+        min(int(os.environ.get('SLANG_MAX_JOBS', '16')), multiprocessing.cpu_count())
         if args.parallel else 1
     )
     for i in range(threadCount):
@@ -974,6 +1014,7 @@ if len(tasks):
         
     for thread in threads:
         thread.join()
+    shaderCache.close()
 
 if terminate:
     sys.exit(1)

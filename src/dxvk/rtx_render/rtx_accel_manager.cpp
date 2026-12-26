@@ -8976,6 +8976,18 @@ namespace dxvk {
           currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
           assert(dataOffset == kSurfaceGPUSize);
 
+          // Surface::skipsBackFace (data13.z bit 28): a blended surface whose back the game never draws.
+          // Shadow rays do not cull, so without it they count both faces of a pane. It is written here
+          // because the culling lives on the instance, not on RtSurface.
+          if (!currentSurface.alphaState.isBlendingDisabled && !currentSurface.alphaState.isFullyOpaque &&
+              (currentInstance.getVkInstance().flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) == 0) {
+            constexpr size_t kTextureFlagsOffset = 13 * 16 + 8;
+            uint32_t textureFlags;
+            std::memcpy(&textureFlags, m_surfaceDelta.scratch() + kTextureFlagsOffset, sizeof(textureFlags));
+            textureFlags |= 1u << 28;
+            std::memcpy(m_surfaceDelta.scratch() + kTextureFlagsOffset, &textureFlags, sizeof(textureFlags));
+          }
+
           // THE SCORE. `unchanged` implies the mirror vouched for this slot, so
           // comparing against it before commit overwrites it is exact.
           if (unchanged && scoring) {

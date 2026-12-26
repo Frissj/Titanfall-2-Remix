@@ -4498,6 +4498,9 @@ namespace dxvk {
                "Submit TF2's s_globalLights entries to the Remix scene "
                "as RtxLegacyLight every frame. Each populated buffer "
                "entry becomes a Point or Spot light depending on type.");
+    RTX_OPTION("rtx.lights", bool, engineLampShadowFlags, true,
+               "Lamps that Titanfall 2 marks as casting no shadow light through walls, as in the game. "
+               "Off: every lamp casts ray traced shadows.");
     RTX_OPTION("rtx.lights", float, engineLightIntensityScale, 1.0f,
                "Scale factor on captured colour (Diffuse RGB) before "
                "feeding to RtxLegacyLight. TF2 stores HDR-pre-scaled "

@@ -1483,6 +1483,15 @@ namespace dxvk {
     }
   }
 
+  // Binds a game buffer to a shader. The game's meshes start anywhere, but a storage buffer must
+  // start at a multiple of minStorageBufferOffsetAlignment (16). Returns how many 32-bit words
+  // further on the data now starts, for the shader's offset.
+  static uint32_t bindAligned(const Rc<DxvkContext>& ctx, uint32_t slot, const DxvkBufferSlice& slice) {
+    const VkDeviceSize shift = slice.offset() & 15;
+    ctx->bindResourceBuffer(slot, DxvkBufferSlice(slice.buffer(), slice.offset() - shift, slice.length() + shift));
+    return uint32_t(shift / 4);
+  }
+
   void RtxGeometryUtils::interleaveGeometry(
     const Rc<DxvkContext>& ctx,
     const RasterGeometry& input,
@@ -1792,13 +1801,16 @@ namespace dxvk {
     // The color0 slot is StructuredBuffer<uint32_t> which preserves all bits.
     const bool posNeedsUintRead = (args.positionFormat == interleaver::SupportedVkFormats::VK_FORMAT_R32G32_UINT);
     if (posNeedsUintRead) {
-      // Set color0 params for the position read (uint buffer redirect),
-      // but DON'T set hasColor0 = true — that would make the interleaver
-      // write an extra color float per vertex, misaligning the output stride.
-      // The color0 buffer is only used as a READ source for position decode.
-      args.color0Offset = args.positionOffset;
-      args.color0Stride = args.positionStride;
-      args.color0Format = args.positionFormat;
+      // The shader reads the position there with the position's own offset and stride. The colour
+      // is read from the same binding when it is in the same vertex stream, which is where the
+      // game keeps it: its alpha is what fades the edges of clouds and mist.
+      // ponytail: a colour in a stream of its own stays white; it would need a second uint binding.
+      const bool sharesStream = hasColor0 && input.positionBuffer.matches(input.color0Buffer);
+      args.color0Offset = sharesStream ? input.color0Buffer.offsetFromSlice() / 4 : args.positionOffset;
+      args.color0Stride = sharesStream ? input.color0Buffer.stride() / 4 : args.positionStride;
+      args.color0Format = sharesStream ? input.color0Buffer.vertexFormat() : args.positionFormat;
+      if (hasColor0 && !sharesStream)
+        ONCE(Logger::warn("[rtx-interleaver] vertex colour is in a stream of its own next to a packed position, left white"));
       mustUseGPU = true;
     } else if (hasColor0) {
       mustUseGPU |= input.color0Buffer.isPendingGpuWrite() || input.color0Buffer.mapPtr() == nullptr;
@@ -1996,7 +2008,7 @@ namespace dxvk {
       }
       ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_OUTPUT, DxvkBufferSlice(output.buffer));
 
-      ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT, input.positionBuffer);
+      args.positionOffset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT, input.positionBuffer);
       if (hasNormals) {
         // NV-DXVK TF2: Vulkan SSBO bindings require pBufferInfo[i].offset to
         // be a multiple of minStorageBufferOffsetAlignment (16 on NV). TF2's
@@ -2017,7 +2029,7 @@ namespace dxvk {
         args.normalOffset += static_cast<uint32_t>(deltaBytes / 4u);
       }
       if (hasTexcoord)
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT, input.texcoordBuffer);
+        args.texcoordOffset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT, input.texcoordBuffer);
       if (posNeedsUintRead) {
         // NV-DXVK: Bind position buffer to color0 slot for uint-typed access
         static uint32_t sBindLog = 0;
@@ -2029,9 +2041,9 @@ namespace dxvk {
             " c0off=", args.color0Offset, " c0stride=", args.color0Stride,
             " posStride=", args.positionStride, " posOff=", args.positionOffset));
         }
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.positionBuffer);
+        args.color0Offset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.positionBuffer);
       } else if (hasColor0) {
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.color0Buffer);
+        args.color0Offset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.color0Buffer);
       }
 
       // NV-DXVK: Always bind bone slots (Vulkan requires all declared bindings bound).
@@ -2040,8 +2052,8 @@ namespace dxvk {
         ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX, input.boneMatrixBuffer);
         ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX, input.boneIndexBuffer);
       } else {
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX, input.positionBuffer);
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX, DxvkBufferSlice(input.positionBuffer.buffer(), input.positionBuffer.offset(), std::min<VkDeviceSize>(input.positionBuffer.length(), 16)));
+        bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX, input.positionBuffer);
+        bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX, input.positionBuffer);
       }
       // NV-DXVK: bind bone-weight slot (required by shader layout even when
       // unused). Real stream for weighted skinning, position buffer as dummy

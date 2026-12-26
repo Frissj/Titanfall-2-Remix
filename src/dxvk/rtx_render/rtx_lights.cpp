@@ -246,7 +246,7 @@ void RtSphereLight::writeGPUData(unsigned char* data, std::size_t& offset, uint3
   writeGPUHelper(data, offset, m_position.z);
   assert(m_radius < FLOAT16_MAX);
   writeGPUHelper(data, offset, glm::packHalf1x16(m_radius));
-  writeGPUPadding<2>(data, offset);
+  writeGPUHelper(data, offset, glm::packHalf1x16(m_fade.specular));   // LightSample::specularScale
 
   writeGPUHelper(data, offset, packLogLuv32(m_radiance));
 
@@ -267,7 +267,7 @@ void RtSphereLight::writeGPUData(unsigned char* data, std::size_t& offset, uint3
 
   // Note: Sphere light type (0) + shaping enabled flag
   uint32_t flags = lightTypeSphere << 29; // Light Type at bits 29,30,31.
-  flags |= shadowExcludedRayMask << lightFlagShadowExcludedRayMaskOffset;
+  flags |= (m_fade.castsShadows ? shadowExcludedRayMask : lightFlagShadowExcludedRayMaskBits) << lightFlagShadowExcludedRayMaskOffset;
   flags |= m_shaping.getEnabled() ? 1 << 0 : 0 << 0; // Shaping enabled flag at bit 0
   flags |= m_fade.mode << 1; // RtLampFade mode at bits 1,2,3.
   writeGPUHelper(data, offset, flags);

@@ -30,6 +30,7 @@
 #include "rtx_context.h"
 #include "rtx_atmosphere.h"
 #include "rtx_engine_sun.h"
+#include "rtx_engine_fog.h"
 #include "rtx_options.h"
 #include "rtx_ray_reconstruction.h"
 #include "rtx_restir_gi_rayquery.h"
@@ -260,7 +261,7 @@ namespace dxvk {
   }
 
   Rc<DxvkBuffer> CompositePass::getCompositeConstantsBuffer() {
-    if (m_compositeConstants == nullptr) {
+    if (m_compositeConstants == nullptr || m_compositeConstants->info().size < sizeof(CompositeArgs)) {   // a live patch may grow it
       createConstantsBuffer();
     }
     assert(m_compositeConstants != nullptr);
@@ -625,6 +626,14 @@ namespace dxvk {
     compositeArgs.skyUseProbeForPrimaryRays = skyUseProbeForPrimaryRays();
 
     const bool sparseRenderingEnabled = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+
+    const EngineFog::Params engineFog = EngineFog::get().read();
+    const EngineFog::Params engineSkyFog = EngineFog::sky().read();
+    // The second half fails when C++ pads in front of the fog, which the shader would not.
+    static_assert(sizeof(EngineFogArgs) == sizeof(EngineFog::Params)
+      && offsetof(CompositeArgs, engineFog) == offsetof(CompositeArgs, apPad3) + sizeof(uint32_t));
+    memcpy(&compositeArgs.engineFog, &engineFog, sizeof(engineFog));
+    memcpy(&compositeArgs.engineSkyFog, &engineSkyFog, sizeof(engineSkyFog));
 
     Rc<DxvkBuffer> cb = getCompositeConstantsBuffer();
     ctx->writeToBuffer(cb, 0, sizeof(CompositeArgs), &compositeArgs);

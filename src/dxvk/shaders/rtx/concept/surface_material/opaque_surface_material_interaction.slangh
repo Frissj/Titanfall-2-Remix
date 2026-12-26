@@ -542,6 +542,78 @@ bool isUnlitSheet(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
          subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -2048.0f;
 }
 
+// captureLitLayer in d3d11_rtx.cpp: glass and stickers with an opacity mask or a painted opacity. Nothing flows.
+bool isLitLayer(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -4096.0f;
+}
+
+// captureGlowLayer in d3d11_rtx.cpp: embers and the like, glowing through a moving mask. Only the mask flows.
+bool isGlowLayer(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -8192.0f;
+}
+
+// readFireCards in d3d11_rtx.cpp: the game's particle cards, traced for the light they give.
+bool isFireCard(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -16384.0f;
+}
+
+// How much more light a flame or a bolt throws into the scene than its picture shows. The game paints them for the
+// screen, where white is as bright as it gets; the real things are far brighter than the paper they light.
+static const float kFireLightGain = 10.0f;
+static const float kFireLightMax = 25.0f;  // some strips are painted at 12 or more already; the gain stops here
+static const float kArcLightGain = 80.0f;  // on top of that, for blue particles: electricity
+
+// The light of a flame, spark or bolt. The camera sees the game's own brightness; everything else that looks at it
+// (bounces, reflections, light samples) gets the gain, in full from white up and not at all for faint glows.
+vec3 fireLight(const vec3 radiance)
+{
+#ifdef RAY_TRACING_PRIMARY_RAY
+  return radiance;
+#else
+  const float brightest = max(radiance.r, max(radiance.g, radiance.b));
+  const float gain = lerp(1.0f, kFireLightGain, saturate((brightest - 0.1f) / 0.9f));
+  return radiance * max(1.0f, min(gain, kFireLightMax / max(brightest, 1.0f)));
+#endif
+}
+
+// drawsGlowSheet in d3d11_rtx.cpp: flames as a mesh. Flows as a whole, without a normal map.
+bool isGlowSheet(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         opaqueSurfaceMaterial.normalTextureIndex == BINDING_INDEX_INVALID &&
+         opaqueSurfaceMaterial.emissiveColorTextureIndex != BINDING_INDEX_INVALID &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius > -512.0f;
+}
+
+// captureLayerBlend in d3d11_rtx.cpp: frosted glass, a layer-blend sheet with an opacity mask (the first
+// distortion texture) that blends to a second albedo (the detail texture). Nothing flows.
+bool isTwoLayerBlend(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -512.0f;
+}
+
+// lerp((albedo, albedo.a * mask), albedo2, weight), as the game's shaders do.
+vec4 blendSecondLayer(
+  const OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  const SurfaceInteraction    surfaceInteraction,
+  const vec4                  firstLayer,
+  const float                 weight)
+{
+  const SubsurfaceMaterial layer1 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
+  vec4 mask = vec4(1.0f);
+  vec4 secondLayer = firstLayer;
+  surfaceMaterialInteractionTextureReadHelper(layer1.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, mask);
+  surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.detailTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, secondLayer);
+  return lerp(vec4(firstLayer.rgb, firstLayer.a * mask.x), secondLayer, weight);
+}
+
 void applyUvDistortion(
   const OpaqueSurfaceMaterial opaqueSurfaceMaterial,
   inout SurfaceInteraction    surfaceInteraction,
@@ -549,10 +621,12 @@ void applyUvDistortion(
   inout vec2                  specGradientX,
   inout vec2                  specGradientY,
   out bool                    isLayerBlend,
-  out float                   layerOpacity)
+  out float                   layerOpacity,
+  out vec3                    glowMask)
 {
   isLayerBlend = false;
   layerOpacity = 1.0f;
+  glowMask = vec3(1.0f);
   if (!hasUvDistortion(opaqueSurfaceMaterial))
   {
     return;
@@ -569,10 +643,31 @@ void applyUvDistortion(
 
   // -1024 marks a layer-blend sheet (rtx_uv_distortion.h): the second texture is not a distortion but says where the foam is.
   const SubsurfaceMaterial layer2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
-  isLayerBlend = layer2.maxSampleRadius == -1024.0f;
-  if (layer2.maxSampleRadius == -2048.0f)
+  isLayerBlend = layer2.maxSampleRadius == -1024.0f || layer2.maxSampleRadius == -512.0f;
+  if (layer2.maxSampleRadius == -16384.0f)
   {
-    // An unlit sheet: no flow, the second texture is its opacity mask. The isUnlitSheet branch below does the rest.
+    return;   // A fire card is read at its own coordinates.
+  }
+  if (layer2.maxSampleRadius == -8192.0f)
+  {
+    // Only the glow's mask is read at uv1 + d; the spec coordinates are the mesh's own.
+    vec4 mask = vec4(1.0f);
+    surfaceInteraction.textureCoordinates = relativeCoordinates + translate * cb.screenSpaceEmissiveTime
+                                          + offset * vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow0);
+    surfaceMaterialInteractionTextureReadHelper(layer2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, mask);
+    glowMask = mask.rgb;
+
+    surfaceInteraction.textureCoordinates = specCoordinates;
+    surfaceInteraction.textureGradientX = specGradientX;
+    surfaceInteraction.textureGradientY = specGradientY;
+    mask = vec4(1.0f);
+    surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.detailTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, mask);
+    layerOpacity = mask.x * (layer2.volumetricAnisotropy > 0.0f ? float(surfaceInteraction.vertexColor.a) : 1.0f);
+    return;
+  }
+  if (layer2.maxSampleRadius <= -2048.0f)
+  {
+    // An unlit sheet or a lit layer: no flow, the second texture is its opacity mask.
     vec4 mask = vec4(1.0f);
     SurfaceInteraction maskInteraction = surfaceInteraction;
     maskInteraction.textureCoordinates = specCoordinates;
@@ -580,6 +675,10 @@ void applyUvDistortion(
     maskInteraction.textureGradientY = specGradientY;
     surfaceMaterialInteractionTextureReadHelper(layer2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, maskInteraction, mask);
     layerOpacity = mask.x;
+    if (layer2.maxSampleRadius == -4096.0f && layer2.volumetricAnisotropy > 0.0f)
+    {
+      layerOpacity *= surfaceInteraction.vertexColor.a;
+    }
     offset = vec2(0.0f);
   }
   else
@@ -982,7 +1081,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   vec2 specGradientY = surfaceInteraction.textureGradientY;
   bool isLayerBlend;
   float layerOpacity;
-  applyUvDistortion(opaqueSurfaceMaterial, surfaceInteraction, specCoordinates, specGradientX, specGradientY, isLayerBlend, layerOpacity);
+  vec3 glowMask;
+  applyUvDistortion(opaqueSurfaceMaterial, surfaceInteraction, specCoordinates, specGradientX, specGradientY, isLayerBlend, layerOpacity, glowMask);
 
   // Sample from each Opaque Surface Material texture
 
@@ -1009,7 +1109,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   if (isLayerBlend)
   {
+    if (isTwoLayerBlend(opaqueSurfaceMaterial))
+    {
+      albedoOpacitySample = blendSecondLayer(opaqueSurfaceMaterial, surfaceInteraction, albedoOpacitySample, 1.0f - layerOpacity);
+      layerOpacity = 1.0f;
+    }
     albedoOpacitySample.a *= layerOpacity * float(surface.tFactor >> 24) / 255.0f;   // c_opacity
+  }
+  else if (isLitLayer(opaqueSurfaceMaterial) || isGlowLayer(opaqueSurfaceMaterial))
+  {
+    albedoOpacitySample.a *= layerOpacity;   // the texture stage multiplies by the rest
   }
 
   const vec2 mainCoordinates = surfaceInteraction.textureCoordinates;
@@ -1177,34 +1286,9 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       && surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.emissiveColorTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, emissiveColorSample, materialLodBias);
   }
   
-  // NV-DXVK: TF2 aux textures.
-  //   lightmap + lightmap2: additive into emissive, sampled at TEXCOORD1
-  //     (lightmap UV) which lives in surfaceInteraction.lightmapTextureCoordinates.
-  //     The interleaver decoded that stream from R32G32_UINT via
-  //     `* 1/65535` (matching VS_e7abcf4e's body); surface_interaction
-  //     interpolated per-hit.  Pre-fix, both lightmaps sampled at the
-  //     albedo UV, which produced random nearby lightmap-atlas pixels and
-  //     visually broken lighting on every BSP wall.
-  //   detail + cloudMask: multiplicative into albedo, sampled at TEXCOORD0
-  //     (albedo UV) like before.
-  // Each read is a no-op when the corresponding texture index is invalid.
-  // Build a temporary SurfaceInteraction for the lightmap reads so the
-  // helper picks up the right UV without changing its public API. Gradients
-  // are inherited from the albedo path — adequate for lightmaps because
-  // their per-face atlas slot is small and HW LOD picks mip 0 regardless;
-  // a future refinement could compute a lightmap-specific Jacobian.
-  SurfaceInteraction lightmapSurfaceInteraction = surfaceInteraction;
-  lightmapSurfaceInteraction.textureCoordinates = surfaceInteraction.lightmapTextureCoordinates;
-  vec4 lightmapSample;
-  const bool lightmapLoaded = surfaceMaterialInteractionTextureReadHelper(
-    opaqueSurfaceMaterial.lightmapTextureIndex,
-    opaqueSurfaceMaterial.samplerIndex,
-    lightmapSurfaceInteraction, lightmapSample);
-  vec4 lightmap2Sample;
-  const bool lightmap2Loaded = surfaceMaterialInteractionTextureReadHelper(
-    opaqueSurfaceMaterial.lightmap2TextureIndex,
-    opaqueSurfaceMaterial.samplerIndex,
-    lightmapSurfaceInteraction, lightmap2Sample);
+  // NV-DXVK: TF2's detail texture multiplies the albedo, read at the albedo's coordinates.
+  // Its lightmaps are not read: they are the light falling on a surface, which is traced here.
+  // They used to be added to the glow, so every glowing wall was lit twice (2026-12-25, grey embers).
   vec4 detailSample;
   const bool detailLoaded = surfaceMaterialInteractionTextureReadHelper(
     opaqueSurfaceMaterial.detailTextureIndex,
@@ -1255,27 +1339,13 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     emissiveColor = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_TINT_FROM_CONSTANT)
       ? linearEmissiveSample * opaqueSurfaceMaterial.emissiveColorConstant
       : linearEmissiveSample;
+    emissiveColor *= glowMask;
   }
   else
   {
     emissiveColor = gammaToLinear(opaqueSurfaceMaterial.emissiveColorConstant);
   }
 
-  // NV-DXVK: additively fold baked lightmap samples into the emissive
-  // channel. This gives TF2 BSP faces their static GI appearance without
-  // requiring real-time lights — surfaces "emit" the light the map-baker
-  // intended, and Remix's BSDF / path tracer handles bounces from there.
-  // lightmap2 is the bumped / HDR range-extension lightmap; both are added
-  // equally at low weight so they compose without blowing out.
-  if (lightmapLoaded)
-  {
-    emissiveColor += lightmapSample.rgb;
-  }
-  if (lightmap2Loaded)
-  {
-    emissiveColor += lightmap2Sample.rgb;
-  }
-  
   // Load Albedo/Opacity
 
   vec3 albedo = opaqueSurfaceMaterial.albedoOpacityConstant.rgb;
@@ -1362,7 +1432,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     // mid-gray sample = no change, brighter/darker texels nudge albedo
     // around the identity.
     // On a flowing liquid this slot carries detailNormalTexture instead (see Load Normal).
-    if (detailLoaded && !cb.disableDetailOverlay && !hasUvDistortion(opaqueSurfaceMaterial))
+    if (detailLoaded && !cb.disableDetailOverlay && (!hasUvDistortion(opaqueSurfaceMaterial) || isLitLayer(opaqueSurfaceMaterial)))
     {
       albedo *= detailSample.rgb * f16vec3(2.0h);
     }
@@ -2144,7 +2214,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       // normalize((xy * 2.86766 - 1.43945) . (T, B) + N). Flowing liquids add a second map's slopes.
       // ponytail: Remix's own octahedral maps (replacement assets) would need a material flag here.
       vec2 slope = vec2(normalSample.xy) * 2.86766f - 1.43945f;
-      if (detailLoaded && hasUvDistortion(opaqueSurfaceMaterial))
+      if (detailLoaded && hasUvDistortion(opaqueSurfaceMaterial)
+          && !isLitLayer(opaqueSurfaceMaterial) && !isGlowLayer(opaqueSurfaceMaterial) && !isTwoLayerBlend(opaqueSurfaceMaterial))
       {
         slope += vec2(detailSample.xy) * 2.86766f - 1.43945f;
       }
@@ -2401,6 +2472,38 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   }
 #endif
 
+  if (isFireCard(opaqueSurfaceMaterial))
+  {
+    // The sprite pixel shaders: texture, or the ramp's colour at the texture's alpha, times brightness and the point's
+    // colour squared, times both alphas. An additive card covers nothing.
+    const SubsurfaceMaterial card = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
+    const SubsurfaceMaterial card2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+    vec4 color = albedoOpacityLoaded ? vec4(albedoOpacitySample) : vec4(0.0f);
+    if (card2.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
+    {
+      vec4 ramp = vec4(0.0f);
+      SurfaceInteraction rampInteraction = surfaceInteraction;
+      rampInteraction.textureCoordinates = vec2(color.a);
+      rampInteraction.textureGradientX = vec2(0.0f);
+      rampInteraction.textureGradientY = vec2(0.0f);
+      surfaceMaterialInteractionTextureReadHelper(card2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, rampInteraction, ramp);
+      color.rgb = ramp.rgb;
+    }
+    const vec3 pointColor = vec3(surfaceInteraction.vertexColor.rgb);
+    const float alpha = saturate(color.a * float(surfaceInteraction.vertexColor.a));
+    vec3 light = fireLight(color.rgb * pointColor * pointColor * vec3(card.volumetricAttenuationCoefficient) * alpha);
+#ifndef RAY_TRACING_PRIMARY_RAY
+    // Blue is hotter than orange: an electric arc or a welding spark outshines a flame many times over, and is much thinner.
+    const float hottest = max(light.r, max(light.g, light.b));
+    light *= lerp(1.0f, kArcLightGain, saturate(2.0f * (light.b - light.r) / max(hottest, 1e-3f)));
+#endif
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
+    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.opacity = card2.volumetricAnisotropy > 0.0f ? 0.0f : alpha;
+    return opaqueSurfaceMaterialInteraction;
+  }
+
   if (surfaceIsEngineAdditive(surface))
   {
     const vec3 cameraPosition = transpose(cb.camera.viewToWorld)[3].xyz;
@@ -2410,7 +2513,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     const vec3 tint = pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
     const float alpha = albedoOpacityLoaded ? float(albedoOpacitySample.a) : 1.0f;
     opaqueSurfaceMaterialInteraction.emissiveRadiance =
-      vec3(covPostGamma) * tint * (alpha * float(surfaceInteraction.vertexColor.a) * fade);
+      fireLight(vec3(covPostGamma) * tint * (alpha * float(surfaceInteraction.vertexColor.a) * fade));
     // Holograms (PS ead00c02) have the same fades, but glow with their scan lines and are tinted:
     //   (min(albedo * detail * 2 * c_albedoTint, c_maxLightingValue) + scan lines * mask * c_emissiveTint) * alpha * fade
     // ponytail: c_emissiveTint stands in for c_albedoTint, equal on every hologram seen, and the
@@ -2454,6 +2557,30 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
     opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
     opaqueSurfaceMaterialInteraction.opacity = sheetOpacity;
+    return opaqueSurfaceMaterialInteraction;
+  }
+
+  if (isGlowSheet(opaqueSurfaceMaterial))
+  {
+    // Everything is read at the flowing coordinates. The texture factor holds c_albedoTint and the instance's
+    // colour in rgb, c_opacity and the instance's alpha in a; the emissive tint has the instance's colour in it.
+    vec4 opacityMask = vec4(1.0f);
+    vec4 emberMask = vec4(1.0f);
+    surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.detailTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, opacityMask);
+    surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.metallicTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, emberMask);
+    const float sheetOpacity = saturate((albedoOpacityLoaded ? float(albedoOpacitySample.a) : 1.0f) * opacityMask.x
+                             * float(surfaceInteraction.vertexColor.a) * tFactor.a);
+    // As for the unlit sheets: the engine's vertex colours are gamma encoded.
+    const vec3 vertexTint = pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
+    const vec3 body = vec3(covPostGamma) * vertexTint * tFactor.rgb;
+    const float maxLighting = max(cb.tf2FogMisc.y, 1.0f);
+    const float brightest = max(body.r, max(body.g, body.b));
+    const float glowOpacity = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_MODULATE_EMISSIVE) != 0u ? sheetOpacity : 1.0f;
+    const vec3 glow = emissiveColorLoaded ? vec3(emissiveColor) * emberMask.rgb * float(opaqueSurfaceMaterial.emissiveIntensity) : vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = fireLight(body * (maxLighting / max(brightest, maxLighting)) * sheetOpacity + glow * glowOpacity);
+    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.opacity = surface.isAdditiveBlend ? 0.0f : sheetOpacity;
     return opaqueSurfaceMaterialInteraction;
   }
 

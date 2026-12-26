@@ -125,6 +125,12 @@ namespace dxvk {
         continue;
       }
       const uint32_t frameLastTouched = light.getFrameLastTouched();
+      // One of the game's own lamps (SceneManager::addLight marks them dynamic). Once it is no longer handed
+      // over it is off, in view or not. A few frames of slack, as not every frame draws the world.
+      if (light.isDynamic && light.getLightAntiCullingType() != RtLightAntiCullingType::MeshReplacement) {
+        it = frameLastTouched + 3 <= currentFrame ? m_lights.erase(it) : std::next(it);
+        continue;
+      }
       if (!RtxOptions::AntiCulling::isLightAntiCullingEnabled() || // It's always True if anti-culling is disabled
           (light.getIsInsideFrustum() ||
            frameLastTouched + RtxOptions::AntiCulling::Light::numFramesToExtendLightLifetime() <= currentFrame)) {

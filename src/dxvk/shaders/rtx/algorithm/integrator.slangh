@@ -323,7 +323,7 @@ void evaluateUnshadowedLight(
     opaqueSurfaceMaterialInteraction, tangentFrame);
 
   diffuseLight = lightSample.radiance * (splitWeight.diffuseReflectionWeight + splitWeight.diffuseTransmissionWeight);
-  specularLight = lightSample.radiance * splitWeight.specularReflectionWeight;
+  specularLight = lightSample.radiance * (lightSample.specularScale * splitWeight.specularReflectionWeight);
 }
 
 float calculateRussianRouletteContinueProbability(

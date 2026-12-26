@@ -120,9 +120,129 @@
 
 #include "rtx_matrix_helpers.h"
 #include "../util/util_fastops.h"
+#include "rtx_geometry_source.h"
 
 // Destructor requires the struct definitions
 #include "rtx_sky.h"
+
+namespace dxvk::geometrysource {
+
+  struct Pending {
+    Range range;   // holds the buffer, so its address cannot be handed out again
+    std::weak_ptr<RasterGeometry::GeometryCapture> draw;
+  };
+
+  // The lock is for isProtected(), which the uploads of new buffers call from other threads.
+  static std::mutex s_mutex;
+  static std::unordered_map<const DxvkBuffer*, std::vector<Pending>> s_pending;
+  static uint32_t s_frameId = UINT32_MAX;
+  static uint32_t s_readableFrameId = UINT32_MAX;
+  static uint64_t s_bytesRead = 0;    // read from the game's buffers, or saved out of them
+  static uint64_t s_bytesSaved = 0;
+  static uint32_t s_frames = 0;
+
+  // Copies the ranges to buffers of their own. Draws that read the same range share the copy.
+  static void save(DxvkContext* ctx, const std::vector<Pending>& ranges) {
+    auto& pool = ctx->getDevice()->getCommon()->getSceneManager().getIndexStashPool();
+    std::vector<std::pair<const Range*, std::shared_ptr<RasterGeometry::IndexGpuStash>>> copies;
+    for (const Pending& pending : ranges) {
+      const auto draw = pending.draw.lock();
+      if (draw == nullptr)
+        continue;
+      const Range& range = pending.range;
+      std::shared_ptr<RasterGeometry::IndexGpuStash> copy;
+      for (const auto& done : copies) {
+        if (done.first->buf == range.buf && done.first->off == range.off && done.first->len == range.len)
+          copy = done.second;
+      }
+      if (copy == nullptr) {
+        copy = pool.acquire(range.len);
+        if (copy == nullptr) {
+          draw->valid = false;   // the bake reads the live buffer and retries
+          ONCE(Logger::warn("[GeometrySource] no memory to save a mesh the game is overwriting"));
+          continue;
+        }
+        if (copies.empty())
+          ctx->emitMemoryBarrier(0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        ctx->copyBuffer(copy->buffer, 0, range.buf, range.off, range.len);
+        copies.emplace_back(&range, copy);
+        s_bytesSaved += range.len;
+      }
+      (range.vtxGroup < 0 ? draw->index : draw->vertex[range.vtxGroup]) = std::move(copy);
+    }
+  }
+
+  void protect(DxvkContext* ctx, uint32_t frameId, const std::shared_ptr<RasterGeometry::GeometryCapture>& draw, const Range& range) {
+    if (s_frameId != frameId) {
+      release();   // a frame that was not ray traced
+      s_frameId = frameId;
+      ++s_frames;
+    }
+    draw->valid = true;
+    s_bytesRead += range.len;
+    // Shaders can write these without a call that names them.
+    if (range.buf->info().usage & (VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) {
+      save(ctx, { Pending { range, draw } });
+      return;
+    }
+    std::lock_guard<std::mutex> lock(s_mutex);
+    s_pending[range.buf.ptr()].push_back(Pending { range, draw });
+  }
+
+  bool isProtected(const Rc<DxvkBuffer>& buffer) {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return s_pending.find(buffer.ptr()) != s_pending.end();
+  }
+
+  void saveBeforeWrite(DxvkContext* ctx, const Rc<DxvkBuffer>& buffer, VkDeviceSize offset, VkDeviceSize size) {
+    std::vector<Pending> overwritten;
+    {
+      std::lock_guard<std::mutex> lock(s_mutex);
+      const auto it = s_pending.find(buffer.ptr());
+      if (it == s_pending.end())
+        return;
+      auto& ranges = it->second;
+      const auto kept = std::stable_partition(ranges.begin(), ranges.end(), [&](const Pending& p) {
+        return p.range.off >= offset + size || offset >= p.range.off + p.range.len;
+      });
+      overwritten.assign(std::make_move_iterator(kept), std::make_move_iterator(ranges.end()));
+      ranges.erase(kept, ranges.end());
+      if (ranges.empty())
+        s_pending.erase(it);
+    }
+    save(ctx, overwritten);
+  }
+
+  void makeUploadsReadable(DxvkContext* ctx, uint32_t frameId) {
+    if (s_readableFrameId == frameId)
+      return;
+    s_readableFrameId = frameId;
+    ctx->emitMemoryBarrier(0,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+  }
+
+  void release() {
+    std::unordered_map<const DxvkBuffer*, std::vector<Pending>> done;
+    {
+      std::lock_guard<std::mutex> lock(s_mutex);
+      done.swap(s_pending);
+    }
+    if (s_frames >= 30) {
+      Logger::info(str::format("[GeometrySource] per frame: readMB=", s_bytesRead / s_frames >> 20,
+        " savedMB=", s_bytesSaved / s_frames >> 20));
+      s_bytesRead = s_bytesSaved = 0;
+      s_frames = 0;
+    }
+  }
+
+}
 
 namespace dxvk {
 
@@ -2436,6 +2556,7 @@ namespace dxvk {
     }
 
     getSceneManager().onFrameEnd(this, rayTracedThisFrame);
+    geometrysource::release();
   }
   
 #ifdef REMIX_DEVELOPMENT
@@ -2695,6 +2816,25 @@ namespace dxvk {
     if (m_frameLastInjected == m_device->getCurrentFrameId()) {
       return;
     }
+
+    // NV-DXVK [GameBindings]: the ray tracing passes bind through the same slots as the game's draws, and
+    // D3D11 bindings stay in force until the game changes them, so give the game its bindings back afterwards.
+    // The HUD and the next frame's sky otherwise read Remix's resources: SHaRC's accumulation buffer is slot 162,
+    // which is the game's vertex shader camera buffer (b2). See dxbc_util.h for the game's slot numbers.
+    struct GameBindingsGuard {
+      explicit GameBindingsGuard(RtxContext& context)
+        : ctx(context), saved(std::make_unique<decltype(RtxContext::m_rc)>(context.m_rc)) { }
+      ~GameBindingsGuard() {
+        ctx.m_rc = std::move(*saved);
+        ctx.m_rcTracked.clear();
+        ctx.m_flags.set(
+          DxvkContextFlag::CpDirtyResources,
+          DxvkContextFlag::GpDirtyResources,
+          DxvkContextFlag::RpDirtyResources);
+      }
+      RtxContext& ctx;
+      std::unique_ptr<decltype(RtxContext::m_rc)> saved;
+    } gameBindingsGuard { *this };
 
     if (!isCameraValid) {
       ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Trying to raytrace but not detecting a valid camera.")));
@@ -5525,6 +5665,9 @@ namespace dxvk {
         rebindStream(g.texcoord1Buffer, 3);
         rebindStream(g.color0Buffer,    4);
         g.sourceIsGpuCapture = true;
+        // What was not copied is still as the draw saw it, and is read where it is.
+        this->spillRenderPass(true);
+        geometrysource::makeUploadsReadable(this, m_device->getCurrentFrameId());
       }
     }
 

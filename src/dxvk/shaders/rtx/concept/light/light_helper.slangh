@@ -37,4 +37,6 @@ struct LightSample
   float solidAnglePdf;
   // Shadow rays toward this sample skip these ray mask bits.
   uint shadowExcludedRayMask;
+  // NV-DXVK: how much of the radiance is reflected, a game lamp's specularIntensity. 1 for every other light.
+  float specularScale;
 };

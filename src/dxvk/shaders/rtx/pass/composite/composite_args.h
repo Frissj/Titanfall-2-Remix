@@ -31,6 +31,15 @@
 #define DENOISER_MODE_RELAX 1
 #define DENOISER_MODE_REBLUR 2
 
+// The game's own distance fog, c_fogParams k0..k4: calculateEngineFog in composite.comp.slang.
+struct EngineFogArgs {
+  vec4 k0;
+  vec4 k1;
+  vec4 k2;
+  vec4 k3;
+  vec4 k4;
+};
+
 struct CompositeArgs {
   Camera camera;
   RayPortalHitInfo rayPortalHitInfos[maxRayPortalCount * 2];
@@ -137,4 +146,9 @@ struct CompositeArgs {
   uint           apPad0;
   uint           apPad1;
   uint           apPad2;
+  uint           apPad3;   // C++ aligns the vec4s below to 16 bytes, the shader does not: keep them on 16 here
+
+  // Last, so that a live patch and its shaders need not arrive together.
+  EngineFogArgs engineFog;
+  EngineFogArgs engineSkyFog;   // the 3D skybox camera's, with its heights relative to the camera
 };

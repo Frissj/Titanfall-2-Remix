@@ -32,8 +32,9 @@ static const uint lightTypeInvalid = lightTypeMask;
 
 static const uint lightTypeCount = 5;
 
-// The light flags word holds the excluded shadow ray mask from this bit on.
-static const uint lightFlagShadowExcludedRayMaskOffset = 1;
+// The light flags word holds the excluded shadow ray mask from this bit on. NV-DXVK: a game lamp's
+// fade mode has bits 1 to 3 (GameFade::mode).
+static const uint lightFlagShadowExcludedRayMaskOffset = 4;
 static const uint lightFlagShadowExcludedRayMaskBits = 0xFF;
 
 #endif // LIGHT_TYPES_H
