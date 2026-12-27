@@ -474,6 +474,12 @@ namespace dxvk {
     }
   }
 
+  void DxvkSubmissionQueue::reportUnexecutedWork() {
+    m_lastError = VK_ERROR_DEVICE_LOST;
+    onGpuCrash("work that finished without being executed");
+    handleDeviceLost();
+  }
+
   void DxvkSubmissionQueue::handleDeviceLost() {
     // Both the submit and finish threads can observe a fatal queue error. Only the first one performs
     // crash handling. Any other thread blocks here until the process is terminated below.

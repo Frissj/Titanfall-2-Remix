@@ -110,8 +110,7 @@ namespace dxvk {
                             uint64_t engineHandle,
                             uint64_t xformHash) {
     if (key == 0ull) {
-      // 0 is the "no record" sentinel on RtInstance::m_residentKey, exactly as
-      // it is on m_batchRecordKey. A record under key 0 could never be
+      // 0 is the "no record" sentinel on RtInstance::m_residentKey. A record under key 0 could never be
       // invalidated through the back-pointer, so it must not exist.
       return;
     }
@@ -195,16 +194,21 @@ namespace dxvk {
         // which is a cost in coverage rather than a visible defect. A narrower
         // test would need to distinguish static glass from effect geometry, and
         // nothing on the instance says which is which.
+        //
+        // One thing does: an object out of the engine's own tables (the level's
+        // water, glass and light shafts) is fixed, is shown every frame, and is
+        // never held without that, so there is no sparse scene behind it.
+        const bool blended = !inst->surface.alphaState.isBlendingDisabled && !inst->m_isEngineListed;
         if (inst->getBillboardCount() != 0u
             || inst->getMaterialType() == MaterialDataType::RayPortal
             || inst->surface.alphaState.isDecal
-            || !inst->surface.alphaState.isBlendingDisabled) {
+            || blended) {
           rec.skipUnsafe = true;
           rec.unsafeWhy |= static_cast<uint8_t>(
               (inst->getBillboardCount() != 0u ? kWhyBillboard : 0u)
             | (inst->getMaterialType() == MaterialDataType::RayPortal ? kWhyPortal : 0u)
             | (inst->surface.alphaState.isDecal ? kWhyDecal : 0u)
-            | (!inst->surface.alphaState.isBlendingDisabled ? kWhyBlend : 0u));
+            | (blended ? kWhyBlend : 0u));
         }
         // NV-DXVK slice 7: GPU-RESIDENT BONES, the skinned class the bone clause
         // below cannot see -- see UnsafeWhy::kWhyGpuBones. Measured by the serve
@@ -607,7 +611,7 @@ namespace dxvk {
       // m_seenCameraTypes on the first stamp of a frame (see its body), so a
       // skip path that omits this silently loses the instance's camera set and
       // breaks portal / view-model logic downstream. Trap 1 in
-      // RESIDENT_SCENE_PLAN.md, already paid for once by pushInstanceRecords.
+      // RESIDENT_SCENE_PLAN.md.
       for (uint32_t c = 0; c < static_cast<uint32_t>(CameraType::Count); ++c) {
         if ((rec->cameraMask & (1u << c)) != 0u) {
           inst->registerCamera(static_cast<CameraType::Enum>(c), frame);
@@ -1319,7 +1323,53 @@ namespace dxvk {
     }
   }
 
+  bool ResidentScene::hold(uint64_t key) {
+    Record* const rec = find(key);
+    if (rec == nullptr || !rec->valid || rec->instances.empty()) {
+      return false;
+    }
+    if (!m_held.insert(key).second) {
+      return true;
+    }
+    rec->frameLastSeen.hold();
+    for (RtInstance* inst : rec->instances) {
+      if (inst == nullptr) {
+        continue;
+      }
+      inst->m_frameLastUpdated.hold();
+      BlasEntry* const blas = inst->isUnlinkedForGC() ? nullptr : inst->getBlas();
+      if (blas != nullptr) {
+        blas->frameLastTouched.hold();
+      }
+    }
+    return true;
+  }
+
+  // Whoever calls it: the owner learns of it through takeLost(), and has forgotten the hold already if it asked itself.
+  void ResidentScene::release(uint64_t key) {
+    if (m_held.erase(key) == 0u) {
+      return;
+    }
+    m_lost.push_back(key);
+    Record* const rec = find(key);
+    if (rec == nullptr) {
+      return;
+    }
+    rec->frameLastSeen.release();
+    for (RtInstance* inst : rec->instances) {
+      if (inst == nullptr) {
+        continue;
+      }
+      inst->m_frameLastUpdated.release();
+      BlasEntry* const blas = inst->isUnlinkedForGC() ? nullptr : inst->getBlas();
+      if (blas != nullptr) {
+        blas->frameLastTouched.release();
+      }
+    }
+  }
+
   void ResidentScene::detachRecord(uint64_t key, Record& record) {
+    release(key);
     for (RtInstance* inst : record.instances) {
       if (inst == nullptr) {
         continue;

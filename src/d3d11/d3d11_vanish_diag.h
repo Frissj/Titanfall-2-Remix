@@ -507,7 +507,9 @@ namespace dxvk { namespace vanish_diag {
     std::chrono::steady_clock::time_point t0;
 
     explicit ScopedCall(CallId i)
-    : id(i), timed(t_isFrameThread) {
+    // Not the calls that only set state: some 12,000 a frame, each cheaper than the two clock reads. Their time now
+    // shows up in [Perf.Gap] after the call before them.
+    : id(i), timed(t_isFrameThread && familyOf(i) != kFamCbSet && familyOf(i) != kFamSrvSet && familyOf(i) != kFamState) {
       g_counts[i].fetch_add(1, std::memory_order_relaxed);
 
       if (!timed)

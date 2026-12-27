@@ -151,6 +151,16 @@ namespace dxvk {
 
     NGFX_GraphicsCapture_InitializeActivity_Vulkan_Params initParams = { NGFX_GraphicsCapture_InitializeActivity_Vulkan_Params_VER };
     result = NGFX_GraphicsCapture_InitializeActivity_Vulkan(&initParams);
+    if (result == NGFX_Result_InvalidState) {
+      // dxgi.dll and d3d11.dll each have their own copy of this class and of the SDK's function table. dxgi.dll gets
+      // here first, and the capture library accepts one initialization per process. The SDK leaves this copy's table
+      // on its "not implemented" stubs when that fails, so fill it from the library that is already running.
+      if (void* libHandle = NGFX_GetLibHandle(NGFX_GRAPHICS_CAPTURE_TARGET_LIB_NAME)) {
+        NGFX_FOR_EACH_VULKAN_FN(NGFX_LOAD_FUNC_TABLE_ENTRY);
+        NGFX_FOR_EACH_GRAPHICS_CAPTURE_FN(NGFX_LOAD_FUNC_TABLE_ENTRY);
+        result = NGFX_Result_Success;
+      }
+    }
     if (result != NGFX_Result_Success) {
       const std::string statusText = resultDetails("InitializeActivity", result);
       setStatusText(statusText);

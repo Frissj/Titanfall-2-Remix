@@ -483,7 +483,8 @@ struct RtSurface {
       writeGPUHelper(data, offset, packedStyles);
     } else {
       writeGPUHelper(data, offset, texcoordBoundsOffset);
-      writeGPUHelper(data, offset, texcoordBoundsBufferIndex);
+      // The buffer index takes the low 16 bits, Surface::fadeDistance the high ones, as a half float.
+      writeGPUHelper(data, offset, (texcoordBoundsBufferIndex & 0xFFFFu) | (uint32_t(glm::packHalf1x16(std::min(fadeDistance, 65000.0f))) << 16));
     }
     // The stride takes the low 8 bits, so the eye data index fits in the same word.
     assert(texcoordBoundsStride <= 0xFF);
@@ -755,6 +756,8 @@ struct RtSurface {
   bool isSkyCamera = false;
   uint32_t objectPickingValue = 0; // NOTE: a value to fill GBUFFER_BINDING_PRIMARY_OBJECT_PICKING_OUTPUT
   uint32_t decalSortOrder = 0; // see: InstanceManager::m_decalSortOrderCounter
+  // Titanfall 2 static props fade out from this distance to 1.1 times it, see isSurfaceClipped. 0: does not fade.
+  float fadeDistance = 0.0f;
 
   // PointInstancer support - this surface may represent multiple instances, one for each transform in instancesToObject.
   // Some API-provided instance transform arrays are not owned by an AssetReplacement and may be destroyed before the

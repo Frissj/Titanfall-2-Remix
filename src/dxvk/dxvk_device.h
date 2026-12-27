@@ -225,6 +225,11 @@ namespace dxvk {
       return m_submissionQueue.getLastError();
     }
 
+    // See DxvkSubmissionQueue::reportUnexecutedWork.
+    void reportUnexecutedWork() {
+      m_submissionQueue.reportUnexecutedWork();
+    }
+
     /**
      * \brief Checks whether this is a UMA system
      *

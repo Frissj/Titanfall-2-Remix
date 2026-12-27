@@ -133,6 +133,12 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(
         return vec3(1.0f);
       }
 
+      float opacity;
+      if (opaqueSurfaceMaterialTryGetOpacity(opacityMaterial, opacitySurface, opacityInteraction, opacity))
+      {
+        return vec3(1.0f - opacity);
+      }
+
       const OpaqueSurfaceMaterialInteraction opacityMaterialInteraction =
         opaqueSurfaceMaterialInteractionCreate(opacityMaterial, opacitySurface, opacityInteraction, rayInteraction, rayInteraction.surfaceIndex, 5u, false);
 
@@ -163,6 +169,15 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(
   if (polymorphicType == surfaceMaterialTypeOpaque)
   {
     const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial, true);
+
+    const bool mayBeThinOpaque =
+      (VisibilityMode & visibilityModeEnableSubsurfaceMaterials) && opaqueSurfaceMaterial.subsurfaceMaterialIndex != SURFACE_INDEX_INVALID;
+    float opacity;
+    if (!mayBeThinOpaque && !(cb.eyeArgs.enableEyes && surface.isEye) &&
+        opaqueSurfaceMaterialTryGetOpacity(opaqueSurfaceMaterial, surface, surfaceInteraction, opacity))
+    {
+      return vec3(1.0f - opacity);
+    }
 
     // Note: Parallax displacement of the hit surface is not needed to evaluate its opacity for visibility.
     const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =

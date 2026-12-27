@@ -4375,9 +4375,7 @@ namespace dxvk {
     // transform onto its instance and the placements are composed at upload --
     // the single-instance test applies, and xformHash covers the list's bytes.
     const DrawCallTransforms& tf = dcs.getTransformData();
-    const bool splitFanout =
-      RtxOptions::splitFanoutInstances() && tf.isFanoutBatch
-      && tf.instancesToObject != nullptr && tf.instancesToObject->size() > 1;
+    const bool splitFanout = RtxOptions::splitFanoutInstances() && tf.splitsIntoInstances();
     draw.o2w = &tf.objectToWorld;
     draw.placements = splitFanout ? tf.instancesToObject.get() : nullptr;
     draw.xformHash = residentXformHash(dcs);
@@ -4390,6 +4388,36 @@ namespace dxvk {
       objectDb.noteObserved(objectDb.findByResidentKey(dcs.residentKey), frame);
     }
     return v;
+  }
+
+  bool SceneManager::holdResident(uint64_t key) {
+    if (!m_instanceManager.getResidentScene().hold(key)) {
+      return false;
+    }
+    RenderObjectDB& objectDb = m_instanceManager.getRenderObjectDB();
+    objectDb.setHeld(objectDb.findByResidentKey(key), true);
+    return true;
+  }
+
+  void SceneManager::releaseResident(uint64_t key) {
+    m_instanceManager.getResidentScene().release(key);
+    RenderObjectDB& objectDb = m_instanceManager.getRenderObjectDB();
+    objectDb.setHeld(objectDb.findByResidentKey(key), false);
+  }
+
+  void SceneManager::releaseAllResident() {
+    const std::unordered_set<uint64_t> keys = m_instanceManager.getResidentScene().held();
+    for (const uint64_t key : keys) {
+      releaseResident(key);
+    }
+  }
+
+  std::vector<uint64_t> SceneManager::takeLostResident() {
+    std::vector<uint64_t> lost = m_instanceManager.getResidentScene().takeLost();
+    for (const uint64_t key : lost) {
+      releaseResident(key);
+    }
+    return lost;
   }
 
   void SceneManager::onSceneObjectDestroyed(const BlasEntry& blas) {
@@ -5466,14 +5494,12 @@ namespace dxvk {
     //     external-GPU-instancing path (see DrawCallTransforms::isFanoutBatch)
     //   - no existingInstance: a replacement sub-prim must resolve to exactly the
     //     RtInstance the ReplacementInstance already stored
-    //   - more than one placement — a batch of one has nothing to split
+    //   - more than one placement, or static props (DrawCallTransforms::splitsIntoInstances)
     const DrawCallTransforms& pdcsTransforms = drawCallState.getTransformData();
     const bool splitFanout =
       RtxOptions::splitFanoutInstances()
-      && pdcsTransforms.isFanoutBatch
       && existingInstance == nullptr
-      && pdcsTransforms.instancesToObject != nullptr
-      && pdcsTransforms.instancesToObject->size() > 1;
+      && pdcsTransforms.splitsIntoInstances();
 
     // Reused across draws so the split costs no per-draw allocation. thread_local
     // rather than a member because processDrawCallState is reached from the
@@ -6048,6 +6074,7 @@ namespace dxvk {
   void SceneManager::processDeferredDrawBatch(std::vector<ShardedDrawBatchItem>& batch, const ShardScheduleFn& schedule, uint32_t maxTasks) {
     ScopedCpuProfileZone();
     const uint32_t fid = m_device->getCurrentFrameId();
+    FrameStamp::heldFrame = fid;   // everything held is seen in this frame
     const auto t2b0 = std::chrono::steady_clock::now();
 
     // Per-BLAS shards: item indices in arena order. thread_local so capacity is
@@ -6709,8 +6736,7 @@ namespace dxvk {
         }
 
         const DrawCallTransforms& tf = dcs.getTransformData();
-        const bool fan = tf.isFanoutBatch && tf.instancesToObject != nullptr
-                      && tf.instancesToObject->size() > 1;
+        const bool fan = tf.splitsIntoInstances();
         float dT = 0.f;
         Matrix4 o2wAfter;
         const bool haveAfter = firstInstO2w(dcs.residentKey, o2wAfter);
@@ -6873,7 +6899,8 @@ namespace dxvk {
       sG7Mat.clear();
       sG7Inst.clear();
       for (const ShardedDrawBatchItem& it : batch) {
-        if (it.info->route != ShardedDrawInfo::Route::kSharded) {
+        // One frame in 64: counting every frame took 1 ms of the game thread (2026-12-26).
+        if ((fid & 63u) != 0u || it.info->route != ShardedDrawInfo::Route::kSharded) {
           continue;
         }
         sG7Mat.insert(it.dcs->getMaterialData().getHash());
@@ -6925,7 +6952,10 @@ namespace dxvk {
       static thread_local uint64_t sG7MatDistinct = 0, sG7InstRes = 0, sG7InstDistinct = 0;
       if (!sInit) { sLast = t2b0; sInit = true; }
       ++sFrames;
-      sG7MatDistinct += g7MatDistinct; sG7InstRes += g7InstRes; sG7InstDistinct += g7InstDistinct;
+      // The last counted frame, not a sum.
+      sG7MatDistinct  = (fid & 63u) == 0u ? g7MatDistinct  : sG7MatDistinct;
+      sG7InstRes      = (fid & 63u) == 0u ? g7InstRes      : sG7InstRes;
+      sG7InstDistinct = (fid & 63u) == 0u ? g7InstDistinct : sG7InstDistinct;
       sServeCand += nServeCand; sServableN += nServable; sServed += nServed; sServePose += nServePose;
       for (uint32_t m = 0; m < kVerdicts; ++m) { sServeMiss[m] += nServeMiss[m]; }
       for (uint32_t b = 0; b < 8u; ++b) { sUnsafeWhy[b] += nUnsafeWhy[b]; }
@@ -6981,8 +7011,8 @@ namespace dxvk {
           " graph{disp=", sGraphDisp / uint64_t(fr), " inline=", sGraphInline / uint64_t(fr),
           " threw=", sGraphThrew, " stale=", sGraphStale, "}",
           " gate7c{get=", sSharded / fr, "/", sShardCnt / fr,
-          " mat=", (sSharded + sIgnored) / fr, "/", sG7MatDistinct / uint64_t(fr),
-          " inst=", sG7InstRes / uint64_t(fr), "/", sG7InstDistinct / uint64_t(fr), "}"));
+          " mat=", (sSharded + sIgnored) / fr, "/", sG7MatDistinct,
+          " inst=", sG7InstRes, "/", sG7InstDistinct, "}"));
 
         // WHY the legacy draws are legacy. terrain is permanent (it records GPU
         // work); sky is the four-way over-approximation and the one worth
@@ -7185,11 +7215,7 @@ namespace dxvk {
     sShardInstances.clear();
 
     const DrawCallTransforms& tf = dcs.getTransformData();
-    const bool splitFanout =
-      RtxOptions::splitFanoutInstances()
-      && tf.isFanoutBatch
-      && tf.instancesToObject != nullptr
-      && tf.instancesToObject->size() > 1;
+    const bool splitFanout = RtxOptions::splitFanoutInstances() && tf.splitsIntoInstances();
 
     if (splitFanout) {
       m_instanceManager.processSceneObjectFanout(m_cameraManager, m_rayPortalManager,

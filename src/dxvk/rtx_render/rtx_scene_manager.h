@@ -364,6 +364,15 @@ public:
   // through to submitDrawState registers the same state twice harmlessly.
   bool touchResidentRecord(const DrawCallState& drawCallState, uint32_t frameId);
 
+  // NV-DXVK: the scene calls of the engine's own lists (ARCHITECTURE_PLAN_3 section 3.3). An object is submitted once, by
+  // processDeferredDrawBatch. When that serves it unchanged it can be held: it then stays, and costs nothing per frame,
+  // until it is released. Call these only while dxvk-cs is drained.
+  bool holdResident(uint64_t key);
+  void releaseResident(uint64_t key);
+  void releaseAllResident();
+  // Held objects the scene dropped by itself. They are released already, and have to be submitted again.
+  std::vector<uint64_t> takeLostResident();
+
   // NV-DXVK slice 7: the serve audit for the draws the CS skip above takes
   // (legacy-routed and unbatched -- the flush-side audit covers the batched
   // ones). Under verify, commitGeometryToRT calls this where the skip would

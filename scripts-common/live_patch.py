@@ -285,8 +285,15 @@ class PatchGate:
         for path, handle, _ in self.held:
             opened = self.k.WaitForSingleObject(_.event, 0) == 0
             self.k.CloseHandle(handle)
-            if not opened and path.stat().st_size == 0:
-                path.unlink()    # ours
+            if not opened and path.stat().st_size == 0:    # ours
+                for attempt in range(10):    # an empty file left here fails the next build's install step
+                    try:
+                        path.unlink()
+                        break
+                    except PermissionError:    # someone has it open, such as a virus scan of the new file
+                        time.sleep(0.2)
+                else:
+                    print("could not delete the empty " + str(path), flush=True)
         self.held = []
 
 

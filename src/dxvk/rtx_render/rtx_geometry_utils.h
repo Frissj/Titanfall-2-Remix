@@ -130,7 +130,8 @@ namespace dxvk {
       uint32_t triangleOffset;
       float resolveTransparencyThreshold;  // Anything smaller or equal is transparent
       float resolveOpaquenessThreshold;    // Anything greater or equal is opaque
-      
+      uint32_t tFactor;                    // Replaces the surface's own
+
       float costPerTexelTapPerMicroTriangleBudget;
       const std::vector<uint16_t>& numTexelsPerMicrotriangle;
 

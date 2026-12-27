@@ -3783,7 +3783,8 @@ namespace dxvk {
       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     m_cmd->trackGpuEvent(event->reset(handle));
-    m_cmd->trackResource<DxvkAccess::None>(event);
+    // Write, so that isInUse says whether the command list that sets the event is still to finish.
+    m_cmd->trackResource<DxvkAccess::Write>(event);
   }
 
 

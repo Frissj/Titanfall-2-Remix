@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -207,9 +208,7 @@ namespace dxvk {
   // definition of "the geometry received fewer draws than it had instances".
   //
   // Because reaping reads ONLY that frame id, "keep alive without reprocessing"
-  // is expressible as a bulk frame-id stamp rather than a redesign of GC. That
-  // is exactly what FanoutBatchRecord already does for the fanout path; this is
-  // the same mechanism under a second key, covering every draw class.
+  // is expressible as a bulk frame-id stamp rather than a redesign of GC.
   //
   // NOT ANTI-CULLING. Nothing here reads or writes rtx.antiCulling.*,
   // AntiCulling::isObjectAntiCullingEnabled, or
@@ -249,8 +248,7 @@ namespace dxvk {
   // INVALIDATE THE WHOLE RECORD, NEVER ONE ELEMENT. The list is only meaningful
   // as the complete output of one resolution pass; a list with a hole in it
   // would stamp some of an object's instances and silently let the rest retire.
-  // Cheap to rebuild, impossible to half-trust. Same rule as
-  // invalidateFanoutRecordFor().
+  // Cheap to rebuild, impossible to half-trust.
   // ==========================================================================
   class ResidentScene {
   public:
@@ -259,7 +257,7 @@ namespace dxvk {
       // thread holds its own copy for the gate; this one exists so a rebuild
       // can be distinguished from a touch when reading the stats.
       uint64_t srcGenHash = 0ull;
-      uint32_t frameLastSeen  = kInvalidFrameIndex;
+      FrameStamp frameLastSeen;
       uint32_t frameLastBuilt = kInvalidFrameIndex;
       // Cleared by invalidateFor() / BLAS teardown. An invalid record is kept
       // (not erased) until the LRU takes it, so the frame thread's index and
@@ -441,6 +439,16 @@ namespace dxvk {
     };
     ServeVerdict touch(uint64_t key, uint32_t frame, const ServeDraw& draw);
     ServeVerdict probe(uint64_t key, uint32_t frame, const ServeDraw& draw) const;
+
+    // NV-DXVK: WHAT THE ENGINE LISTS STAYS WITHOUT BEING SHOWN AGAIN. A held record's instances and geometry count as
+    // touched in every frame (FrameStamp) until it is released. Hold only what touch() has just served: that call leaves
+    // the camera set and the transform history the way a still object needs them.
+    // The owner releases it when the engine changes it, and it is released here when one of its instances dies or its
+    // micromap arrives. Every key released goes to takeLost(): the owner then submits the object again if it still wants it.
+    bool hold(uint64_t key);
+    void release(uint64_t key);
+    std::vector<uint64_t> takeLost() { return std::exchange(m_lost, {}); }
+    const std::unordered_set<uint64_t>& held() const { return m_held; }
 
     // The record key that last BUILT with this instance (RtInstance::
     // m_residentKey). Diagnostic: an instance whose owner is not the record
@@ -787,6 +795,8 @@ namespace dxvk {
     // erase; entries left stale by a handle cleared elsewhere are dropped by the
     // walk itself.
     std::unordered_set<uint64_t> m_handleKeys;
+    std::unordered_set<uint64_t> m_held;   // keys of the held records
+    std::vector<uint64_t> m_lost;          // held records that died, until takeLost()
     Stats m_stats;
   };
 

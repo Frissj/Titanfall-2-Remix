@@ -35,6 +35,10 @@ namespace dxvk {
       return m_info;
     }
 
+    const D3D11_SHADER_RESOURCE_VIEW_DESC1& Desc() const {
+      return m_desc;
+    }
+
     BOOL TestHazards() const {
       return m_info.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS);
     }

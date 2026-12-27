@@ -422,6 +422,9 @@ namespace dxvk {
     // NV-DXVK start: Nsight Graphics capture
     // The capture layer does not support this extension, so leave it off while it is injected.
     // External memory and semaphore extensions stay on because Remix API interop requires them.
+    // d3d11.dll creates its device on dxgi.dll's instance, so its own copy of the capture state is not set up yet here.
+    // Without this call the device keeps the extension and NRC, which the capture layer does not support.
+    NsightGraphicsCapture::initialize();
     if (NsightGraphicsCapture::isAvailable() && NsightGraphicsCapture::disableIncompatibleFeatures()) {
       devExtensions.nvLowLatency.setMode(DxvkExtMode::Disabled);
     }

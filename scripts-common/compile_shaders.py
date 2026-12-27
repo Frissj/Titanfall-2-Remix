@@ -12,6 +12,7 @@ import threading
 import zlib
 import ctypes
 import hashlib
+import compress_shader_package
 import depfile
 import shader_cache
 
@@ -1050,9 +1051,13 @@ def writePackageHeader(name, size, crc32):
 
 def compressShaderPackage(packagePath, compressedPath):
     def compressShadersStep():
-        process = subprocess.run([args.blobcompress, packagePath, compressedPath], stdout = subprocess.PIPE, stderr = subprocess.PIPE)
-        output = (process.stdout + process.stderr).decode('utf-8', errors = 'replace').strip()
-        return (process.returncode, output)
+        # The tool itself takes minutes on one thread, the library next to it does the same on all of them.
+        try:
+            compress_shader_package.compress(packagePath, compressedPath,
+                                             os.path.join(os.path.dirname(args.blobcompress), 'liblzma.dll'))
+        except (OSError, RuntimeError) as error:
+            return (1, str(error))
+        return (0, '')
     return compressShadersStep
 
 # Writes the header with the uncompressed package size and the CRC32 of the final package file.

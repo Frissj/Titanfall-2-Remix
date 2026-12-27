@@ -167,7 +167,7 @@ namespace dxvk {
     // A draw or an enumeration touched it. Note the asymmetry that sec 1.4
     // makes a rule: a draw is an OBSERVATION, an enumeration is an ASSERTION,
     // and neither is the object. Both land here.
-    uint32_t frameLastObserved = kInvalidFrameIndex;
+    FrameStamp frameLastObserved;
     // An OUTPUT test said something about it differed. Distinct from observed
     // on purpose -- I4 sizes work by what changed, not by what was submitted,
     // and the two numbers are what make that expressible.
@@ -205,7 +205,7 @@ namespace dxvk {
     // corrupt it by landing slice 2.
     uint64_t lookupKey = 0ull;
 
-    uint32_t frameLastObserved = kInvalidFrameIndex;
+    FrameStamp frameLastObserved;
     uint32_t frameLastChanged  = kInvalidFrameIndex;
   };
 
@@ -253,6 +253,8 @@ namespace dxvk {
     // them per object.
     void noteObserved(RenderPrimitiveId id, uint32_t frame);
     void noteChanged(RenderPrimitiveId id, uint32_t frame);
+    // Observed in every frame from now on, or no longer (FrameStamp).
+    void setHeld(RenderPrimitiveId id, bool held);
 
     // ----------------------------------------------------------------------
     // Retire primitives nothing has observed for quietFrames, then their

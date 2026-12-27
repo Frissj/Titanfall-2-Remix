@@ -425,6 +425,19 @@ namespace dxvk {
     }
   }
 
+  // The object needs no hold of its own: onFrameEnd only retires one that has no primitives left.
+  void RenderObjectDB::setHeld(RenderPrimitiveId id, bool held) {
+    RenderPrimitive* p = getPrimitive(id);
+    if (p == nullptr) {
+      return;
+    }
+    if (held) {
+      p->frameLastObserved.hold();
+    } else {
+      p->frameLastObserved.release();
+    }
+  }
+
   void RenderObjectDB::noteChanged(RenderPrimitiveId id, uint32_t frame) {
     RenderPrimitive* p = getPrimitive(id);
     if (p == nullptr) {

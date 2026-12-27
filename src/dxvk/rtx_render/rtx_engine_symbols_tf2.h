@@ -918,6 +918,51 @@ namespace dxvk {
       /* searchAfter  */ 0,
     };
 
+    // THE WORLD'S VERTEX BUFFERS: a table of { format, vertex count, stride, id, ID3D11Buffer* }, 24 bytes each, by the
+    // vertex type of a world material. Read out of the code that binds them, in WorldMeshListPass:
+    //   lea r8, [rip+table] ; mov [rsp+38h], rdi ; movzx esi, word [r14-2] ; shl rsi, 5 ; add rsi, [rip+materials]
+    // Not chained to that function: its entry is detoured. The bytes occur once in the module (2026-12-26).
+    inline const SymbolDesc kWorldVertexBuffers {
+      /* name         */ "engine.WorldVertexBuffers",
+      /* moduleName   */ "engine.dll",
+      /* pattern      */ "4C 8D 05 ?? ?? ?? ?? 48 89 7C 24 38 90 41 0F B7 76 FE 48 C1 E6 05 48 03 35",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::RipRelativeData,
+      /* addend       */ 0,
+      /* dispOffset   */ 3,
+      /* instrLength  */ 7,
+      /* searchBefore */ 0,
+      /* searchAfter  */ 0,
+    };
+
+    // HOW MUCH NEARER THE ENGINE MEASURES ITS STATIC PROPS WHILE THE PLAYER ZOOMS IN: read by the prop gather
+    // (GatherVisibleStaticProps) off the material system, whose global this is:
+    //   mov rcx, [rip+materials] ; ... ; mov rax, [rcx] ; ... ; call [rax+158h] ; ... ; maxss xmm13, [rax+28h]
+    // The slot and the offset stand in the pattern, so it only matches while both hold. Between them are the sites the
+    // CullOff table patches, left open. The bytes occur once in the module (2026-12-26).
+    inline const SymbolDesc kPropViewScale {
+      /* name         */ "engine.PropViewScale",
+      /* moduleName   */ "engine.dll",
+      /* pattern      */ "48 8B 0D ?? ?? ?? ?? 44 0F 29 90 ?? ?? ?? ?? 44 0F 29 98 ?? ?? ?? ?? 44 0F 29 A0 ?? ?? ?? ?? "
+                         "F3 44 0F 10 15 ?? ?? ?? ?? 44 0F 29 A8 ?? ?? ?? ?? 44 0F 29 B0 ?? ?? ?? ?? 44 0F 29 B8 ?? ?? ?? ?? "
+                         "48 8B 05 ?? ?? ?? ?? F3 44 0F 10 58 ?? 48 8B 01 "
+                         "?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? "
+                         "?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? "
+                         "FF 90 58 01 00 00 "
+                         "?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? "
+                         "?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? "
+                         "F3 44 0F 5F 68 28",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::RipRelativeData,
+      /* addend       */ 0,
+      /* dispOffset   */ 3,
+      /* instrLength  */ 7,
+      /* searchBefore */ 0,
+      /* searchAfter  */ 0,
+    };
+    inline constexpr uint32_t kPropViewScaleSlot   = 0x158 / 8;
+    inline constexpr uint32_t kPropViewScaleOffset = 0x28;
+
     // materialsystem_dx11.dll sub_18006F130 -- the producer [Join.who] bills 2%
     // of the frame to as materialsystem_dx11.dll+0x6f152, the last named gap.
     //

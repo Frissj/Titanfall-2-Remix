@@ -62,9 +62,9 @@ struct PathState : IBasePayloadState
 #if NEE_CACHE_ENABLE
   uint16_t neeCacheCellOffset;
 #endif
-#if NEE_CACHE_ENABLE || ENABLE_NRC
-  float16_t solidAnglePdf; // unused (1b - sign bit)
-#endif
+  // Stored in every variant: the sign bit marks a ray that has passed near foliage (isPastNearFoliage).
+  // Without storage the mark is lost and the ray restarts on the same leaf forever.
+  float16_t solidAnglePdf;
   float16_t coneSpreadAngle; // unused (1b - sign bit)
   // NV-DXVK start: The radius sign bit records specular camera visibility eligibility.
   float16_t _coneRadius;
@@ -339,14 +339,6 @@ struct PathState : IBasePayloadState
   property uint16_t neeCacheCellOffset
   {
     get { return 0; }
-    set { }
-  }
-#endif
-
-#if !(NEE_CACHE_ENABLE || ENABLE_NRC)
-  property float16_t solidAnglePdf
-  {
-    get { return 0.0h; }
     set { }
   }
 #endif

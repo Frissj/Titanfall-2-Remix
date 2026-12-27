@@ -97,14 +97,34 @@ namespace dxvk {
       if (op == 17u /* OpCapability */) {
         if (i + 1 < code.size()) {
           const uint32_t cap = code[i + 1];
-          if (cap == 28u) hasReadWithoutFmt  = true;
-          if (cap == 29u) hasWriteWithoutFmt = true;
+          if (cap == spv::CapabilityStorageImageReadWithoutFormat)  hasReadWithoutFmt  = true;
+          if (cap == spv::CapabilityStorageImageWriteWithoutFormat) hasWriteWithoutFmt = true;
         }
         capabilityInsertPos = i + wc;
       } else if (op == 14u || op == 15u || op == 16u || op == 25u) {
         break; // capability section ended
       }
       i += wc;
+    }
+
+    // Images used with atomics must keep their format, Vulkan allows no atomics on an unknown one.
+    std::unordered_set<uint32_t> atomicImageTypes;
+    {
+      std::unordered_map<uint32_t, uint32_t> pointees;     // pointer type -> type it points to
+      std::unordered_map<uint32_t, uint32_t> pointerTypes; // pointer -> its type
+      for (size_t i = 5; i < code.size(); ) {
+        const uint16_t op = uint16_t(code[i] & 0xFFFFu);
+        const uint16_t wc = uint16_t(code[i] >> 16);
+        if (wc == 0 || i + wc > code.size()) break;
+        if (op == spv::OpTypePointer) {
+          pointees[code[i + 1]] = code[i + 3];
+        } else if (op == spv::OpVariable || op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpFunctionParameter) {
+          pointerTypes[code[i + 2]] = code[i + 1];
+        } else if (op == spv::OpImageTexelPointer) {
+          atomicImageTypes.insert(pointees[pointerTypes[code[i + 3]]]);
+        }
+        i += wc;
+      }
     }
 
     // Second pass: overwrite Image Format operand (operand 8 of OpTypeImage)
@@ -117,7 +137,8 @@ namespace dxvk {
       const uint16_t wc = uint16_t(w >> 16);
       if (wc == 0) break;
       if (op == 25u /* OpTypeImage */ && wc >= 9 && i + 8 < code.size()) {
-        if (code[i + 8] != 0u) {
+        const bool isStorageImage = code[i + 7] == 2u; // the Sampled operand
+        if (isStorageImage && code[i + 8] != 0u && atomicImageTypes.count(code[i + 1]) == 0) {
           code[i + 8] = 0u; // ImageFormatUnknown
           anyPatched = true;
         }
@@ -131,8 +152,8 @@ namespace dxvk {
     // surprises during pipeline compile.
     if (anyPatched) {
       std::vector<uint32_t> toInsert;
-      if (!hasReadWithoutFmt)  { toInsert.push_back((2u << 16) | 17u); toInsert.push_back(28u); }
-      if (!hasWriteWithoutFmt) { toInsert.push_back((2u << 16) | 17u); toInsert.push_back(29u); }
+      if (!hasReadWithoutFmt)  { toInsert.push_back((2u << 16) | 17u); toInsert.push_back(spv::CapabilityStorageImageReadWithoutFormat); }
+      if (!hasWriteWithoutFmt) { toInsert.push_back((2u << 16) | 17u); toInsert.push_back(spv::CapabilityStorageImageWriteWithoutFormat); }
       if (!toInsert.empty()) {
         code.insert(code.begin() + capabilityInsertPos, toInsert.begin(), toInsert.end());
       }
@@ -187,15 +208,41 @@ namespace dxvk {
         }
 
         if (!remap.empty()) {
-          // Rewrite all ID references in the module
-          // Skip magic (word 0-4), then scan every instruction's operands
+          // Rewrite the references to the removed types, only in the words that can hold a type ID. Matching any
+          // operand also hit plain numbers: it moved camera.resolution from byte 1344 to 1103, and the misaligned
+          // read lost the GPU in ReSTIR GI (2026-12-26). 78 shaders had such a number changed.
           for (size_t i = 5; i < code.size(); ) {
             const uint32_t w = code[i];
+            const uint16_t op = uint16_t(w & 0xFFFFu);
             const uint16_t wc = uint16_t(w >> 16);
             if (wc == 0) break;
-            // Operands start at i+1; rewrite any that match a remapped ID.
-            // (Word 0 of each instruction is opcode+length, never an ID.)
-            for (uint16_t k = 1; k < wc && (i + k) < code.size(); ++k) {
+            // The first operand is the result type, the result or the target of nearly every instruction.
+            uint16_t first = 1;
+            uint16_t end = 2;
+            switch (op) {
+            case 3u:   // OpSource
+            case 4u:   // OpSourceExtension
+            case 10u:  // OpExtension
+            case 14u:  // OpMemoryModel
+            case 15u:  // OpEntryPoint
+            case 17u:  // OpCapability
+            case 330u: // OpModuleProcessed
+              end = 1; // a literal
+              break;
+            case 27u:  // OpTypeSampledImage
+            case 28u:  // OpTypeArray, whose length is a constant's ID and never a type
+            case 29u:  // OpTypeRuntimeArray
+            case 30u:  // OpTypeStruct
+            case 33u:  // OpTypeFunction
+              first = 2;
+              end = wc;
+              break;
+            case 32u:  // OpTypePointer, after its storage class
+              first = 3;
+              end = wc;
+              break;
+            }
+            for (uint16_t k = first; k < std::min(end, wc) && (i + k) < code.size(); ++k) {
               auto it = remap.find(code[i + k]);
               if (it != remap.end())
                 code[i + k] = it->second;
@@ -253,7 +300,8 @@ namespace dxvk {
     // NV-DXVK end
 
     // NV-DXVK start: Integrate Aftermath
-    registerAftermathShader(code.data(), code.size(), shader->debugName());
+    // The patched code: a crash dump names a shader by the hash of what the driver was given.
+    registerAftermathShader(patched.data(), info.codeSize, shader->debugName());
     // NV-DXVK end
   }
   

@@ -121,9 +121,8 @@ bool evalAtmosphereSunNEESecondary(
     return false;
   }
   
-  // Average the visibility
-  float avgVisibility = visibilitySum / float(numSamples);
-  vec3 avgAttenuation = attenuationSum / float(numSamples);
+  // Blocked samples added nothing, so this average already holds the visibility.
+  const vec3 sunThroughput = attenuationSum / float(numSamples);
   
   // Evaluate BRDF for main sun direction
   const SurfaceMaterialInteractionSplitWeight splitWeight =
@@ -131,7 +130,6 @@ bool evalAtmosphereSunNEESecondary(
       opaqueSurfaceMaterialInteraction, rayInteraction, f16vec3(sunSample.direction));
   
   // Accumulate sun contribution with soft shadow factor
-  vec3 sunThroughput = avgAttenuation * avgVisibility;
   diffuseLight += sunSample.radiance * vec3(splitWeight.diffuseReflectionWeight + splitWeight.diffuseTransmissionWeight) * sunThroughput;
   specularLight += sunSample.radiance * vec3(splitWeight.specularReflectionWeight) * sunThroughput;
   
@@ -411,7 +409,10 @@ void integratePathVertex(
     resolveVertexUnordered<RAY_FLAG_CULL_OPAQUE, true, true>(
       resolveMode, unorderedResolveRay,
       unorderedRayMask, pathState.portalSpace,
-      /* useIntersectionBillboards = */ cb.enableBillboardOrientationCorrection,
+      // NV-DXVK [EngineSkyLight]: reflections search the geometry bits, which also hold god rays, light sheets and the
+      // painted 3D skybox's sheets. Those light nothing, so diffuse bounces must not see them.
+      // ponytail: a Remix particle billboard in a reflection faces the camera; give the sheets a bit of their own if one shows.
+      /* useIntersectionBillboards = */ cb.enableBillboardOrientationCorrection && (isEngineSkyLit(pathState) || (cb.skyMode != 1 && cb.skyMode != 2)),
       pathState.accumulatedHitDistance, pathState.getUnorderedApproximationSelectionProbability(),
       radianceAttenuation, emissiveRadiance,
       numUnorderedInteractions, 

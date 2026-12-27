@@ -123,9 +123,8 @@ bool evalAtmosphereSunNEE(
     return false;
   }
   
-  // Average the visibility
-  float avgVisibility = visibilitySum / float(numSamples);
-  vec3 avgAttenuation = attenuationSum / float(numSamples);
+  // Blocked samples added nothing, so this average already holds the visibility.
+  const vec3 sunThroughput = attenuationSum / float(numSamples);
   
   // Evaluate BRDF for main sun direction
   const SurfaceMaterialInteractionSplitWeight splitWeight =
@@ -133,7 +132,6 @@ bool evalAtmosphereSunNEE(
       opaqueSurfaceMaterialInteraction, minimalRayInteraction, f16vec3(sunSample.direction));
   
   // Accumulate sun contribution with soft shadow factor
-  const vec3 sunThroughput = avgAttenuation * avgVisibility;
   diffuseLobeRadiance += throughput * sunSample.radiance * vec3(splitWeight.diffuseReflectionWeight + splitWeight.diffuseTransmissionWeight) * sunThroughput;
   specularLobeRadiance += throughput * sunSample.radiance * vec3(splitWeight.specularReflectionWeight) * sunThroughput;
   

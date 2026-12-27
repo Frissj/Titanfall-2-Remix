@@ -1099,8 +1099,19 @@ struct DrawCallTransforms {
   // NV-DXVK [NativeFeed]: every placement in this draw is in the engine's own
   // static prop list, and that list submits the ones the engine did not draw. So
   // the list decides how long the instance lives: a frame without it means the
-  // prop is out of range or on another detail level, never merely out of view.
+  // prop has faded out, never merely out of view.
   bool isEngineListed = false;
+
+  // Index-parallel to instancesToObject: the distance at which each static prop starts to fade out (RtSurface::fadeDistance).
+  // Null when they do not fade.
+  std::shared_ptr<const std::vector<float>> instancesFadeDistance;
+
+  // Every placement becomes an RtInstance of its own. Static props do so even when there is one, or the prop would
+  // become another kind of instance, and lose its history, each time a second copy comes into range.
+  bool splitsIntoInstances() const {
+    return isFanoutBatch && instancesToObject != nullptr
+        && (instancesToObject->size() > 1 || (instancesFadeDistance != nullptr && !instancesToObject->empty()));
+  }
 
   // NV-DXVK [fanout prev-transform identity] 2026-08-05: index-parallel to
   // instancesToObject — where each placement stood LAST frame, in the same
@@ -1479,9 +1490,7 @@ struct ShardedDrawInfo {
   std::vector<RtInstance*> instances;
   // Fanout placements whose find missed on the worker (deferred, cold at
   // addedPct=0). The ordered tail re-runs exactly these placement indices
-  // sequentially. Non-empty also suppresses the pushInstanceRecords verify for
-  // this draw (the produced list is deliberately incomplete until the tail runs)
-  // — the record REFRESH already self-suppresses on a short out_instances.
+  // sequentially.
   std::vector<uint32_t> deferredPlacements;
   // Spatial-map writes recorded on workers, applied by the ordered tail in arena
   // order. Never carried to CS (drained before Phase C).
@@ -2026,7 +2035,7 @@ struct BlasEntry {
   uint32_t frameCreated = kInvalidFrameIndex;
 
   // Frame when this geometry was last used in a TLAS
-  uint32_t frameLastTouched = kInvalidFrameIndex;
+  FrameStamp frameLastTouched;
 
   // Frame when the vertex data of this geometry was last updated, used to detect static geometries
   uint32_t frameLastUpdated = kInvalidFrameIndex;

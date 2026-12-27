@@ -1,9 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -37,7 +40,7 @@ namespace dxvk {
     uint32_t bindSlot = UINT32_MAX;   // the cbN register the cbuffer is bound to
     uint32_t size     = 0;            // cbuffer size in bytes
     // fieldName -> {offset, size}
-    std::unordered_map<std::string, D3D11CbufferField> fields;
+    std::map<std::string, D3D11CbufferField, std::less<>> fields;
   };
 
   // NV-DXVK [RdefCache]: liveness epoch for shader-pointer-keyed memos.
@@ -89,30 +92,20 @@ namespace dxvk {
       return m_shader->debugName();
     }
 
-    // TODO(perf, needs C++20): these reflection lookups (FindCBuffer /
-    // FindResourceSlot / FindCBField / ReadsCBField) take `const std::string&`,
-    // so every call with a string literal — e.g. FindCBField("CBufCommonPerCamera",
-    // "c_cameraOrigin"), of which there are ~25 per draw across ExtractTransforms —
-    // heap-allocates a temp std::string just to hash the map. The clean fix is to
-    // take std::string_view and give m_cbuffers / m_resourceSlots a transparent
-    // hash+equal so .find(string_view) does NO allocation. That requires C++20
-    // (heterogeneous lookup on unordered_map landed in C++20); this project is
-    // pinned to C++17 in meson.build (cpp_std = c++17), so it can't be done yet.
-    // When the toolchain moves to C++20: switch the params to std::string_view,
-    // add `using is_transparent = void` hash/equal to the two maps, and drop the
-    // per-call allocs. Until then, hot callers memoize (see the classify() cache
-    // in d3d11_vs_classifier.cpp and the memoFindCBField lambdas in d3d11_rtx.cpp).
+    // These lookups run many times per draw with string literals. The maps are std::map with
+    // std::less<> so that a string_view finds its entry without building a std::string;
+    // unordered_map can do that only from C++20.
     //
     // NV-DXVK: lookup a cbuffer by name (the HLSL-declared name, e.g.
     // "CBufCommonPerCamera"). Returns nullptr if the shader doesn't bind it.
-    const D3D11CbufferInfo* FindCBuffer(const std::string& name) const {
+    const D3D11CbufferInfo* FindCBuffer(std::string_view name) const {
       auto it = m_cbuffers.find(name);
       return it != m_cbuffers.end() ? &it->second : nullptr;
     }
     // NV-DXVK: returns the bind slot (txx / cxx / uxx) the shader uses for a
     // resource by HLSL name, e.g. "g_modelInst" -> 31 if the VS reads t31.
     // Returns UINT32_MAX if the shader does not declare that resource.
-    uint32_t FindResourceSlot(const std::string& name) const {
+    uint32_t FindResourceSlot(std::string_view name) const {
       auto it = m_resourceSlots.find(name);
       return it != m_resourceSlots.end() ? it->second : UINT32_MAX;
     }
@@ -144,8 +137,8 @@ namespace dxvk {
     // already memoized by value (see memoCBFieldLoc), so the flag rides along
     // for free wherever the location is cached.
     struct CBFieldLoc { uint32_t slot, offset, size; bool used; };
-    std::optional<CBFieldLoc> FindCBField(const std::string& cbName,
-                                          const std::string& fieldName) const {
+    std::optional<CBFieldLoc> FindCBField(std::string_view cbName,
+                                          std::string_view fieldName) const {
       auto cb = FindCBuffer(cbName);
       if (!cb) return std::nullopt;
       auto it = cb->fields.find(fieldName);
@@ -180,8 +173,8 @@ namespace dxvk {
     // [unused]; applying the previous BSP draw's 6× scale to character UVs
     // destroys their rendering). Returns false if the shader doesn't
     // declare the cbuffer or field, or if reflection is unavailable.
-    bool ReadsCBField(const std::string& cbName,
-                      const std::string& fieldName) const {
+    bool ReadsCBField(std::string_view cbName,
+                      std::string_view fieldName) const {
       auto cb = FindCBuffer(cbName);
       if (!cb) return false;
       auto it = cb->fields.find(fieldName);
@@ -298,11 +291,11 @@ namespace dxvk {
     Rc<DxvkBuffer> m_buffer;
 
     // NV-DXVK: cbName -> info. Populated from DXBC RDEF chunk at ctor time.
-    std::unordered_map<std::string, D3D11CbufferInfo> m_cbuffers;
+    std::map<std::string, D3D11CbufferInfo, std::less<>> m_cbuffers;
     // NV-DXVK: resourceName -> bind slot (covers SRVs, UAVs, samplers).
     // Used by Remix to identify which physical slot a named structured buffer
     // (g_modelInst at t31, g_boneMatrix at t30, etc.) is read from per shader.
-    std::unordered_map<std::string, uint32_t> m_resourceSlots;
+    std::map<std::string, uint32_t, std::less<>> m_resourceSlots;
     // NV-DXVK: true iff OSGN declares ≥ 1 output element (colour writes).
     bool m_hasColorOutput = false;
     // NV-DXVK [WritesNonSystemColor]: see getter doc. Set in parseOsgn

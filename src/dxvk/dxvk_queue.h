@@ -189,6 +189,15 @@ namespace dxvk {
     VkResult getLastError() const {
       return m_lastError.load();
     }
+
+    /**
+     * \brief Reports a GPU reset that no Vulkan call returned
+     *
+     * After a reset the driver can mark submitted work as finished without
+     * executing it, and vkWaitForFences then returns success. Writes the
+     * GPU crash report and ends the process, like any other device loss.
+     */
+    void reportUnexecutedWork();
     
     /**
      * \brief Submits a command list asynchronously

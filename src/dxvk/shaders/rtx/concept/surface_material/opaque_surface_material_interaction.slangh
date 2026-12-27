@@ -500,7 +500,9 @@ void storeSamplerFeedback(uint32_t samplerFeedbackStamp, SurfaceInteraction surf
 // One distortion texture of a flowing liquid, stored as an extension-buffer entry by
 // trackUvDistortion in rtx_scene_manager.cpp. Returns its offset, and the coordinates it
 // was sampled at (without translate the matrix also maps the gradients).
+// Without isFlowing the texture is not read and the offset is zero; the coordinates are still returned.
 vec2 sampleUvDistortionLayer(
+  const bool         isFlowing,
   const uint16_t     layerIndex,
   const uint16_t     samplerIndex,
   SurfaceInteraction surfaceInteraction,
@@ -517,6 +519,11 @@ vec2 sampleUvDistortionLayer(
                    + vec2(layer.singleScatteringAlbedo.yz) * cb.screenSpaceEmissiveTime;
   layerGradientX = vec2(dot(surfaceInteraction.textureGradientX, rowX), dot(surfaceInteraction.textureGradientX, rowY));
   layerGradientY = vec2(dot(surfaceInteraction.textureGradientY, rowX), dot(surfaceInteraction.textureGradientY, rowY));
+
+  if (!isFlowing)
+  {
+    return vec2(0.0f);
+  }
 
   surfaceInteraction.textureCoordinates = layerCoordinates;
   surfaceInteraction.textureGradientX = layerGradientX;
@@ -643,15 +650,20 @@ void applyUvDistortion(
   const vec2 translate = vec2(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate);
   const vec2 relativeCoordinates = surfaceInteraction.textureCoordinates - translate;
 
-  vec2 unusedCoordinates, unusedGradientX, unusedGradientY;
-  vec2 offset = sampleUvDistortionLayer(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
-    surfaceInteraction, relativeCoordinates, unusedCoordinates, unusedGradientX, unusedGradientY);
-  const vec2 offset2 = sampleUvDistortionLayer(opaqueSurfaceMaterial.cloudMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
-    surfaceInteraction, relativeCoordinates, specCoordinates, specGradientX, specGradientY);
-
   // -1024 marks a layer-blend sheet (rtx_uv_distortion.h): the second texture is not a distortion but says where the foam is.
   const SubsurfaceMaterial layer2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
   isLayerBlend = layer2.maxSampleRadius == -1024.0f || layer2.maxSampleRadius == -512.0f;
+
+  // Shadow rays through glass and sheets wait on these reads, so only the kinds that flow do them: every kind without
+  // a mark flows by both textures, and a layer blend, a glow layer and a shield by the first.
+  const bool isMarked = layer2.maxSampleRadius <= -512.0f;
+  const bool flowsByFirst = !isMarked || isLayerBlend || layer2.maxSampleRadius == -8192.0f || layer2.maxSampleRadius == -32768.0f;
+
+  vec2 unusedCoordinates, unusedGradientX, unusedGradientY;
+  vec2 offset = sampleUvDistortionLayer(flowsByFirst, opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
+    surfaceInteraction, relativeCoordinates, unusedCoordinates, unusedGradientX, unusedGradientY);
+  const vec2 offset2 = sampleUvDistortionLayer(!isMarked, opaqueSurfaceMaterial.cloudMaskTextureIndex, opaqueSurfaceMaterial.samplerIndex,
+    surfaceInteraction, relativeCoordinates, specCoordinates, specGradientX, specGradientY);
   if (layer2.maxSampleRadius == -16384.0f)
   {
     return;   // A fire card is read at its own coordinates.
@@ -713,12 +725,8 @@ void applyUvDistortion(
     {
       layerOpacity *= surfaceInteraction.vertexColor.a;
     }
-    offset = vec2(0.0f);
   }
-  else
-  {
-    offset += isLayerBlend ? vec2(0.0f) : offset2;
-  }
+  offset += offset2;   // zero for the kinds that do not flow by it
 
   specCoordinates += offset * vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow1);
   surfaceInteraction.textureCoordinates = relativeCoordinates + translate * cb.screenSpaceEmissiveTime
@@ -734,6 +742,76 @@ void applyUvDistortion(
     surfaceInteraction.textureGradientX = specGradientX;
     surfaceInteraction.textureGradientY = specGradientY;
   }
+}
+
+// A cutout is tested on the sharpest mip, whatever the distance, like the one its opacity micromap is baked from. A blurrier
+// mip moves the cut: the game's leaves lose 15% of their area at mip 4 and gain as much beside it. The micromap has
+// settled that part as clear, so only the loss showed, and leaf tips came and went with the distance (2026-12-26).
+static const float kCutoutLodBias = -16.0f;
+bool surfaceIsCutout(const Surface surface)
+{
+  return !surface.isFullyOpaque && surface.isBlendingDisabled && uint(surface.alphaTestType) != uint(AlphaTestType::kAlways);
+}
+
+// The opacity opaqueSurfaceMaterialInteractionCreate would return, for shadow rays, which need nothing else of it.
+// Running all of that for every see-through hit was a third of the bounce lighting's time (2026-12-26).
+// Returns false for the kinds that work out their opacity some other way. The caller handles eyes.
+// A change to how opacity is made there has to be made here too.
+bool opaqueSurfaceMaterialTryGetOpacity(
+  const OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  const Surface               surface,
+  SurfaceInteraction          surfaceInteraction,
+  out float                   opacity)
+{
+  opacity = 1.0f;
+
+  const bool usesAlbedoColor = !surface.isFullyOpaque && !surface.isBlendingDisabled &&
+                               uint(surface.blendType) != uint(BlendType::kAlpha) &&
+                               uint(surface.blendType) != uint(BlendType::kReverseAlpha);
+  if (usesAlbedoColor || surface.isVgui || surfaceIsEngineAdditive(surface) ||
+      (!surface.isFullyOpaque && uint(surface.alphaBlendDissolve) != uint(AlphaBlendDissolve::None)) ||
+      (opaqueSurfaceMaterial.flags & (OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET |
+                                      OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_IS_THIN_FILM_THICKNESS)) != 0)
+  {
+    return false;
+  }
+
+  float layerOpacity = 1.0f;
+  if (hasUvDistortion(opaqueSurfaceMaterial))
+  {
+    if (!isLitLayer(opaqueSurfaceMaterial))
+    {
+      return false;
+    }
+    vec2 specCoordinates = surfaceInteraction.textureCoordinates;
+    vec2 specGradientX = surfaceInteraction.textureGradientX;
+    vec2 specGradientY = surfaceInteraction.textureGradientY;
+    bool isLayerBlend;
+    vec3 glowMask;
+    applyUvDistortion(opaqueSurfaceMaterial, surfaceInteraction, specCoordinates, specGradientX, specGradientY, isLayerBlend, layerOpacity, glowMask);
+  }
+
+  if (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL)
+  {
+    return true;
+  }
+
+  const bool isHairCardMaterial = (opaqueSurfaceMaterial.flags2 & OPAQUE_SURFACE_MATERIAL_FLAG2_IS_HAIR_CARD) != 0;
+  vec4 albedoOpacitySample = vec4(0.0f);
+  const bool albedoOpacityLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex,
+    opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, albedoOpacitySample,
+    surfaceIsCutout(surface) ? kCutoutLodBias : isHairCardMaterial ? cb.hairCardMipBias : 0.0f, true);
+  opacity = albedoOpacityLoaded ? float(albedoOpacitySample.a) * layerOpacity : float(opaqueSurfaceMaterial.albedoOpacityConstant.a);
+
+  const float tFactorAlpha = float(surface.tFactor >> 24) / 255.0f;
+  float textureAlphaArg1, textureAlphaArg2;
+  chooseTextureArgument(textureAlphaArg1, surface.textureAlphaArg1Source, opacity, surfaceInteraction.vertexColor.a, tFactorAlpha, opacity);
+  chooseTextureArgument(textureAlphaArg2, surface.textureAlphaArg2Source, opacity, surfaceInteraction.vertexColor.a, tFactorAlpha, float(1.0f));
+  chooseTextureOperationAlpha(opacity, surface.textureAlphaOperation, textureAlphaArg1, textureAlphaArg2);
+
+  float emissiveBlendOverrideInfluence = 1.0f;
+  calcOpaqueSurfaceMaterialOpacity(vec3(0.0f), opacity, surface, opacity, emissiveBlendOverrideInfluence, cb.wboitEnabled);
+  return true;
 }
 
 void overrideMaterialInteractionForEye(
@@ -1140,6 +1218,13 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // it - otherwise the probe changes how many resolve iterations run and stops
   // measuring texture cost. Every other read below is suppressible.
   const bool albedoOpacityLoaded = !useCameraTexture && surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, albedoOpacitySample, materialLodBias, true);
+
+  if (albedoOpacityLoaded && surfaceIsCutout(surface))
+  {
+    vec4 cutoutSample = albedoOpacitySample;
+    surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, cutoutSample, kCutoutLodBias, true);
+    albedoOpacitySample.a = cutoutSample.a;
+  }
 
   if (isLayerBlend)
   {

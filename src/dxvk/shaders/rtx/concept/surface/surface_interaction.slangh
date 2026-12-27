@@ -24,6 +24,7 @@
 #include "rtx/utility/build_switches.h"
 #include "rtx/utility/common.slangh"
 #include "rtx/utility/math.slangh"
+#include "rtx/utility/noise.slangh"
 #include "rtx/utility/render_target_motion.slangh"
 #include "rtx/utility/packing.slangh"
 #include "rtx/concept/ray/ray.h"
@@ -767,6 +768,23 @@ vec2 loadAndInterpolateLightmapUv(uint idx[3], vec3 bary, Surface surface)
 
 bool isSurfaceClipped(Surface surface, MinimalSurfaceInteraction surfaceInteraction)
 {
+  // Titanfall 2 fades its static props out by distance: solid up to their fade distance, gone at 1.1 times it, by the
+  // square of the distance (engine.dll, CStaticPropMgr::GatherVisibleStaticProps). Cut by pixel, so a kept pixel stays solid.
+  const float fadeDistance = surface.fadeDistance * cb.propFadeScale;
+  if (fadeDistance > 0.0f)
+  {
+    const vec3 toProp = mul(surface.objectToWorld, vec4(0.0f, 0.0f, 0.0f, 1.0f)) - transpose(cb.camera.viewToWorld)[3].xyz;
+    const float ratio = dot(toProp, toProp) / (fadeDistance * fadeDistance);
+    if (ratio > 1.0f)
+    {
+      RNG rng = createRNGAnywhere(cb.frameIdx, 1034);
+      if (getNextSampleBlueNoise(rng) * 0.21f >= 1.21f - ratio)
+      {
+        return true;
+      }
+    }
+  }
+
   if (!surface.isClipPlaneEnabled)
   {
     return false;

@@ -258,6 +258,7 @@ namespace dxvk {
   // loading.
   namespace tf2 {
     extern std::atomic<uint32_t> g_engineHookCaptureCount;
+    extern std::atomic<float> g_propFadeScale;
   }
 
   struct PendingExternalSkyDraws {
@@ -2952,11 +2953,6 @@ namespace dxvk {
         takeScreenshot("orgImage", targetImage);
       }
 
-      // NV-DXVK [OnScreenAlbedoDump]: fire-and-forget; internally gated to dump
-      // the on-screen albedos exactly once ~10s into gameplay. Safe here — same
-      // point takeScreenshot()/dumpImageToFile() is already used.
-      dumpOnScreenAlbedosOnce();
-
       // A resize flushes the command list.
       // It runs before the scene's textures are tracked on that list, because the frame's descriptors refer to them.
       const VkExtent3D downscaledExtent = setDownscaleExtent(targetImage->info().extent);
@@ -3213,6 +3209,13 @@ namespace dxvk {
         flushCommandList();
         m_device->waitForIdle();
       }
+
+      // NV-DXVK [OnScreenAlbedoDump]: internally gated to dump the on-screen
+      // albedos exactly once, ~10s into gameplay. It has to follow
+      // prepareSceneData, which rebuilds the ordered instance list: before it,
+      // the list is last frame's and names instances the garbage collection has
+      // deleted since (crash 2026-12-26, BlasEntry pointer 0x18).
+      dumpOnScreenAlbedosOnce();
 
       markTail(tTail, perfFrame.tail_prepSceneUs);
       markGpuStage();  // prepScene — contains the BLAS + TLAS builds
@@ -6262,6 +6265,7 @@ namespace dxvk {
     assert(getSceneManager().getLightManager().getActiveCount() <= std::numeric_limits<uint16_t>::max());
     bool useRR = shouldUseRayReconstruction();
 
+    constants.propFadeScale = tf2::g_propFadeScale.load(std::memory_order_relaxed);
     constants.frameIdx = RtxOptions::rngSeedWithFrameIndex() ? m_device->getCurrentFrameId() : 0;
     constants.lightCount = static_cast<uint16_t>(getSceneManager().getLightManager().getActiveCount());
 
@@ -7374,6 +7378,7 @@ namespace dxvk {
 
     // RTXDI Gradient pass
     m_common->metaRtxdiRayQuery().dispatchGradient(this, rtOutput);
+    markGpuStage();
 
     // Integrate indirect
     {
@@ -7397,6 +7402,8 @@ namespace dxvk {
         sharc.dispatch(*this, rtOutput);
       }
 
+      markGpuStage();
+
       // Indirect PT
       {
         setFramePassStage(RtxFramePassStage::IndirectIntegration);
@@ -7409,6 +7416,8 @@ namespace dxvk {
         sharc.dispatch(*this, rtOutput);
       }
     }
+
+    markGpuStage();
 
     // Integrate indirect - NEE Cache pass
     m_common->metaPathtracerIntegrateIndirect().dispatchNEE(this, rtOutput);
@@ -7562,7 +7571,8 @@ namespace dxvk {
         // NV-DXVK: gb_PSR was gb_reflectionPSR + gb_transmissionPSR until Remix
         // merged the two PSR dispatches into one.
         "gb_bindWait", "gb_primaryRays", "gb_PSR",
-        "pt_gbuffer", "pt_visSurfReadback", "pt_rtxdi", "pt_neeCache", "pt_integrate",
+        "pt_gbuffer", "pt_visSurfReadback", "pt_rtxdi", "pt_neeCache",
+        "pi_direct", "pi_sharcUpdate", "pi_bounce", "pt_integrate",   // TEMPORARY split: pt_integrate is the NEE part
         "pathTracing", "nrc",
         // NV-DXVK: rtxdi_barrierWait splits the ~100 ms interval that owns the
         // frame into "waiting on prior work" vs "the confidence pass's own

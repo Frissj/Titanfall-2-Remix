@@ -3432,8 +3432,8 @@ namespace dxvk {
     // Several draws per frame legitimately share one IA identity (same pooled
     // buffer, same shader, same range), and resolution is STATEFUL within a
     // frame: the second draw resolves to different instances than the first
-    // because the first's are already claimed. pushInstanceRecords' verify pass
-    // read FAIL=3367 for exactly this. Keying on IA identity alone would let
+    // because the first's are already claimed. An earlier record cache
+    // failed on exactly this. Keying on IA identity alone would let
     // draw 2 serve draw 1's record with full confidence, so the ordinal within
     // the frame is part of the key.
     struct ResidentOccupancy {

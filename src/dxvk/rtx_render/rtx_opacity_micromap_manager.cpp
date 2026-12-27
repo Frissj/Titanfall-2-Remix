@@ -290,6 +290,50 @@ namespace dxvk {
   void OpacityMicromapManager::onDestroy() {
   }
 
+  // The game keeps nearly every mesh in memory the CPU cannot read, so there are no texture coordinates to hash
+  // and almost no mesh got a map: every ray through a see-through mesh had to run its material (2026-12-26). The game
+  // uploads such a mesh once, so its place in the game's buffers names it. Only for cutouts and plain alpha blending:
+  // glows, particles and decals can take their opacity from more than their texture.
+  static XXH64_hash_t getTexcoordIdentity(const RtInstance& instance) {
+    const auto& alphaState = instance.surface.alphaState;
+    // The blend factors, not only the blend type: a premultiplied sheet is kAlpha too, but adds light where its alpha is 0.
+    const auto& blend = instance.surface.blendModeState;
+    const bool isPlainAlphaBlend = alphaState.blendType == BlendType::kAlpha && !alphaState.emissiveBlend &&
+                                   !alphaState.isParticle && !alphaState.isDecal &&
+                                   blend.colorSrcFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+                                   blend.colorDstFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    if (instance.getTexcoordHash() != kEmptyHash || instance.getBlas() == nullptr ||
+        alphaState.isFullyOpaque || !(alphaState.isBlendingDisabled || isPlainAlphaBlend)) {
+      return instance.getTexcoordHash();
+    }
+    const RasterGeometry& geometry = instance.getBlas()->input.getGeometryData();
+    const RasterBuffer& texcoords = geometry.texcoordBuffer;
+    const RasterBuffer& indices = geometry.indexBuffer;
+    if (!texcoords.defined()) {
+      return kEmptyHash;
+    }
+    const uint64_t place[] = {
+      reinterpret_cast<uintptr_t>(texcoords.buffer().ptr()), texcoords.offset(), texcoords.offsetFromSlice(),
+      texcoords.stride(), uint64_t(texcoords.vertexFormat()), geometry.vertexCount,
+      indices.defined() ? reinterpret_cast<uintptr_t>(indices.buffer().ptr()) : 0u,
+      indices.defined() ? indices.offset() : 0u, geometry.indexCount
+    };
+    return XXH3_64bits(place, sizeof(place));
+  }
+
+  // The texture factor to name and bake a map with. Its alpha is the game's fade, which would make a new map at every step.
+  // Alpha blended surfaces are baked at full strength instead: what is clear then is clear at any fade, and the rest still
+  // runs the material on every hit (FORCE_NO_OPAQUE), which applies the fade.
+  static uint32_t getBakedTextureFactor(const RtSurface& surface) {
+    const auto& alphaState = surface.alphaState;
+    const bool isClearAtAnyFade = !alphaState.isBlendingDisabled && !alphaState.isFullyOpaque &&
+                                  alphaState.blendType == BlendType::kAlpha && !alphaState.invertedBlend &&
+                                  (alphaState.alphaTestType == AlphaTestType::kAlways ||
+                                   alphaState.alphaTestType == AlphaTestType::kGreater ||
+                                   alphaState.alphaTestType == AlphaTestType::kGreaterOrEqual);
+    return isClearAtAnyFade ? (surface.tFactor | 0xff000000u) : surface.tFactor;
+  }
+
   OmmRequest::OmmRequest(const RtInstance& _instance, const InstanceManager& instanceManager, uint32_t _quadSliceIndex)
     : instance(_instance)
     , quadSliceIndex(_quadSliceIndex) {
@@ -308,7 +352,7 @@ namespace dxvk {
       hashSourceData.textureAlphaArg1Source = instance.surface.textureAlphaArg1Source;
       hashSourceData.textureAlphaArg2Source = instance.surface.textureAlphaArg2Source;
       hashSourceData.textureAlphaOperation = instance.surface.textureAlphaOperation;
-      hashSourceData.tFactorAlpha = instance.surface.tFactor >> 24;
+      hashSourceData.tFactorAlpha = getBakedTextureFactor(instance.surface) >> 24;
       hashSourceData.textureTransform = instance.surface.textureTransform;
     }
 
@@ -324,7 +368,7 @@ namespace dxvk {
     }
     else {
       hashSourceData.numTriangles = instance.getBlas()->modifiedGeometryData.calculatePrimitiveCount();
-      hashSourceData.texCoordHash = instance.getTexcoordHash();
+      hashSourceData.texCoordHash = getTexcoordIdentity(instance);
       hashSourceData.indexHash = instance.getIndexHash();
       // ToDo add vertexOpacityHash
     }
@@ -391,6 +435,10 @@ namespace dxvk {
       //   but that is OK as the data will not be calculated twice 
       //   since it's checked for being available first then
       newOmmInstanceData.needsToCalculateNumTexelsPerMicroTriangle = true;
+      // NV-DXVK: onInstanceUpdated calculates it, so an object the scene holds has to be submitted once more.
+      if (const uint64_t residentKey = ResidentScene::ownerKey(newInstance)) {
+        ommManager.m_device->getCommon()->getSceneManager().releaseResident(residentKey);
+      }
     }
     // instance should always be valid at this point, but let's check on previous instance being actually valid before unlinking it
     else if (instance) {
@@ -1076,7 +1124,7 @@ namespace dxvk {
 
   bool OpacityMicromapManager::calculateInstanceUsesOpacityMicromap(const RtInstance& instance) {
     // Texcoord data is required
-    if (instance.getTexcoordHash() == kEmptyHash ||
+    if (getTexcoordIdentity(instance) == kEmptyHash ||
         // Texgen mode check excludes baked terrain as well
         instance.surface.texgenMode != TexGenMode::None) {
       ONCE(Logger::info("[RTX Opacity Micromap] Instance does not have compatible texture coordinates. Ignoring the Opacity Micromap request."));
@@ -1545,10 +1593,10 @@ namespace dxvk {
       if (ommInstanceData.ommEligibilityGeneration != m_ommGeneration) {
         ommInstanceData.ommEligibilityGeneration = m_ommGeneration;
         ommInstanceData.usesOMM = calculateInstanceUsesOpacityMicromap(*inst);
-        if (!ommInstanceData.usesOMM || inst->isViewModelNonReference()) {
-          m_ommCandidates.erase(inst);
-          continue;
-        }
+      }
+      if (!ommInstanceData.usesOMM || inst->isViewModelNonReference()) {
+        m_ommCandidates.erase(inst);
+        continue;
       }
 
       if (getOpacitySources(*inst, textures).isPatched()) {
@@ -1708,6 +1756,15 @@ namespace dxvk {
     // Skip trying to bind an OMM if the budget is 0 since no OMMs can exist
     if (m_memoryManager.getBudget() == 0) {
       return kEmptyHash;
+    }
+
+    // An instance in its first frame has not been through processOmmCandidates, but its geometry is filled in by now. Undecided,
+    // it counted as one without a micromap, and as copies of a mesh share a BLAS, each prop that came into range took the
+    // micromap off all of them for a frame (2026-12-26). Not for billboards: their layout is fixed before this.
+    OpacityMicromapInstanceData& ommInstanceData = getOmmInstanceData(instance);
+    if (ommInstanceData.ommEligibilityGeneration != m_ommGeneration && instance.getBillboardCount() == 0) {
+      ommInstanceData.ommEligibilityGeneration = m_ommGeneration;
+      ommInstanceData.usesOMM = calculateInstanceUsesOpacityMicromap(instance);
     }
 
     if (!usesOpacityMicromap(instance)) {
@@ -2119,6 +2176,7 @@ namespace dxvk {
       desc.ommFormat = ommCacheItem.ommFormat;
       desc.surfaceIndex = instance.getSurfaceIndex();
       desc.materialType = instance.getMaterialType();
+      desc.tFactor = getBakedTextureFactor(instance.surface);
       desc.applyVertexAndTextureOperations = ommCacheItem.useVertexAndTextureOperations;
       desc.useConservativeEstimation = OpacityMicromapOptions::Building::ConservativeEstimation::enable();
       desc.conservativeEstimationMaxTexelTapsPerMicroTriangle = OpacityMicromapOptions::Building::ConservativeEstimation::maxTexelTapsPerMicroTriangle();

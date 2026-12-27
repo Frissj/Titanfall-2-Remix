@@ -235,6 +235,15 @@ namespace dxvk {
     if (m_desc.Query == D3D11_QUERY_EVENT) {
       DxvkGpuEventStatus status = m_event[0]->test();
 
+      // Once the command list that sets the event has finished, the event is set. If not, a GPU reset threw the
+      // work away and the game would poll here forever, with no crash report (2026-12-26). Tested again because the
+      // list may have finished after the first test.
+      if (status != DxvkGpuEventStatus::Signaled && !m_event[0]->isInUse(DxvkAccess::Write)) {
+        status = m_event[0]->test();
+        if (status != DxvkGpuEventStatus::Signaled)
+          m_parent->GetDXVKDevice()->reportUnexecutedWork();
+      }
+
       if (status == DxvkGpuEventStatus::Invalid)
         return S_FALSE;
       

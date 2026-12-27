@@ -110,7 +110,9 @@ namespace dxvk {
       RTX_OPTION("rtx.opacityMicromap.building", bool, enableVertexAndTextureOperations, true, "Applies vertex and texture operations during baking.");
       RTX_OPTION("rtx.opacityMicromap.building", bool, allow2StateOpacityMicromaps, true, "Allows generation of two state Opacity Micromaps.");
       RTX_OPTION("rtx.opacityMicromap.building", bool, force2StateOpacityMicromaps, false, "Forces generation of two state Opacity Micromaps.");
-      RTX_OPTION("rtx.opacityMicromap.building", int, subdivisionLevel, 8, "Opacity Micromap subdivision level per triangle. ");
+      // Titanfall 2 keeps nearly every cutout mesh in GPU memory only, where each triangle is budgeted at the maximum number of taps.
+      // At level 8 that bakes on the order of 100 triangles per second at 16 KB each, so a forest would take minutes to cover.
+      RTX_OPTION("rtx.opacityMicromap.building", int, subdivisionLevel, 6, "Opacity Micromap subdivision level per triangle. ");
       // Set to 0 as higher values cause bullet decals on a glass panels to miss parts in Portal RTX
       RTX_OPTION("rtx.opacityMicromap.building", float, decalsMinResolveTransparencyThreshold, 0.f, "Min resolve transparency threshold for decals.");
 
@@ -159,9 +161,10 @@ namespace dxvk {
         // performance benefits. Therefore allowing for high taps baking scenarios has a diminishing return.
         // FutureWork: perform a configuration optimization on host or GPU processing texture coordinates for each triangle to determine an appropriate Opacity Micromap resolution
         // per triangle. 
-        RTX_OPTION("rtx.opacityMicromap.building.conservativeEstimation", int, maxTexelTapsPerMicroTriangle, 64,
+        // 128 covers a 512 texel wide leaf card at subdivision level 6 (up to 10x10 texels per micro triangle).
+        RTX_OPTION("rtx.opacityMicromap.building.conservativeEstimation", int, maxTexelTapsPerMicroTriangle, 128,
                    "Max number of texel taps per micro triangle when Conservative Estimation is enabled.\n"
-                   "Set to 64 as a safer cap. 512 has been found to cause a timeout.\n"
+                   "Set to 128 as a safer cap. 512 has been found to cause a timeout.\n"
                    "Any micro triangles requiring more texel taps will be tagged as Opaque Unknown.");
         RTX_OPTION_ENV("rtx.opacityMicromap.building.conservativeEstimation", float, minValidOMMTrianglesInMeshPercentage, 0.75,
                    "RTX_OPACITY_MICROMAP_CONSERVATIVE_ESTIMATION_MIN_VALID_TRIANGLES_IN_MESH_PERCENTAGE",

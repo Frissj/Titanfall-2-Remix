@@ -83,6 +83,9 @@ RayInteraction rayInteractionCreate(Ray ray, RayHitInfo rayHitInfo)
   // RAY_TRACING_PRIMARY_RAY because SurfaceCoverageBuffer is only
   // bound in primary-ray pipelines (matches the existing convention).
 #ifdef RAY_TRACING_PRIMARY_RAY
+  // Only while the readback runs: every camera ray hit queued up for the same few addresses here, 9 ms of a frame (2026-12-26).
+  if (cb.perfCoverageWrites != 0)
+  {
   if (rayInteraction.surfaceIndex >= cb.surfaceCount)
   {
     InterlockedAdd(SurfaceCoverageBuffer[4u * uint(COVERAGE_SURFACE_SLOTS) + 7u], 1u);
@@ -115,6 +118,7 @@ RayInteraction rayInteractionCreate(Ray ray, RayHitInfo rayHitInfo)
   InterlockedMax(SurfaceCoverageBuffer[4u * uint(COVERAGE_SURFACE_SLOTS) + 8u], cb.surfaceCount);
   InterlockedAdd(SurfaceCoverageBuffer[4u * uint(COVERAGE_SURFACE_SLOTS) + 9u], 1u);
   InterlockedMax(SurfaceCoverageBuffer[4u * uint(COVERAGE_SURFACE_SLOTS) + 10u], cb.frameIdx);
+  }
 #endif
 
   return rayInteraction;

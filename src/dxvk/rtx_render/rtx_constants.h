@@ -25,6 +25,26 @@
 namespace dxvk {
   static constexpr uint32_t kInvalidFrameIndex = UINT32_MAX;
 
+  // NV-DXVK: the frame in which something was last seen. What the engine's own lists keep in the scene is held: it counts
+  // as seen in every frame, by moving heldFrame on, so nothing has to visit it while it does not change.
+  // Written while dxvk-cs is drained (SceneManager::processDeferredDrawBatch), like the stamps themselves.
+  class FrameStamp {
+  public:
+    static inline uint32_t heldFrame = kInvalidFrameIndex;
+
+    operator uint32_t() const { return m_frame == kHeld ? heldFrame : m_frame; }
+    FrameStamp& operator=(uint32_t frame) {
+      if (m_frame != kHeld) m_frame = frame;
+      return *this;
+    }
+    void hold() { m_frame = kHeld; }
+    void release() { m_frame = uint32_t(*this); }
+
+  private:
+    static constexpr uint32_t kHeld = UINT32_MAX - 1u;
+    uint32_t m_frame = kInvalidFrameIndex;
+  };
+
   static constexpr uint64_t kInvalidInstanceId = UINT64_MAX;
 
   // Sentinel value representing a null hash

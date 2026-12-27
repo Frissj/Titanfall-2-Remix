@@ -48,7 +48,12 @@ namespace dxvk {
 
   static bool decompressLzma(const uint8_t* pCompressed, size_t compressedSize, std::vector<uint8_t>& data) {
     lzma_stream stream = LZMA_STREAM_INIT;
-    if (lzma_stream_decoder(&stream, UINT64_MAX, 0) != LZMA_OK) {
+    // compress_shader_package.py writes independent blocks, so they unpack in parallel.
+    lzma_mt options = {};
+    options.threads = std::max(1u, lzma_cputhreads());
+    options.memlimit_threading = UINT64_MAX;
+    options.memlimit_stop = UINT64_MAX;
+    if (lzma_stream_decoder_mt(&stream, &options) != LZMA_OK) {
       Logger::err("Unable to initialize the LZMA decoder");
       return false;
     }
@@ -273,7 +278,8 @@ namespace dxvk {
 
     if (kShaderPackageSize != packageSize) {
       // The package was compressed
-      std::vector<uint8_t> packageDataUncompressed(kShaderPackageSize);
+      // It was padded to whole DWORDs. With room to spare the decoder never fills the buffer, which would double it.
+      std::vector<uint8_t> packageDataUncompressed(size_t(kShaderPackageSize) + kPlaneCount);
       if (!decompressLzma(pPackageData, packageSize, packageDataUncompressed)) {
         m_packageFileView.close();
         releaseResourceModule();

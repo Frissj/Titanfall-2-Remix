@@ -534,6 +534,25 @@ float resolveVertex<T: IBasePayloadState>(
     }
 #endif
 
+    // A clear spot of a sheet that gives off nothing: the nearly transparent case below, without the full material.
+    float clearOpacity;
+    if (separateUnorderedApproximations && !surface.isFullyOpaque && resolveVertexState.continueResolving &&
+        opaqueSurfaceMaterial.emissiveIntensity == 0.0f &&
+        (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE) == 0u &&
+        !opaqueSurfaceMaterial.hasValidDisplacement() && !(cb.eyeArgs.enableEyes && surface.isEye) &&
+        opaqueSurfaceMaterialTryGetOpacity(opaqueSurfaceMaterial, surface, surfaceInteraction, clearOpacity) &&
+        clearOpacity <= cb.resolveTransparencyThreshold)
+    {
+      resolveVertexState.decalEncountered = false;
+      isRaytracedRenderTarget = false;
+      isStochasticAlphaBlend = false;
+      resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR)
+      restartAtCoveredSurface(ray, rayHitInfo.hitDistance, surfaceInteraction, resolveVertexState);
+#endif
+      return 1.0f;
+    }
+
     OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
       opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, rayInteraction.surfaceIndex, 0u);
 

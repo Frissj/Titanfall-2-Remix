@@ -450,7 +450,13 @@ struct Surface
   property uint16_t texcoordBoundsBufferIndex
   {
     get { return uint16_t(data15.y); }
-    set { data15.y = uint32_t(newValue); }
+    set { data15.y = (data15.y & 0xFFFF0000u) | uint32_t(newValue); }
+  }
+
+  // Distance from the camera at which this Titanfall 2 static prop starts to fade out, see isSurfaceClipped. 0 when it does not fade.
+  property float fadeDistance
+  {
+    get { return f16tof32(data15.y >> 16); }
   }
 
   property uint8_t texcoordBoundsStride

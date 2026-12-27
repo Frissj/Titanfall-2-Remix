@@ -119,7 +119,7 @@ namespace dxvk {
       // instead of re-reconstructed per draw. Monotonic (never reused), so
       // it is immune to the slice-address recycling that mapPtr comparison
       // would suffer when allocSlice() hands back a freed allocation.
-      m_contentGen.fetch_add(1, std::memory_order_release);
+      m_contentGen.store(NextGeneration(), std::memory_order_release);
       NoteMapForWrite();
       return m_mapped;
     }
@@ -151,7 +151,20 @@ namespace dxvk {
 
     // Call on every path that opens a CPU write window onto the mapped bytes.
     void NoteMapForWrite() {
-      m_mapGen.fetch_add(1, std::memory_order_release);
+      m_mapGen.store(NextGeneration(), std::memory_order_release);
+    }
+
+    // One counter for all buffers. With a counter each, a new buffer at a freed one's address
+    // could repeat its (pointer, generation) pair, and caches keyed on that pair served the old bytes.
+    // 0 is never handed out: it means the buffer was never written.
+    static uint64_t NextGeneration() {
+      static std::atomic<uint64_t> s_generation { 0ull };
+      return s_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    // Unlike the buffer's address, never used again after the buffer is freed.
+    uint64_t GetCreationId() const {
+      return m_creationId;
     }
 
     DxvkBufferSliceHandle GetMappedSlice() const {
@@ -197,6 +210,7 @@ namespace dxvk {
     // NV-DXVK [T31Cache]: monotonic map generation -- bumped in DiscardSlice()
     // AND on Map(WRITE_NO_OVERWRITE). See GetMapGeneration().
     std::atomic<uint64_t>         m_mapGen     { 0ull };
+    const uint64_t                m_creationId = NextGeneration();
 
     // NV-DXVK TF2: persistent eviction priority. Source/Titanfall sets HIGH
     // on streaming targets, then later checks Get to verify residency. The

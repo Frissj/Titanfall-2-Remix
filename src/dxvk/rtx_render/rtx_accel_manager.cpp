@@ -75,10 +75,14 @@ namespace dxvk {
   // [MtnPIAdd] probe gate its per-batch logging to gameplay frames.
   namespace tf2 {
     extern std::atomic<uint32_t> g_engineHookCaptureCount;
+    // How much further than normal the engine keeps its static props while the player zooms in. Read by nativePropGatherHook (d3d11_rtx.cpp).
+    std::atomic<float> g_propFadeScale { 1.0f };
   }
 
   // Make this static and not a member of AccelManager to make it safe updating the count from ~PooledBlas()
   static int g_blasCount = 0;
+
+  static Vector3 g_propFadeCamera;   // what RtSurface::fadeDistance is measured from
 
   // [BulkPush] Per-vsHash tally of pushes into m_reorderedSurfaces.
   // Why: HANDOFF_TF2_SUBVIEW_STALE_PARTIAL.md identifies a table-collapse
@@ -1295,6 +1299,7 @@ namespace dxvk {
     // Figure out if this blas should be a dynamic one
     const bool requestDynamicBlas = ownReplacement ||
                                     movedByBone ||
+                                    instance.surface.fadeDistance > 0.0f ||             // NV-DXVK: a static prop fades by the flags of its own TLAS instance, and never moves
                                     instance.surface.instancesToObject != nullptr ||    // Point instancer geometry is replicated many times in a scene, we want to reuse the BLAS memory for these objects
                                     blasEntry.input.getSkinningState().numBones != 0 || // Skinned meshes are always desirable to give a dynamic BLAS, since we'll want to make use of BVH update for performance reasons
                                     multipleInstances ||                                // Meshes that are used in instances multiple times should benefit from BLAS reuse
@@ -1309,6 +1314,7 @@ namespace dxvk {
                                   (!multipleInstances &&
                                    ((!m_blasRouting.minimizeBlasMerging && !movedByBone && !ownReplacement && blasPrims < minPrimsInDynamicBLAS) ||   // Avoid creating lots of small dynamic BLAS
                                     m_blasRouting.forceMergeAllMeshes))) &&                                     // Setting to force all meshes into the merged BLAS
+                                    instance.surface.fadeDistance == 0.0f &&
                                     instance.surface.instancesToObject == nullptr;                              // Never merge point instancer geometry
 
     return requestDynamicBlas && !forceMergedBlas;
@@ -2041,6 +2047,7 @@ namespace dxvk {
     // culling shader. The BLAS set, the bucket membership and the surface slots
     // no longer depend on the view. RtxOptions::SceneCull documents every term.
     m_sceneCull.beginFrame(ctx, cameraManager, currentFrame);
+    g_propFadeCamera = cameraManager.getMainCamera().getPosition();
 
     markMrg(mrg_setup);
     for (RtInstance* instance : sortedInstances) {
@@ -2897,6 +2904,16 @@ namespace dxvk {
     // The size of the BLASes of this scene that wait for compaction, which the BLAS build budget limits.
     size_t uncompactedBytes = 0;
 
+    // [OmmSwap]: how often a mesh in the scene loses, gains or changes its micromap. Each is a rebuild, and may show.
+    static uint32_t ommLost = 0u, ommGained = 0u, ommChanged = 0u, ommNewCopies = 0u;
+    static std::string ommWho;
+    if ((currentFrame & 0xFFu) == 0u) {
+      Logger::warn(str::format("[OmmSwap] per 256 frames: lost=", ommLost, " gained=", ommGained, " changed=", ommChanged,
+        " new copies of a mesh with one=", ommNewCopies, ommWho));
+      ommLost = ommGained = ommChanged = ommNewCopies = 0u;
+      ommWho.clear();
+    }
+
     // Build/Update the dynamic BLAS
     for (uint32_t uniqueBlasIdx = 0; uniqueBlasIdx < m_uniqueDynamicBlasCount; ++uniqueBlasIdx) {
       const UniqueBlasInstances& uniqueBlasEntry = m_uniqueDynamicBlas[uniqueBlasIdx];
@@ -2921,6 +2938,10 @@ namespace dxvk {
         // Binding checks each instance's eligibility, so instances with the same micromap hash can still differ.
         // Note: since opacity micromaps for this frame are scheduled later
         //       this will only pickup Opacity Micromaps built in previous frames
+        // Each new copy here is one that took the micromap off its mesh for a frame, before tryBindOpacityMicromap decided it.
+        if (dynamicBlas.blas.ptr() && dynamicBlas.blas->hasOmmAttachments) {
+          for (const RtInstance* instance : uniqueBlasEntry.instances) ommNewCopies += instance->isCreatedThisFrame(currentFrame) ? 1u : 0u;
+        }
         boundOpacityMicromapHash = opacityMicromapManager->tryBindOpacityMicromap(ctx, *uniqueBlasEntry.instances[0], 0, blasEntry->buildGeometries[0], instanceManager, &boundOmmBuffer);
         for (uint32_t i = 1; i < uniqueBlasEntry.instances.size() && boundOmmBuffer.ptr(); i++) {
           VkAccelerationStructureGeometryKHR instanceGeometry = blasEntry->buildGeometries[0];
@@ -2936,6 +2957,17 @@ namespace dxvk {
         if (dynamicBlas.blas.ptr()) {
           // A previously built BLAS needs to be rebuild if a corresponding Opacity Micromap availability has changed
           forceRebuild = boundOpacityMicromapHash != dynamicBlas.blas->opacityMicromapSourceHash;
+          if (forceRebuild) {
+            const bool had = dynamicBlas.blas->opacityMicromapSourceHash != kEmptyHash;
+            const bool has = boundOpacityMicromapHash != kEmptyHash;
+            ++(had ? has ? ommChanged : ommLost : ommGained);
+            if (had && ommWho.size() < 700u) {
+              const RtInstance& first = *uniqueBlasEntry.instances[0];
+              ommWho += str::format("\n  ", has ? "changed" : "lost", " f=", currentFrame, " mat=0x", std::hex, first.getMaterialHash(), std::dec,
+                " copies=", uniqueBlasEntry.instances.size(), " uses=", OpacityMicromapManager::usesOpacityMicromap(first),
+                " dissolve=", uint32_t(first.surface.alphaBlendDissolve), " listed=", first.surface.fadeDistance > 0.0f, " at ", first.surface.objectToWorld[3].xyz());
+            }
+          }
         }
       } else {
         // No OMM manager — clear any stale OMM binding from cached geometry data
@@ -3443,6 +3475,15 @@ namespace dxvk {
     // Create an instance for this BLAS
     VkAccelerationStructureInstanceKHR blasInstance = instance->getVkInstance();
     blasInstance.accelerationStructureReference = blas.accelerationStructureReference;
+
+    // A fading prop has to let shadow rays decide at every hit, also where it is solid.
+    if (const float fade = instance->surface.fadeDistance * tf2::g_propFadeScale.load(std::memory_order_relaxed); fade > 0.0f) {
+      const Matrix4& m = instance->surface.objectToWorld;
+      if (lengthSqr(Vector3(m[3][0], m[3][1], m[3][2]) - g_propFadeCamera) > fade * fade) {
+        blasInstance.flags = (blasInstance.flags & ~VkGeometryInstanceFlagsKHR(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR))
+                           | VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+      }
+    }
 
     // NV-DXVK [FirstBakeHold — flicker fix]: while the entry's bake is still
     // source-pending (first bake raced the engine's in-flight source upload —
@@ -11340,28 +11381,6 @@ namespace dxvk {
       s.pushes += instanceCount;
       s.lastPrimCount = primCountBulk;
       s.lastSite = "PIfan";
-    }
-
-    // NV-DXVK [SpawnGeomDiag.ReorderedSize]: log every PI insert with the
-    // pre-insert base and post-insert size. The "PI batch captured baseSurf
-    // 8500 but readback sees orderedSize 129" theory predicts that during
-    // build, post-insert size reaches >> 200, but a subsequent clear elsewhere
-    // collapses it back. Throttled — first 50 inserts per process then 1/200
-    // so we still get visibility on long sessions.
-    {
-      static uint32_t s_insertLogN = 0;
-      const uint32_t n = s_insertLogN++;
-      if (n < 50u || (n % 200u) == 0u) {
-        Logger::info(str::format(
-          "[SpawnGeomDiag.ReorderedSize] insert#", n,
-          " frameId=", m_device->getCurrentFrameId(),
-          " preInsertSize=", surfaceIndex,
-          " insertedCount=", instanceCount,
-          " postInsertSize=", m_reorderedSurfaces.size(),
-          " batchVS=0x", std::hex,
-            static_cast<uint64_t>(blasEntry->input.getTransformData().vertexShaderHash),
-            std::dec));
-      }
     }
 
     // Determine TLAS type
