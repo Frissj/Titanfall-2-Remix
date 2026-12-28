@@ -3735,6 +3735,28 @@ namespace dxvk {
       } else {
         m_framesWithoutValidScene = 0;
       }
+
+      // Otherwise the game's own picture is shown, in other colours: its color correction covers all of it. So a frame that
+      // waits for shaders, or loses its camera for a moment, shows the last ray traced picture, or black before the first.
+      constexpr uint32_t kHeldFrames = 3u;
+      const bool compiling = isCameraValid && asyncShaderCompilationActive;
+      if (isRaytracingEnabled && !skipBackbufferBlit && !m_skipBackbufferBlitThisFrame
+          && (compiling || (m_framesWithoutValidScene <= kHeldFrames && m_rtFinalPostTonemapScratchHasContent))) {
+        const auto& color = m_state.om.renderTargets.color[0].view;
+        const Rc<DxvkImage> shown = targetImage != nullptr ? targetImage : color != nullptr ? color->image() : Rc<DxvkImage>();
+        if (shown != nullptr) {
+          const bool held = m_rtFinalPostTonemapScratchHasContent && m_rtFinalPostTonemapScratch->info().extent == shown->info().extent;
+          this->spillRenderPass(false);
+          this->unbindComputePipeline();
+          if (held)
+            blitImageHelper(this, m_rtFinalPostTonemapScratch, shown, VK_FILTER_NEAREST);
+          else
+            DxvkContext::clearColorImage(shown, VkClearColorValue { }, VkImageSubresourceRange { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u });
+          static uint32_t s_lastHeldFrame = 0u;
+          if (m_device->getCurrentFrameId() - std::exchange(s_lastHeldFrame, m_device->getCurrentFrameId()) > 1u)
+            Logger::info(str::format("[HeldPicture] f=", m_device->getCurrentFrameId(), held ? " last ray traced picture" : " black", compiling ? ", shaders compile" : ", no camera"));
+        }
+      }
     }
 
     // NV-DXVK [Perf.Gc] I4: THE FRAME'S GARBAGE COLLECTION, MOVED BEHIND ITS

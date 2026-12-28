@@ -66,64 +66,11 @@ namespace dxvk {
     // std::unordered_map.
     using Cache = fast_flat_cache<Entry>;
   public:
-    // ================================================================
-    // NV-DXVK [MapLedger] 2026-08-24b: the WRITE-SIDE record of what happened to
-    // a key.
-    //
-    // WHY THIS EXISTS. The residency handoff's remaining failure is a stationary
-    // prop whose exact lookup misses even though its transform has not changed.
-    // Two read-side theories have already been refuted against it, and both were
-    // refuted because the read side can only ever observe that a key is absent —
-    // it cannot say whether the key was never written or was written and then
-    // vacated, and those two prescribe opposite fixes. Only the writer knows.
-    //
-    // ARMED FROM BIRTH, AND THAT IS THE WHOLE SOUNDNESS ARGUMENT. A SpatialMap
-    // starts empty, so a ledger that begins recording at construction has seen
-    // every write that map has ever taken. `None` therefore means "never written
-    // on this map", not "not written since logging was switched on" — which is
-    // what a ledger armed by a runtime flag mid-session would actually mean, and
-    // it would report `None` for every prop filed before the flag flipped. That
-    // failure mode would look exactly like the finding we are hunting.
-    //
-    // Read `debugLedgerEvicted()` before trusting any `None`: an evicted record
-    // reports as never-written and is the one false positive this can produce.
-    enum class LedgerOp : uint8_t {
-      None     = 0,  // no record: this key has never been written on this map
-      Inserted = 1,  // an entry was filed here and nothing has removed it since
-      Refiled  = 2,  // move() erased it from here and re-filed it at `otherKey`
-      Erased   = 3,  // erase() removed it outright (unlink, destroy, migrate out)
-    };
-
-    // Callers that have no frame to report pass this and the record still lands;
-    // the verdict line then shows kNoFrame and the reader knows the event is
-    // real but unplaced in time, rather than being told it happened at frame 0.
-    //
-    // Declared ABOVE LedgerRec because that struct uses it as a default member
-    // initializer, and a nested class's complete-class context is the nested
-    // class itself — it does not extend to members of the enclosing class
-    // declared later.
+    // For callers that have no frame to report.
     static constexpr uint32_t kNoFrame = 0xFFFFFFFFu;
 
-    struct LedgerRec {
-      // Occupancy is `op != LedgerOp::None`, NOT `key != 0`. XXH64 is entitled
-      // to return 0 and an overrideHash of 0 already means "no override", so a
-      // zero key is a legal key here and using it as the empty marker would make
-      // one real prop permanently invisible to the ledger.
-      XXH64_hash_t key      = 0;
-      XXH64_hash_t otherKey = 0;  // Refiled: the key the entry moved TO
-      // The owner at the time of the event. NEVER DEREFERENCED — compared and
-      // printed as an address only. A ledger record outlives the instance it
-      // names by design (that is the point of a ledger), so dereferencing it
-      // would be a use-after-free of exactly the kind the GC-walk crash in
-      // getImageHash already cost this project a session to.
-      const T*  data    = nullptr;
-      uint32_t  frame   = kNoFrame;  // frame the event was recorded on
-      uint32_t  writes  = 0;         // times this key has been written, ever
-      LedgerOp  op      = LedgerOp::None;
-      uint8_t   bumped  = 0;         // insert() had to probe past a collision
-    };
-
-  public:
+    // There was a record here of the last write to every key ([MapLedger]). It ran on every write with logging off, and
+    // once full (65,536 keys, 15 s with moving ships) each write searched all of it: 36-50 ms a frame (2026-12-28).
     SpatialMap(float cellSize) : m_cellSize(cellSize) {
       if (m_cellSize <= 0) {
         ONCE(Logger::err("Invalid cell size in SpatialMap. cellSize must be greater than 0."));
@@ -135,14 +82,6 @@ namespace dxvk {
       m_cellSize = other.m_cellSize;
       m_cells = std::move(other.m_cells);
       m_cache = std::move(other.m_cache);
-      // [MapLedger] travels with the entries it describes. Leaving it behind
-      // would hand the moved-to map a ledger that has never seen a write, and
-      // every verdict against it would read None — the finding we are hunting,
-      // manufactured by the move.
-      m_ledger = std::move(other.m_ledger);
-      m_ledgerCount = other.m_ledgerCount;
-      m_ledgerEvicted = other.m_ledgerEvicted;
-      other.m_ledgerCount = 0;
       return *this;
     }
 
@@ -256,17 +195,13 @@ namespace dxvk {
     // overrideHash semantics match getDataAtTransform: when non-zero, used
     // as the cache key in place of XXH64(matrix). Caller must thread the
     // SAME overrideHash through subsequent move/erase for this entry.
-    XXH64_hash_t insert(const Vector3& centroid, const Matrix4& transform, const T* data, uint64_t overrideHash = 0,
-                        uint32_t frame = kNoFrame) {
+    XXH64_hash_t insert(const Vector3& centroid, const Matrix4& transform, const T* data, uint64_t overrideHash = 0) {
       XXH64_hash_t transformHash = (overrideHash != 0)
                                    ? static_cast<XXH64_hash_t>(overrideHash)
                                    : XXH64(&transform, sizeof(transform), 0);
-      // [MapLedger]: the key BEFORE any collision bump, because that is the key
-      // a future lookup will form. An entry parked at origHash+N is unreachable
-      // by every subsequent query, so the ledger must file it under the key that
-      // was asked for, not the slot it settled in.
-      const XXH64_hash_t ledgerKey = transformHash;
-      bool ledgerBumped = false;
+      // The key BEFORE any collision bump, because that is the key a future
+      // lookup will form.
+      const XXH64_hash_t lookupKey = transformHash;
       {
         // NV-DXVK [SpatialBump trace]: log every time we hit a collision
         // and bump the hash. With overrideHash (per-prop identity dedup),
@@ -295,37 +230,20 @@ namespace dxvk {
           }
           // assert(false);
           transformHash++;
-          ledgerBumped = true;
         }
       }
-      const bool success = m_cache.insert(transformHash, Entry(data, centroid, ledgerKey, transformHash));
+      const bool success = m_cache.insert(transformHash, Entry(data, centroid, lookupKey, transformHash));
       if (!success) {
         ONCE(Logger::err("Failed to add entry in SpatialMap::insert()."));
         assert(false);
         return transformHash;
       }
-      m_cells[getCellPos(centroid)].emplace_back(data, centroid, ledgerKey, transformHash);
+      m_cells[getCellPos(centroid)].emplace_back(data, centroid, lookupKey, transformHash);
       ++m_dbgInserts;
-      ledgerRecord(ledgerKey, LedgerOp::Inserted, frame, data, /*otherKey*/ 0, ledgerBumped);
       return transformHash;
     }
 
-    void erase(const XXH64_hash_t& transformHash, const T* data,
-               uint32_t frame = kNoFrame) {
-      eraseInternal(transformHash, data, frame, /*vacatedTo*/ 0, /*isRefile*/ false);
-    }
-
-  private:
-    // The body of erase(), plus the one fact the public signature cannot carry:
-    // whether this removal is a destruction or the first half of a move().
-    //
-    // move() is implemented as erase-then-insert, so without this split every
-    // re-filing would be logged as a destruction and the ledger could not answer
-    // the question it was built for — "was the key vacated, or was the entry
-    // killed" — which are the two branches §5.5 of the residency handoff names.
-    void eraseInternal(const XXH64_hash_t& transformHash, const T* expectedData,
-                       uint32_t frame,
-                       XXH64_hash_t vacatedTo, bool isRefile) {
+    void erase(const XXH64_hash_t& transformHash, const T* expectedData) {
       XXH64_hash_t actualHash = transformHash;
       size_t slot = m_cache.findSlot(actualHash);
 
@@ -373,16 +291,9 @@ namespace dxvk {
         // Copied out before the erase: eraseAt() backward-shifts the probe run,
         // which can overwrite this slot's value in place.
         const Vector3 centroid = m_cache.valueAt(slot).centroid;
-        // Same reason, one line later than it looks: the owner is read for the
-        // ledger while the slot is still valid, and it is only ever compared and
-        // printed as an address afterwards.
-        const T* const owner = m_cache.valueAt(slot).data;
-        eraseFromCell(centroid, actualHash, owner);
+        eraseFromCell(centroid, actualHash, m_cache.valueAt(slot).data);
         m_cache.eraseAt(slot);
         ++m_dbgErases;
-        ledgerRecord(actualHash,
-                     isRefile ? LedgerOp::Refiled : LedgerOp::Erased,
-                     frame, owner, vacatedTo, /*bumped*/ false);
       } else {
         // Note: This can happen if a duplicate hash is encountered in the insert() call.
         // TODO(REMIX-4134): Once spatial map is used on draw calls and not rtInstances, it should be safe to restore the assert() below.
@@ -596,17 +507,12 @@ namespace dxvk {
             }
           }
         }
-        // [MapLedger]: the erase half is a VACATE, and it carries the key the
-        // entry is about to land on. That pair — "key K was vacated at frame F,
-        // by owner P, in favour of key K2" — is the whole answer §5.5 asks for
-        // when a stationary prop's lookup on K misses.
-        eraseInternal(oldTransformHash, data, frame,
-                      /*vacatedTo*/ transformHash, /*isRefile*/ true);
+        erase(oldTransformHash, data);
         // insert() may collision-bump the requested key. The owner must retain
         // the key that was actually inserted; returning transformHash here left
         // a bumped raw pointer unreachable to its later erase, then deletion
         // turned that orphan into a SpatialMap use-after-free.
-        return insert(centroid, newTransform, data, overrideHash, frame);
+        return insert(centroid, newTransform, data, overrideHash);
       }
       return transformHash;
     }
@@ -699,58 +605,6 @@ namespace dxvk {
     uint64_t debugMoves()   const { return m_dbgMoves; }
     uint64_t debugRefiled() const { return m_dbgRefiled; }
 
-    // NV-DXVK [MapLedger]: what the WRITER last did to this key on this map.
-    //
-    // Returns a record whose `op` is the verdict. Read it as:
-    //
-    //   None      the key was never written on this map. The writer files under
-    //             a key the reader never forms, so the fix is at the key
-    //             composition, not in the matcher. CHECK debugLedgerEvicted()
-    //             FIRST — an evicted record also reads None, and that is the one
-    //             false positive this structure can produce.
-    //   Inserted  the ledger says an entry is filed here and nothing removed it,
-    //             yet the caller's lookup on this key returned nothing. The
-    //             cache and the ledger disagree; look at `bumped`, which means
-    //             the entry was parked at key+N where no lookup can reach it.
-    //   Refiled   move() took the entry off this key at `frame` and put it on
-    //             `otherKey`. This is §5.5's candidate. Compare `data` against
-    //             the instance the reader expected: the same pointer means the
-    //             prop's own instance was re-filed under a different key while
-    //             the reader kept querying the old one, a different pointer
-    //             means another instance took the slot.
-    //   Erased    the entry was destroyed at `frame` — unlinked, reaped, or
-    //             migrated to another BlasEntry. Then the question moves to the
-    //             lifetime, and `frame` says how long ago it went.
-    //
-    // O(1), read-only, allocates nothing. Safe to call from the worker read
-    // phase: Phase2b makes every SpatialMap read-only there and applies writes
-    // in the single-threaded ordered tail, so no write — and therefore no
-    // ledger growth — can overlap this.
-    LedgerRec debugLedgerLookup(XXH64_hash_t key) const {
-      if (m_ledger.empty()) {
-        return LedgerRec { };
-      }
-      const size_t mask = m_ledger.size() - 1;
-      size_t slot = static_cast<size_t>(key) & mask;
-      for (size_t probe = 0; probe <= mask; ++probe) {
-        const LedgerRec& rec = m_ledger[slot];
-        if (rec.op == LedgerOp::None) {
-          break;              // open addressing: an empty slot ends the run
-        }
-        if (rec.key == key) {
-          return rec;
-        }
-        slot = (slot + 1) & mask;
-      }
-      return LedgerRec { };
-    }
-
-    // Records displaced to make room. NON-ZERO INVALIDATES EVERY `None` VERDICT,
-    // because an evicted key is indistinguishable from one never written. Print
-    // it on the same line as any None count or the count cannot be read.
-    uint64_t debugLedgerEvicted() const { return m_ledgerEvicted; }
-    size_t   debugLedgerEntries() const { return m_ledgerCount; }
-
     // NV-DXVK [ReFileJit]: the centroid an entry is currently filed at.
     //
     // Exists so the CALLER can decide whether a re-file was real motion before
@@ -794,93 +648,6 @@ namespace dxvk {
 
   private:
 
-    // NV-DXVK [MapLedger]: file one write event under `key`, replacing whatever
-    // that key last recorded. Only the LAST event per key is kept — the question
-    // is "what is the state of this key now and what put it there", and a full
-    // history per key would grow without bound for no extra answer.
-    //
-    // THREAD SAFETY. Called only from insert() and eraseInternal(), which
-    // Phase2b confines to the single-threaded ordered tail
-    // (InstanceManager::applyDeferredSpatialOp); every SpatialMap is read-only
-    // during the sharded worker phase. That is what makes growing the table here
-    // safe: a reallocation can never overlap a worker's debugLedgerLookup.
-    // If that contract is ever relaxed, this is one of the places that breaks,
-    // and it will break as a use-after-free rather than as a wrong number.
-    //
-    // COST. Bounded by real writes, not by calls: [SpatialErase] and
-    // [SpatialMove] measure ~11.7 erases and ~11.3 re-filings per frame against
-    // ~15,400 move() calls, because a stationary prop's move() is a no-op that
-    // returns before reaching here.
-    void ledgerRecord(XXH64_hash_t key, LedgerOp op, uint32_t frame,
-                      const T* data, XXH64_hash_t otherKey, bool bumped) {
-      if (m_ledger.empty()) {
-        m_ledger.resize(kLedgerInitialSlots);
-      } else if ((m_ledgerCount + 1) * 2 > m_ledger.size()) {
-        ledgerGrow();
-      }
-
-      const size_t mask = m_ledger.size() - 1;
-      size_t slot = static_cast<size_t>(key) & mask;
-      // Oldest-by-frame victim within the probe run, so that when the table is
-      // full it is the stale keys that go and the recent history — the only part
-      // a verdict can act on — survives.
-      size_t victim = slot;
-      uint32_t victimFrame = 0xFFFFFFFFu;
-      for (size_t probe = 0; probe <= mask; ++probe) {
-        LedgerRec& rec = m_ledger[slot];
-        if (rec.op == LedgerOp::None) {
-          ++m_ledgerCount;
-          rec.key = key; rec.otherKey = otherKey; rec.data = data;
-          rec.frame = frame; rec.writes = 1; rec.op = op;
-          rec.bumped = static_cast<uint8_t>(bumped ? 1 : 0);
-          return;
-        }
-        if (rec.key == key) {
-          const uint32_t writes = rec.writes;
-          rec.otherKey = otherKey; rec.data = data;
-          rec.frame = frame; rec.writes = writes + 1; rec.op = op;
-          // Sticky: once a key has been bumped, every later lookup of it is
-          // suspect, so a subsequent clean write must not clear the flag.
-          rec.bumped = static_cast<uint8_t>(rec.bumped | (bumped ? 1 : 0));
-          return;
-        }
-        if (rec.frame != kNoFrame && rec.frame < victimFrame) {
-          victimFrame = rec.frame;
-          victim = slot;
-        }
-        slot = (slot + 1) & mask;
-      }
-
-      // Table full and at the size cap. Displace the oldest of the run.
-      ++m_ledgerEvicted;
-      LedgerRec& rec = m_ledger[victim];
-      rec.key = key; rec.otherKey = otherKey; rec.data = data;
-      rec.frame = frame; rec.writes = 1; rec.op = op;
-      rec.bumped = static_cast<uint8_t>(bumped ? 1 : 0);
-    }
-
-    void ledgerGrow() {
-      if (m_ledger.size() >= kLedgerMaxSlots) {
-        return;   // capped: ledgerRecord falls through to oldest-victim eviction
-      }
-      std::vector<LedgerRec> old;
-      old.swap(m_ledger);
-      m_ledger.resize(old.size() * 2);
-      m_ledgerCount = 0;
-      const size_t mask = m_ledger.size() - 1;
-      for (const LedgerRec& src : old) {
-        if (src.op == LedgerOp::None) {
-          continue;
-        }
-        size_t slot = static_cast<size_t>(src.key) & mask;
-        while (m_ledger[slot].op != LedgerOp::None) {
-          slot = (slot + 1) & mask;
-        }
-        m_ledger[slot] = src;
-        ++m_ledgerCount;
-      }
-    }
-
     Vector3i getCellPos(const Vector3& position) const {
       const Vector3 scaledPos = position / m_cellSize;
       return Vector3i(int(std::floor(scaledPos.x)), int(std::floor(scaledPos.y)), int(std::floor(scaledPos.z))); 
@@ -918,21 +685,6 @@ namespace dxvk {
     uint64_t m_dbgErases  = 0;
     uint64_t m_dbgMoves   = 0;
     uint64_t m_dbgRefiled = 0;
-
-    // [MapLedger] storage. Lazily allocated on the map's first write, so an
-    // empty map costs one empty vector; power-of-two so the probe is a mask.
-    //
-    // The cap exists because the ledger holds keys over TIME, not just the live
-    // ones — an erased key stays until something displaces it — so a busy map
-    // would otherwise grow without bound over a long session. 65,536 records
-    // against the largest map yet measured (1,398 live entries) leaves room for
-    // roughly 47 generations of that map's keys before eviction starts, and
-    // m_ledgerEvicted says plainly when it has.
-    static constexpr size_t kLedgerInitialSlots = 256;
-    static constexpr size_t kLedgerMaxSlots     = 1u << 16;
-    std::vector<LedgerRec> m_ledger;
-    size_t   m_ledgerCount   = 0;
-    uint64_t m_ledgerEvicted = 0;
 
     float m_cellSize;
     // NV-DXVK [perf] handoff v7 sec 4b: m_cells is deliberately NOT flattened.

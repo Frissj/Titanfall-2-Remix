@@ -456,7 +456,7 @@ struct Surface
   // Distance from the camera at which this Titanfall 2 static prop starts to fade out, see isSurfaceClipped. 0 when it does not fade.
   property float fadeDistance
   {
-    get { return f16tof32(data15.y >> 16); }
+    get { return f16tof32(data15.y >> 16) * 16.0f; }   // stored at a sixteenth: a half float ends at 65504, and ships are seen from further away
   }
 
   property uint8_t texcoordBoundsStride

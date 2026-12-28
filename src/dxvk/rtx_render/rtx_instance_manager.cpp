@@ -33,6 +33,7 @@
 #include "rtx_live_state.h"
 #include "rtx_perf_report.h"
 #include <chrono>
+#include <map>
 
 #include "rtx_context.h"
 #include "rtx_scene_manager.h"
@@ -349,6 +350,13 @@ namespace dxvk {
     return instance->getFrameLastUpdated() != currentFrameIdx
         && instance->getMaterialHash() == material.getHash()
         && !instance->getPrimInstanceOwner().isSubPrim();
+  }
+
+  // How far (squared) an object may have moved since the last frame and still be the same one. rtx.uniqueObjectDistance is in
+  // the object's own units: the 3D skybox is drawn 1000 times its size, and in sp_s2s it passes by at 1,000 to 2,200 units a
+  // frame. Held to 300, every piece of it was a new object in every frame, and the last 16 of each stayed in the scene.
+  static float sameObjectReachSqr(const Matrix4& objectToWorld) {
+    return RtxOptions::getUniqueObjectDistanceSqr() * std::max(1.0f, lengthSqr(objectToWorld[0].xyz()));
   }
 
   // Returns true when a transform has no projective part, so its upper 3x3 maps every direction the same way.
@@ -1635,7 +1643,7 @@ namespace dxvk {
       // See the note at the move() site: log after the call so the resulting
       // cache key is available for an exact join against [MapDump2].
       m_spatialCacheHash = m_linkedBlas->getSpatialMap().insert(
-          centroid, firstInstanceObjectToWorld, this, m_stablePropId, m_frameLastUpdated);
+          centroid, firstInstanceObjectToWorld, this, m_stablePropId);
       // NV-DXVK [MapGate] write-side proof; see the move() site.
       mapWriteAccount(/*isInsert*/ true, static_cast<uint32_t>(m_linkedBlas->getSpatialMap().size()));
 
@@ -5065,46 +5073,6 @@ namespace dxvk {
               " prevRejMat=", rejMat,
               " prevRejFar=", rejFar));
           }
-          // NV-DXVK [MapLedger]: the write-side census for the SAME frame,
-          // emitted here so prevHit/prevMiss sit next to it in the log.
-          //
-          // That adjacency is the point. 82% of this session's history misses
-          // (27,319 of 33,214) fall on 124 "flip" frames where prevHit drops to
-          // 0 and the entire population misses at once, against 5,895 spread
-          // over 605 ordinary frames. An average over both is an average over
-          // two different phenomena — §5.4's 643 stationary misses were drawn
-          // from exactly that mixture — and only 9 of 162 [RsFailMember] frames
-          // are flip frames, so the failure still open is mostly NOT the flip.
-          // Reading prevHit on the neighbouring line separates them for free;
-          // any aggregate taken without that split is trap §6.2 repeated.
-          //
-          // miss= must equal prevMiss above. A disagreement means a miss took a
-          // path that skipped the census, and every ratio below it is then
-          // measured against the wrong denominator.
-          {
-            const uint32_t lmiss   = m_mapLedgerAgg.miss.exchange(0, std::memory_order_relaxed);
-            const uint32_t lsame   = m_mapLedgerAgg.sameBytes.exchange(0, std::memory_order_relaxed);
-            const uint32_t sNone   = m_mapLedgerAgg.sameNone.exchange(0, std::memory_order_relaxed);
-            const uint32_t sIns    = m_mapLedgerAgg.sameIns.exchange(0, std::memory_order_relaxed);
-            const uint32_t sRefile = m_mapLedgerAgg.sameRefile.exchange(0, std::memory_order_relaxed);
-            const uint32_t sErase  = m_mapLedgerAgg.sameErase.exchange(0, std::memory_order_relaxed);
-            const uint32_t dNone   = m_mapLedgerAgg.diffNone.exchange(0, std::memory_order_relaxed);
-            const uint32_t dIns    = m_mapLedgerAgg.diffIns.exchange(0, std::memory_order_relaxed);
-            const uint32_t dRefile = m_mapLedgerAgg.diffRefile.exchange(0, std::memory_order_relaxed);
-            const uint32_t dErase  = m_mapLedgerAgg.diffErase.exchange(0, std::memory_order_relaxed);
-            const uint32_t levict  = m_mapLedgerAgg.evicted.exchange(0, std::memory_order_relaxed);
-            if (lmiss != 0u) {
-              Logger::info(str::format(
-                "[MapLedger] f=", st.frame,
-                " miss=", lmiss,
-                " sameBytes=", lsame,
-                " same{none=", sNone, " ins=", sIns, " refile=", sRefile, " erase=", sErase, "}",
-                " diff{none=", dNone, " ins=", dIns, " refile=", dRefile, " erase=", dErase, "}",
-                // Non-zero invalidates every none= on this line: a displaced
-                // record is indistinguishable from a key never written.
-                " evicted=", levict));
-            }
-          }
         }
       }
       st.prev = std::move(st.cur);
@@ -5743,10 +5711,15 @@ namespace dxvk {
     if (currentInstance == nullptr) {
       // NV-DXVK [fanout prev-transform identity]: hand the engine's history down
       // so the exact stage gets a second, position-independent attempt before any
-      // distance-based search is considered. Only a split placement has one.
+      // distance-based search is considered. A split placement has one, and so has
+      // the only copy of a group: that is not split.
+      const DrawCallTransforms& drawn = drawCall.getTransformData();
+      const bool onlyCopy = split == nullptr && drawn.isFanoutBatch && drawn.prevInstancesToObject != nullptr && drawn.prevInstancesToObject->size() == 1u
+        && drawn.instancesToObject != nullptr && drawn.instancesToObject->size() == 1u;
+      const Matrix4 onlyCopyPrev = onlyCopy ? drawn.objectToWorld * (*drawn.prevInstancesToObject)[0] : Matrix4();
       const Matrix4* prevO2W = (split != nullptr && split->hasPrevObjectToWorld)
         ? &split->prevObjectToWorld
-        : nullptr;
+        : onlyCopy ? &onlyCopyPrev : nullptr;
       currentInstance = findSimilarInstance(blas, materialData, firstInstanceObjectToWorld, drawCall.cameraType, rayPortalManager, lookupStablePropId, drawCallCache, prevO2W, &queryMatrixHash,
                                            (split != nullptr) ? split->batchTransforms : nullptr,
                                            drawCall.residentKey, drawCall.getTransformData().isEngineListed);
@@ -7273,7 +7246,7 @@ namespace dxvk {
       const Vector3 centroid =
         blas.input.getGeometryData().boundingBox.getTransformedCentroid(firstInstanceObjectToWorld);
       instance->m_spatialCacheHash = blas.getSpatialMap().insert(
-        centroid, firstInstanceObjectToWorld, instance, stablePropId, currentFrameIdx);
+        centroid, firstInstanceObjectToWorld, instance, stablePropId);
     };
 
     // Search the BLAS for an instance matching ours
@@ -7482,8 +7455,7 @@ namespace dxvk {
         // A REJECTED HISTORY IS A MISS, deliberately. It falls into the existing
         // miss path below, reaching the nearest search -- bounded, and now
         // filtered by the same predicate -- exactly as a miss always has, so the
-        // "miss= must equal prevMiss" invariant the [MapLedger] census rests on
-        // still holds. The counters say WHY without disturbing that.
+        // miss count stays whole. The counters say WHY without disturbing that.
         //
         // PRE-REGISTERED, so it is not reinterpreted afterwards:
         //   prevRejFar > 0 and [ReFile] dR1k -> 0
@@ -7497,7 +7469,8 @@ namespace dxvk {
         if (result != nullptr) {
           const Vector3 histDelta = firstInstanceObjectToWorld[3].xyz()
                                   - (*prevObjectToWorld)[3].xyz();
-          const bool withinReach = (lengthSqr(histDelta) <= uniqueObjectDistanceSqr);
+          // The engine's own list says for certain which one it is: a prop on a ship goes as fast as the ship.
+          const bool withinReach = isEngineListed || lengthSqr(histDelta) <= sameObjectReachSqr(firstInstanceObjectToWorld);
           const bool eligible = instanceIsEligibleMatch(result, material, currentFrameIdx);
           if (!eligible) {
             ++m_fanoutPrevRejMatCount;
@@ -7654,53 +7627,6 @@ namespace dxvk {
         }
         ++m_fanoutPrevMissCount;
 
-        // NV-DXVK [MapLedger] 2026-08-24b: THE WRITE-SIDE VERDICT, on every
-        // miss rather than on the sampled few. See MapLedgerAgg in the header
-        // for what each bucket means; that reading is pre-registered there and
-        // is not to be revised after seeing the numbers.
-        //
-        // UNCAPPED ON PURPOSE, and it is the counters that make that safe: this
-        // is ten integer increments and one O(1) table probe, with no string
-        // built and nothing to sample. The capped detail line below carries the
-        // fields that cost something. Trap §6.2 was an UNCAPPED probe aggregated
-        // without binning; the fix for it is to bin, not to cap, and emitting
-        // this census per frame beside [FanoutPrev] bins it by construction.
-        {
-          // The key the EXACT stage formed and missed on. computeKey reuses the
-          // hash that stage already paid for when it is in hand, so this is a
-          // compare and a select rather than a second XXH64 over 64 bytes.
-          const XXH64_hash_t queryKey = BlasEntry::InstanceMap::computeKey(
-              firstInstanceObjectToWorld, stablePropId,
-              (outQueryMatrixHash != nullptr) ? *outQueryMatrixHash : 0);
-          const auto rec = blas.getSpatialMap().debugLedgerLookup(queryKey);
-          // WHOLE MATRIX, not the translation. See the header: moved= compares
-          // translations only, and §5.4's premise needs byte identity.
-          const bool sameBytes = (std::memcmp(&firstInstanceObjectToWorld, prevObjectToWorld,
-                                              sizeof(Matrix4)) == 0);
-          using LedgerOp = BlasEntry::InstanceMap::LedgerOp;
-          m_mapLedgerAgg.miss.fetch_add(1, std::memory_order_relaxed);
-          if (sameBytes) {
-            m_mapLedgerAgg.sameBytes.fetch_add(1, std::memory_order_relaxed);
-          }
-          std::atomic<uint32_t>* bucket = nullptr;
-          switch (rec.op) {
-            case LedgerOp::Inserted:
-              bucket = sameBytes ? &m_mapLedgerAgg.sameIns : &m_mapLedgerAgg.diffIns; break;
-            case LedgerOp::Refiled:
-              bucket = sameBytes ? &m_mapLedgerAgg.sameRefile : &m_mapLedgerAgg.diffRefile; break;
-            case LedgerOp::Erased:
-              bucket = sameBytes ? &m_mapLedgerAgg.sameErase : &m_mapLedgerAgg.diffErase; break;
-            case LedgerOp::None:
-              bucket = sameBytes ? &m_mapLedgerAgg.sameNone : &m_mapLedgerAgg.diffNone; break;
-          }
-          bucket->fetch_add(1, std::memory_order_relaxed);
-          // Carried to the verdict line rather than read there: a none= count is
-          // meaningless without it, and the two must not be able to drift apart.
-          if (blas.getSpatialMap().debugLedgerEvicted() != 0ull) {
-            m_mapLedgerAgg.evicted.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-
         // AND HOW FAR OFF THE HISTORY WAS, because the count alone cannot say
         // which of two opposite things went wrong and they want opposite fixes.
         //
@@ -7747,9 +7673,8 @@ namespace dxvk {
         // made again. A small per-frame cap samples the steady state instead.
         //
         // NV-DXVK [perf] slice 0 (2026-09-12): the detail (an O(map) nearest
-        // walk, two ledger probes and a matrix recompose per miss) runs only when
-        // [FanoutPrevMiss] is not denied; it is in log.cpp's default deny list.
-        // The [MapLedger] verdict counters above stay live. Re-enable with
+        // walk and a matrix recompose per miss) runs only when [FanoutPrevMiss]
+        // is not denied; it is in log.cpp's default deny list. Re-enable with
         // rtx.logDenyTags = -[FanoutPrevMiss].
         static const bool kPrevMissDenied = Logger::tagDenied("[FanoutPrevMiss]");
         if (!kPrevMissDenied) {
@@ -7776,68 +7701,25 @@ namespace dxvk {
             const float nearSqr =
               blas.getSpatialMap().debugClosestCachedDistSqr(prevCentroid, nearPos, &nearOwner);
 
-            // NV-DXVK [MapLedger]: the sampled detail behind the census above.
-            //
-            // ledgSame= IS THE FIELD THAT CLOSES §5.5. §5.4 established that the
-            // instance is not gone — 566 of 643 stationary misses had a live
-            // neighbour 1-50 units away, clustered around 25 units across props
-            // at unrelated world positions, which is systematic rather than
-            // coincidence. The open question was who vacated the key. If the
-            // ledger says Refiled and ledgSame=1, the instance sitting right
-            // there IS the one that vacated it, and ledgOther= is the key it
-            // went to: the prop's own instance was re-filed while the reader
-            // kept querying the old key. ledgSame=0 on a Refiled says a
-            // DIFFERENT instance took the slot, which is the mover-steals-the-
-            // slot mechanism §5.5 names as its candidate.
-            //
-            // The pointer is compared and printed, never dereferenced: a ledger
-            // record outlives the instance it names by design.
             const XXH64_hash_t queryKey = BlasEntry::InstanceMap::computeKey(
                 firstInstanceObjectToWorld, stablePropId,
                 (outQueryMatrixHash != nullptr) ? *outQueryMatrixHash : 0);
-            const auto rec = blas.getSpatialMap().debugLedgerLookup(queryKey);
-            using LedgerOp = BlasEntry::InstanceMap::LedgerOp;
-            const char* ledgOpName =
-                (rec.op == LedgerOp::Inserted) ? "ins"
-              : (rec.op == LedgerOp::Refiled)  ? "refile"
-              : (rec.op == LedgerOp::Erased)   ? "erase"
-                                               : "none";
 
             // The neighbour's side of the comparison, hoisted because
             // calcFirstInstanceObjectToWorld returns by value and the address of
             // a temporary cannot be taken. Everything below is a read of a live
-            // instance found by walking the cache this frame, not of a ledger
-            // record, so dereferencing it is safe.
+            // instance found by walking the cache this frame, so dereferencing
+            // it is safe.
             const bool  nearValid  = (nearOwner != nullptr);
             const Matrix4 nearWriteMtx = nearValid ? nearOwner->calcFirstInstanceObjectToWorld()
                                                    : Matrix4();
             const XXH64_hash_t nearKey = nearValid ? nearOwner->m_spatialCacheHash : 0;
-            const auto  nearRec    = nearValid ? blas.getSpatialMap().debugLedgerLookup(nearKey)
-                                               : BlasEntry::InstanceMap::LedgerRec { };
-            const char* nearKeyOp  = !nearValid                             ? "n/a"
-              : (nearRec.op == LedgerOp::Inserted) ? "ins"
-              : (nearRec.op == LedgerOp::Refiled)  ? "refile"
-              : (nearRec.op == LedgerOp::Erased)   ? "erase"
-                                                   : "none";
             Logger::info(str::format(
               "[FanoutPrevMiss] f=", currentFrameIdx,
               " queryKey=0x", std::hex, static_cast<uint64_t>(queryKey), std::dec,
-              " ledgOp=", ledgOpName,
-              " ledgFrame=", rec.frame,
-              " ledgWrites=", rec.writes,
-              " ledgBumped=", static_cast<uint32_t>(rec.bumped),
-              " ledgOther=0x", std::hex, static_cast<uint64_t>(rec.otherKey), std::dec,
-              " ledgSame=", (rec.data != nullptr && rec.data == nearOwner ? 1 : 0),
-              // NV-DXVK [MapLedger] 2026-08-25: WHICH KEY THE NEIGHBOUR IS FILED
-              // UNDER, which is the question `none` leaves open.
+              // WHICH KEY THE NEIGHBOUR IS FILED UNDER.
               //
-              // [MapSupply] has now shown supply is adequate — in steady state
-              // no non-empty map ever runs a deficit — while this census reads
-              // none=95.5%. Those two are only jointly consistent if the map
-              // holds the instances under keys the reader never forms. These
-              // fields test that directly instead of inferring it.
-              //
-              //   nearKey != queryKey with nearKeyOp=ins
+              //   nearKey != queryKey
               //       CONFIRMED. The instance is in this map, filed and live,
               //       under a different key. The exact stage cannot reach it at
               //       any distance, so every such lookup falls to the greedy
@@ -7855,13 +7737,10 @@ namespace dxvk {
               //       which leaves the override as the only way to produce it.
               //   nearKey == queryKey
               //       the neighbour IS filed under the key we asked for, so the
-              //       cache lookup itself failed — but ins=0 across every census
-              //       line already argues against that, so treat a hit here as a
-              //       reason to re-examine the census, not as a new lead.
+              //       cache lookup itself failed.
               " nearKey=0x", std::hex, static_cast<uint64_t>(nearKey), std::dec,
               " nearPropId=0x", std::hex,
                 static_cast<uint64_t>(nearValid ? nearOwner->m_stablePropId : 0), std::dec,
-              " nearKeyOp=", nearKeyOp,
               // The matrix the WRITE side actually files this instance under,
               // against the one the READ side just queried with. These are two
               // different functions — RtInstance::calcFirstInstanceObjectToWorld
@@ -7881,8 +7760,6 @@ namespace dxvk {
               " nearInstToObj=", (nearValid && nearOwner->surface.instancesToObject
                                     ? static_cast<uint32_t>(nearOwner->surface.instancesToObject->size())
                                     : 0u),
-              " ledgEvicted=", blas.getSpatialMap().debugLedgerEvicted(),
-              " ledgEntries=", blas.getSpatialMap().debugLedgerEntries(),
               // Whole-matrix identity, beside the translation-only moved= that
               // §5.4 read as byte identity. If these two disagree, moved= was
               // never evidence of byte identity and §5.4's premise is false.
@@ -8704,7 +8581,7 @@ namespace dxvk {
         break;
       case DeferredSpatialOp::Kind::kInsert:
         inst->m_spatialCacheHash = op.targetBlas->getSpatialMap().insert(
-            op.centroid, op.transform, inst, op.stablePropId, inst->m_frameLastUpdated);
+            op.centroid, op.transform, inst, op.stablePropId);
         mapWriteAccount(/*isInsert*/ true, static_cast<uint32_t>(op.targetBlas->getSpatialMap().size()));
         break;
       case DeferredSpatialOp::Kind::kDecalOrder:

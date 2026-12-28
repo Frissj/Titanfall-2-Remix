@@ -935,6 +935,54 @@ namespace dxvk {
       /* searchAfter  */ 0,
     };
 
+    // THE LEVEL'S MOVING PARTS (doors, lifts, ships): what IVRenderView::DrawBrushModel calls, with
+    // (entity, its proxy, model, origin, angles, flags). It is the reader of r_drawbrushmodels.
+    inline const SymbolDesc kDrawBrushModel {
+      /* name         */ "engine.DrawBrushModel",
+      /* moduleName   */ "engine.dll",
+      /* pattern      */ "48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 60 48 8B 05 ?? ?? ?? ?? 49 8B D8 48 8B F2 "
+                         "83 78 5C 00 48 8B E9 0F 84 ?? ?? ?? ?? 48 8B 8C 24 90 00 00 00 4C 8D 44 24 30 49 8B D1 "
+                         "48 89 7C 24 70 E8",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::Function,
+      /* addend       */ 0,
+      /* dispOffset   */ 0,
+      /* instrLength  */ 0,
+      /* searchBefore */ 0,
+      /* searchAfter  */ 0,
+    };
+
+    // THE MOVING PARTS DRAWN FROM A LIST: (self, context, how many, list). An entry is 0x28 bytes, +0 its 3x4 matrix, +8 its
+    // model. Called through a jump of its own in the interface. The bytes occur once in the module (2026-12-28).
+    inline const SymbolDesc kDrawBrushModelList {
+      /* name         */ "engine.DrawBrushModelList",
+      /* moduleName   */ "engine.dll",
+      /* pattern      */ "4C 89 4C 24 20 44 89 44 24 18 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 83 EC 78 "
+                         "48 8D 6C 24 40 48 8B 02 4C 8B FA 33 D2 49 8B CF 49 8B F9 49 63 F0 C7 45 18 00 00 80 3F",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::Function,
+      /* addend       */ 0,
+      /* dispOffset   */ 0,
+      /* instrLength  */ 0,
+      /* searchBefore */ 0,
+      /* searchAfter  */ 0,
+    };
+
+    // The call in it that makes a 3x4 matrix of (angles, origin, out).
+    inline const SymbolDesc kAngleMatrix {
+      /* name         */ "engine.AngleMatrix",
+      /* moduleName   */ "engine.dll",
+      /* pattern      */ "E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 90 B8 03 00 00 48 8D 54 24 30 48 8D 4C 24 20 "
+                         "4C 8B C8 4C 8B C5 48 8B F8 E8",
+      /* anchorString */ nullptr,
+      /* kind         */ SymbolKind::CallTarget,
+      /* addend       */ 0,
+      /* dispOffset   */ 0,
+      /* instrLength  */ 0,
+      /* searchBefore */ 0,
+      /* searchAfter  */ 0,
+    };
+
     // HOW MUCH NEARER THE ENGINE MEASURES ITS STATIC PROPS WHILE THE PLAYER ZOOMS IN: read by the prop gather
     // (GatherVisibleStaticProps) off the material system, whose global this is:
     //   mov rcx, [rip+materials] ; ... ; mov rax, [rcx] ; ... ; call [rax+158h] ; ... ; maxss xmm13, [rax+28h]
@@ -962,6 +1010,15 @@ namespace dxvk {
     };
     inline constexpr uint32_t kPropViewScaleSlot   = 0x158 / 8;
     inline constexpr uint32_t kPropViewScaleOffset = 0x28;
+
+    // A moving part of a level (a ship) as the client has it: where its place stands, 3x4 by rows. Read in memory 2026-12-27
+    // for 9 ships of sp_s2s. Only used where it gives a prop of that ship the very place the engine has for it.
+    inline constexpr uint32_t kMoverPlaceOffset = 0x7F8;
+
+    // The model renderer's settings for the next model (kStudioDrawModelExecute's first argument): 104 bytes at +8, which it
+    // copies along with the call. In them at +0x38 the colour and opacity the game gives that one model. Read 2026-12-28.
+    inline constexpr uint32_t kStudioSettingsOffset = 0x8;
+    inline constexpr uint32_t kStudioColourInSettings = 0x38;
 
     // materialsystem_dx11.dll sub_18006F130 -- the producer [Join.who] bills 2%
     // of the frame to as materialsystem_dx11.dll+0x6f152, the last named gap.

@@ -556,6 +556,13 @@ bool isLitLayer(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
          subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -4096.0f;
 }
 
+// A lit layer whose reflections the game does not weaken by its opacity: clear glass shines like solid glass.
+bool isShinyLayer(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return isLitLayer(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]).volumetricAnisotropy > 0.0f;
+}
+
 // captureGlowLayer in d3d11_rtx.cpp: embers and the like, glowing through a moving mask. Only the mask flows.
 bool isGlowLayer(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
 {
@@ -614,6 +621,20 @@ bool isShield(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
          subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -32768.0f;
 }
 
+// twoTextureDress in d3d11_rtx.cpp: the highlight of a robot's weak points and the third layer of an energy shield.
+bool isTwoTextureGlow(const OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+{
+  return hasUvDistortion(opaqueSurfaceMaterial) &&
+         subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]).maxSampleRadius == -1536.0f;
+}
+
+// colour * 2 * opacity of its draw, as twoTextureDress packed it.
+vec3 twoTextureColor(const uint tFactor)
+{
+  const vec3 root = unorm4x8ToFloat4x32(tFactor).bgr;
+  return root * root * 50.0f;
+}
+
 // lerp((albedo, albedo.a * mask), albedo2, weight), as the game's shaders do.
 vec4 blendSecondLayer(
   const OpaqueSurfaceMaterial opaqueSurfaceMaterial,
@@ -653,6 +674,10 @@ void applyUvDistortion(
   // -1024 marks a layer-blend sheet (rtx_uv_distortion.h): the second texture is not a distortion but says where the foam is.
   const SubsurfaceMaterial layer2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
   isLayerBlend = layer2.maxSampleRadius == -1024.0f || layer2.maxSampleRadius == -512.0f;
+  if (layer2.maxSampleRadius == -1536.0f)
+  {
+    return;   // Two glowing textures: read at the mesh's own coordinates, and the fields hold other things.
+  }
 
   // Shadow rays through glass and sheets wait on these reads, so only the kinds that flow do them: every kind without
   // a mark flows by both textures, and a layer blend, a glow layer and a shield by the first.
@@ -2499,16 +2524,17 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     sheetAlpha = albedoOpacitySample.a * (isLayerBlend ? 1.0f : surfaceInteraction.vertexColor.a * tFactor.a);
     albedo *= sheetAlpha;
   }
+  const float reflectionOpacity = isShinyLayer(opaqueSurfaceMaterial) ? 1.0f : opacity;
   opaqueSurfaceMaterialInteraction.albedo = surface.isMatte ? vec3(0)
     : (isPremultSource ? albedo : albedoToAdjustedAlbedo(albedo, metallic, opacity));
   opaqueSurfaceMaterialInteraction.baseReflectivity = surface.isMatte ? vec3(0)
     : (isPremultSource ? mix(materialBaseReflectivityDielectric, albedo, metallic)
-                       : calcBaseReflectivity(albedo, metallic, opacity));
+                       : calcBaseReflectivity(albedo, metallic, reflectionOpacity));
   if (metallicLoaded && !surface.isMatte)
   {
     opaqueSurfaceMaterialInteraction.albedo = isPremultSource ? albedo : albedoToAdjustedAlbedo(albedo, 0.0f, opacity);
     // Metalness 1 makes the reflectivity its colour argument.
-    opaqueSurfaceMaterialInteraction.baseReflectivity = isPremultSource ? metallicSample.rgb * sheetAlpha : calcBaseReflectivity(metallicSample.rgb, 1.0f, opacity);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = isPremultSource ? metallicSample.rgb * sheetAlpha : calcBaseReflectivity(metallicSample.rgb, 1.0f, reflectionOpacity);
   }
    
   // Note: Roughness loaded from texture is a perceptual roughness value (for optimal encoding), so this works as intended.
@@ -2568,8 +2594,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // its own return path and is never set on sky-dome content).
   if ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE) != 0u)
   {
+    // What the alpha test cut away shows nothing. The resolver adds the light of clear spots too, for the sheets the game only
+    // adds to the picture, so the empty part of the far mountains' cards glowed over the sky.
+    const bool isCutAway = surface.isBlendingDisabled && opacity <= 0.0f;
     opaqueSurfaceMaterialInteraction.emissiveRadiance =
-      f16vec3(opaqueSurfaceMaterialInteraction.albedo);
+      isCutAway ? f16vec3(0) : f16vec3(opaqueSurfaceMaterialInteraction.albedo);
     opaqueSurfaceMaterialInteraction.albedo = f16vec3(0);
     opaqueSurfaceMaterialInteraction.baseReflectivity = f16vec3(0);
   }
@@ -2630,6 +2659,48 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     return opaqueSurfaceMaterialInteraction;
   }
 
+  if (isTwoTextureGlow(opaqueSurfaceMaterial))
+  {
+    // The formula is at TwoTextureLook in d3d11_rtx.cpp, the fields are listed in rtx_uv_distortion.h.
+    const SubsurfaceMaterial glow1 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
+    const SubsurfaceMaterial glow2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+    const vec3 cameraToSurface = surfaceInteraction.position - transpose(cb.camera.viewToWorld)[3].xyz;
+    const float edge = saturate(1.0f - abs(dot(cameraToSurface, surfaceInteraction.geometryNormal)) / max(length(cameraToSurface), 1e-3f));
+    const float edge2 = edge * edge;
+    const float fresnel1 = float(glow2.singleScatteringAlbedo.z) + float(glow2.volumetricAnisotropy) * edge2 * lerp(1.0f, edge2, float(glow1.volumetricAnisotropy));
+    const float fresnel2 = float(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate.x)
+                         + float(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate.y) * edge2 * lerp(1.0f, edge2, float(glow1.maxSampleRadius));
+
+    // The second texture lies on the screen: its coordinates are pixels, over the height of the picture.
+    const vec4 clip = mul(cb.camera.worldToProjectionJittered, vec4(surfaceInteraction.position, 1.0f));
+    const vec2 screen = clip.xy / max(abs(clip.w), 1e-3f);
+    const float aspect = float(cb.camera.resolution.x) / float(cb.camera.resolution.y);
+    const vec2 place = vec2((screen.x * 0.5f + 0.5f) * aspect, 0.5f - screen.y * 0.5f);
+    const vec2 moveX = vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow0);
+    const vec2 moveY = vec2(opaqueSurfaceMaterial.screenSpaceEmissiveMatRow1);
+    const float pixel = 1.0f / float(cb.camera.resolution.y);
+    SurfaceInteraction screenInteraction = surfaceInteraction;
+    screenInteraction.textureCoordinates = vec2(dot(place, moveX), dot(place, moveY) + float(surface.tFactor >> 24) / 256.0f);
+    screenInteraction.textureGradientX = vec2(moveX.x, moveY.x) * pixel;
+    screenInteraction.textureGradientY = vec2(moveX.y, moveY.y) * pixel;
+    vec4 second = vec4(0.0f);
+    surfaceMaterialInteractionTextureReadHelper(glow2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, screenInteraction, second);
+
+    const vec4 first = albedoOpacityLoaded ? vec4(albedoOpacitySample) : vec4(0.0f);
+    const vec3 sum = (first.rgb * first.a * vec3(glow1.volumetricAttenuationCoefficient) * fresnel1 * fresnel1
+                    + second.rgb * second.a * vec3(glow1.singleScatteringAlbedo) * fresnel2 * fresnel2) * twoTextureColor(surface.tFactor);
+    vec3 light = min(sum * max(sum.r, max(sum.g, sum.b)), vec3(5.0f));
+    light = fireLight(max(light, vec3(0.0f)));
+#ifndef RAY_TRACING_PRIMARY_RAY
+    light *= float(glow2.singleScatteringAlbedo.x) > 0.0f ? kShieldLightGain : 1.0f;   // only a shield has an edge
+#endif
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
+    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.opacity = 0.0f;
+    return opaqueSurfaceMaterialInteraction;
+  }
+
   if (surfaceIsEngineAdditive(surface))
   {
     const vec3 cameraPosition = transpose(cb.camera.viewToWorld)[3].xyz;
@@ -2671,18 +2742,21 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     const float edge = saturate(1.0f - abs(dot(cameraToSurface, surfaceInteraction.geometryNormal)) / max(viewDistance, 1e-3f));
     const float edgeFade = max(0.0f, lerp(float(sheet.maxSampleRadius), float(sheet2.volumetricAnisotropy), pow(edge, float(sheet.volumetricAnisotropy))));
     const float distanceFade = saturate(viewDistance * float(sheet.singleScatteringAlbedo.y) + float(sheet.singleScatteringAlbedo.z));
+    // The colour and opacity the game gives this one model are in the texture factor (applyGlowSheet).
+    const vec4 instanceColor = vec4(tFactor);
     const float sheetOpacity = saturate((albedoOpacityLoaded ? float(albedoOpacitySample.a) : 1.0f) * layerOpacity
-                             * float(surfaceInteraction.vertexColor.a) * distanceFade * edgeFade);
+                             * float(surfaceInteraction.vertexColor.a) * distanceFade * edgeFade * instanceColor.a);
     // As for the additive sheets: the engine's vertex colours are gamma encoded.
     const vec3 vertexTint = pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
-    const vec3 body = vec3(covPostGamma) * vec3(sheet.volumetricAttenuationCoefficient) * vertexTint;
+    const vec3 body = vec3(covPostGamma) * vec3(sheet.volumetricAttenuationCoefficient) * vertexTint * instanceColor.rgb;
     const float maxLighting = max(cb.tf2FogMisc.y, 1.0f);
     const float brightest = max(body.r, max(body.g, body.b));
     const vec3 glow = emissiveColorLoaded ? vec3(emissiveColor) * float(opaqueSurfaceMaterial.emissiveIntensity) : vec3(0.0f);
-    opaqueSurfaceMaterialInteraction.emissiveRadiance = (body * (maxLighting / max(brightest, maxLighting)) + glow) * sheetOpacity;
+    const vec3 sheetLight = (body * (maxLighting / max(brightest, maxLighting)) + glow) * sheetOpacity;
+    opaqueSurfaceMaterialInteraction.emissiveRadiance = surface.isAdditiveBlend ? fireLight(sheetLight) : sheetLight;
     opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
     opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
-    opaqueSurfaceMaterialInteraction.opacity = sheetOpacity;
+    opaqueSurfaceMaterialInteraction.opacity = surface.isAdditiveBlend ? 0.0f : sheetOpacity;
     return opaqueSurfaceMaterialInteraction;
   }
 

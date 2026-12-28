@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include "dxvk_device.h"
@@ -73,6 +74,40 @@ namespace dxvk {
       // Note: No widening needed as this is expected to be a UTF-8 string (may need the u8 prefix if the compiler does not default to UTF-8).
       RUNTIME_SHADER_RECOMPILATION_SPIRV_BINARY_OUTPUT_PATH
     };
+
+    // A build packs only the shaders a game has loaded before (compile_shaders.py), so the first use of another one compiles
+    // it here, on the thread that asked: up to a minute once, or a second or two from the shader cache. Compiling it also
+    // puts it on the list of the next build.
+    bool compileMissingShader(const char* name) {
+      static std::mutex s_mutex;
+      std::lock_guard<std::mutex> lock(s_mutex);
+
+      const std::string listPath = std::string(spirvBinaryOutputPath) + "/missing_shader.txt";
+      {
+        std::ofstream list(listPath, std::ios::trunc);
+        list << name << '\n';
+        if (!list.flush())
+          return false;   // not the computer that built this
+      }
+      Logger::warn(str::format("[MissingShader] ", name, " is not in the shader package, compiling it"));
+
+      // The last -only counts. CreateProcessW may write into the command line, hence the copy.
+      std::wstring command = std::wstring(recompileCommandArguments.data()) + L" -only \"" + str::tows(listPath.c_str()) + L"\"";
+      STARTUPINFOW startup = { };
+      startup.cb = sizeof(startup);
+      PROCESS_INFORMATION process = { };
+      if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        Logger::err(str::format("[MissingShader] python did not start, error ", GetLastError()));
+        return false;
+      }
+      WaitForSingleObject(process.hProcess, INFINITE);
+      DWORD exitCode = 1;
+      GetExitCodeProcess(process.hProcess, &exitCode);
+      CloseHandle(process.hThread);
+      CloseHandle(process.hProcess);
+      Logger::warn(str::format("[MissingShader] ", name, exitCode == 0 ? " compiled" : " FAILED to compile"));
+      return exitCode == 0;
+    }
 #endif
   }
 
@@ -113,7 +148,8 @@ namespace dxvk {
     SpirvCodeBuffer code = m_shaderPackage.getSpirvCode(name);
 #ifdef REMIX_SHADER_LIVE_EDIT
     // NV-DXVK [ShaderLiveEdit]: a shader added by a live patch is newer than the package. live_patch.py compiled it to disk.
-    if (code.size() == 0) {
+    // One that the build skipped is compiled now, which does nothing when the file on disk is up to date.
+    if (code.size() == 0 && compileMissingShader(name)) {
       std::ifstream file(std::filesystem::path(spirvBinaryOutputPath) / (std::string(name) + ".spv"), std::ios::binary);
       if (file) {
         Logger::info(str::format("[ShaderLiveEdit] ", name, " is not in the shader package, using the compiled file"));

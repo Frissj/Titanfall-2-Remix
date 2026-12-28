@@ -40,6 +40,7 @@
 #include <rtx_shaders/tonemapping_histogram.h>
 #include <rtx_shaders/tonemapping_tone_curve.h>
 #include <rtx_shaders/tonemapping_apply_tonemapping.h>
+#include <rtx_shaders/tonemapping_engine_colors.h>
 #include <rtx_shaders/psdt_analysis.h>
 #include <rtx_shaders/psdt_downsample.h>
 #include <rtx_shaders/psdt_state.h>
@@ -93,8 +94,26 @@ namespace dxvk {
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_SOURCE_INPUT)
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_ILLUM_INPUT)
         RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_PSDT_STATE_INPUT)
-        SAMPLER3D(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT)
       END_PARAMETER()
+    };
+
+    class EngineColorsShader : public ManagedShader
+    {
+      SHADER_SOURCE(EngineColorsShader, VK_SHADER_STAGE_COMPUTE_BIT, tonemapping_engine_colors)
+
+      PUSH_CONSTANTS(EngineColorsArgs)
+
+      BEGIN_PARAMETER()
+        RW_TEXTURE2D(ENGINE_COLORS_COLOR_INPUT_OUTPUT)
+        SAMPLER3D(ENGINE_COLORS_VOLUME_INPUT)
+        TEXTURE2D(ENGINE_COLORS_SHARED_FLAGS_INPUT)
+      END_PARAMETER()
+    };
+
+    struct EngineColorsOptions {
+      RTX_OPTION("rtx", std::string, engineColorsOn, "sky",
+                 "What gets the game's own color correction while rtx.enginePostForwardColorCorrect is on.\n"
+                 "Any of: sky, gun, world. World is everything that is neither sky nor gun.");
     };
 
     class FastTonemappingShader : public ManagedShader {
@@ -476,6 +495,7 @@ namespace dxvk {
     HistogramShader::getShader();
     ToneCurveShader::getShader();
     ApplyTonemappingShader::getShader();
+    EngineColorsShader::getShader();
     // NV-DXVK [PSDT]: dispatched from the global tonemapper every frame it is
     // enabled, so warm them alongside the curve shaders.
     PsdtAnalysisShader::getShader();
@@ -1179,22 +1199,6 @@ namespace dxvk {
     // NV-DXVK [tonemap operators]: select the fork operator (0 = native curve).
     pushArgs.tonemapOperator = static_cast<uint32_t>(tonemapOperator());
 
-    // The game's color correction volume (see EnginePostState).
-    const EnginePostState& enginePost = EnginePostState::get();
-    const Rc<DxvkImageView> engineColorVolume = enginePost.getCcVolume();
-    if (engineColorVolume != nullptr && enginePost.ccActive.load(std::memory_order_relaxed)) {
-      pushArgs.engineColorCorrect = enginePost.ccWeights[0];
-    }
-    {
-      static float s_lastColorCorrect = -1.0f;
-      if (pushArgs.engineColorCorrect != s_lastColorCorrect) {
-        s_lastColorCorrect = pushArgs.engineColorCorrect;
-        Logger::info(str::format("[EngineColorCorrect] weight=", s_lastColorCorrect,
-          " volume=", engineColorVolume != nullptr ? engineColorVolume->imageInfo().extent.width : 0u,
-          " format=", engineColorVolume != nullptr ? uint32_t(engineColorVolume->info().format) : 0u));
-      }
-    }
-
     // NV-DXVK [tonemap operators]: report which operator is live and whether the
     // native ACES finalize can actually take effect. ACES finalize ONLY runs on
     // the native path (operator == None, not in tuning/debug mode); any selected
@@ -1241,11 +1245,52 @@ namespace dxvk {
       ctx->bindResourceView(TONEMAPPING_APPLY_PSDT_STATE_INPUT, m_psdtState.view, nullptr);
     }
 
-    ctx->bindResourceView(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT, engineColorVolume, nullptr);
-    ctx->bindResourceSampler(TONEMAPPING_APPLY_ENGINE_COLOR_VOLUME_INPUT, linearSampler);
-
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, ApplyTonemappingShader::getShader());
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  // The game's color correction (see EnginePostState), on the kinds of surface rtx.engineColorsOn names.
+  static void dispatchEngineColors(const Rc<RtxContext>& ctx, const Rc<DxvkSampler>& linearSampler, const Resources::RaytracingOutput& rtOutput) {
+    const EnginePostState& enginePost = EnginePostState::get();
+    const Rc<DxvkImageView> volume = enginePost.getCcVolume();
+    const std::string on = EngineColorsOptions::engineColorsOn();
+    EngineColorsArgs args = {};
+    args.groups = (on.find("sky") != std::string::npos ? engineColorsOnSky : 0u)
+                | (on.find("gun") != std::string::npos ? engineColorsOnGun : 0u)
+                | (on.find("world") != std::string::npos ? engineColorsOnWorld : 0u);
+    args.weight = volume != nullptr && enginePost.ccActive.load(std::memory_order_relaxed) ? enginePost.ccWeights[0] : 0.0f;
+
+    static float s_lastWeight = -1.0f;
+    static uint32_t s_lastGroups = 0u;
+    static const void* s_lastImage = nullptr;
+    const void* const image = volume != nullptr ? volume->image().ptr() : nullptr;
+    if (args.weight != s_lastWeight || args.groups != s_lastGroups || image != s_lastImage) {
+      s_lastWeight = args.weight;
+      s_lastGroups = args.groups;
+      s_lastImage = image;
+      Logger::info(str::format("[EngineColorCorrect] weight=", args.weight, " (of the others ", enginePost.ccWeights[1], ",", enginePost.ccWeights[2], ") image=", image, " on=", on,
+        " volume=", volume != nullptr ? volume->imageInfo().extent.width : 0u,
+        " format=", volume != nullptr ? uint32_t(volume->info().format) : 0u));
+    }
+    if (args.weight <= 0.0f || args.groups == 0u)
+      return;
+
+    ScopedGpuProfileZone(ctx, "Engine Colors");
+    float jitter[2];
+    ctx->getSceneManager().getCamera().getJittering(jitter);
+    args.jitter = vec2(jitter[0], jitter[1]);
+
+    const Resources::Resource& color = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    const VkExtent3D workgroups = util::computeBlockCount(color.view->imageInfo().extent, VkExtent3D { 16, 16, 1 });
+    const bool compacted = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+    ctx->bindResourceView(ENGINE_COLORS_COLOR_INPUT_OUTPUT, color.view, nullptr);
+    ctx->bindResourceView(ENGINE_COLORS_VOLUME_INPUT, volume, nullptr);
+    ctx->bindResourceSampler(ENGINE_COLORS_VOLUME_INPUT, linearSampler);
+    ctx->bindResourceView(ENGINE_COLORS_SHARED_FLAGS_INPUT,
+      compacted ? rtOutput.m_downscaled.sharedFlagsDense.view(Resources::AccessType::Read) : rtOutput.m_downscaled.sharedFlags.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, EngineColorsShader::getShader());
+    ctx->pushConstants(0, sizeof(args), &args);
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
@@ -1284,6 +1329,7 @@ namespace dxvk {
     }
 
     dispatchApplyToneMapping(ctx, linearSampler, exposureView, inputColorBuffer, rtOutput.m_finalOutput.resource(Resources::AccessType::Write), autoExposureEnabled, forceFinalizeWithACES);
+    dispatchEngineColors(ctx, linearSampler, rtOutput);
 
     m_resetState = false;
   }

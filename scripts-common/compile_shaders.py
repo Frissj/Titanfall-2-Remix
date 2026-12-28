@@ -62,6 +62,25 @@ if args.only is not None:
     with open(args.only, 'r') as file:
         onlyShaders = {line.strip().lower() for line in file if line.strip()}
 
+# The game loads about 130 of the 630 shaders; the rest are other settings of the same passes. A build that packs them
+# compiles only the ones a game has loaded before: 455 that none did took 10 minutes of the build of 2026-12-28.
+# The game compiles one that is missing when it asks for it (ShaderManager::compileMissingShader), which adds it here.
+# REMIX_ALL_SHADERS=1 builds everything, as a package for another computer needs. So does deleting both lists.
+usedShadersPath = os.path.join(args.output, 'used_shaders.txt')
+
+def readUsedShaders():
+    used = set()
+    for path in [usedShadersPath, os.path.join(args.output, 'live_shaders.txt')]:
+        if os.path.exists(path):
+            with open(path, 'r') as file:
+                used |= {line.strip().lower() for line in file if line.strip()}
+    return used
+
+usedShaders = readUsedShaders()
+if onlyShaders is not None:
+    with open(usedShadersPath, 'w') as file:
+        file.write('\n'.join(sorted(usedShaders | onlyShaders)) + '\n')
+
 # The build declares this header as an output of the shader compile target, so it has to be written exactly where the
 # build expects it. Without a path the header lands next to the compiled shaders, which is only useful for manual runs.
 packageHeaderPath = os.path.abspath(args.packageheader if args.packageheader else os.path.join(args.output, 'rtx_shaders.h'))
@@ -992,6 +1011,17 @@ if onlyShaders is not None:
     tasks = [task for task in tasks
              if os.path.splitext(os.path.basename(task.outputs[0]))[0].lower() in onlyShaders]
     print(f'Compiling {len(tasks)} of {staleCount} out of date shaders, the rest are not in use')
+
+elif args.package and usedShaders and os.environ.get('REMIX_ALL_SHADERS', '0') in ('', '0'):
+    shaderOf = lambda task: os.path.splitext(os.path.basename(task.outputs[0]))[0].lower()
+    skipped = [task for task in tasks if shaderOf(task) not in usedShaders]
+    tasks = [task for task in tasks if shaderOf(task) in usedShaders]
+    # An outdated shader must not stay in the package, where the game would take it for a current one.
+    removed = [task.outputs[0] for task in skipped if os.path.exists(task.outputs[0])]
+    for path in removed + ([args.package, args.package + '.pkg'] if removed else []):
+        if os.path.exists(path):
+            os.remove(path)
+    print(f'Compiling {len(tasks)} out of date shaders. Skipped {len(skipped)} that no game has loaded (REMIX_ALL_SHADERS=1 builds them)')
 
 if len(tasks):
     threads = []

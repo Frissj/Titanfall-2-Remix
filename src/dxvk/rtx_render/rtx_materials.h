@@ -483,8 +483,8 @@ struct RtSurface {
       writeGPUHelper(data, offset, packedStyles);
     } else {
       writeGPUHelper(data, offset, texcoordBoundsOffset);
-      // The buffer index takes the low 16 bits, Surface::fadeDistance the high ones, as a half float.
-      writeGPUHelper(data, offset, (texcoordBoundsBufferIndex & 0xFFFFu) | (uint32_t(glm::packHalf1x16(std::min(fadeDistance, 65000.0f))) << 16));
+      // The buffer index takes the low 16 bits, Surface::fadeDistance the high ones, as a half float of a sixteenth.
+      writeGPUHelper(data, offset, (texcoordBoundsBufferIndex & 0xFFFFu) | (uint32_t(glm::packHalf1x16(std::min(fadeDistance / 16.0f, 65000.0f))) << 16));
     }
     // The stride takes the low 8 bits, so the eye data index fits in the same word.
     assert(texcoordBoundsStride <= 0xFF);

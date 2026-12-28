@@ -181,10 +181,7 @@ public:
     if (m_isCreatedByRenderer || !m_linkedBlas || m_isUnlinkedForGC || m_spatialCacheHash == kEmptyHash) {
       return;
     }
-    // [MapLedger]: the frame is what turns "this key is absent" into "this key
-    // was destroyed at frame F", and only the second form is something a verdict
-    // against a stationary prop can act on.
-    m_linkedBlas->getSpatialMap().erase(m_spatialCacheHash, this, m_frameLastUpdated);
+    m_linkedBlas->getSpatialMap().erase(m_spatialCacheHash, this);
     m_spatialCacheHash = kEmptyHash;
   }
 
@@ -412,7 +409,7 @@ private:
 
   // const because it only reads. Marked so a diagnostic holding a
   // `const RtInstance*` can ask what matrix the WRITE side files this instance
-  // under, which is the comparison [MapLedger]'s `none` verdict turns on.
+  // under.
   Matrix4 calcFirstInstanceObjectToWorld() const {
     if (surface.instancesToObject) {
       return surface.objectToWorld * (*surface.instancesToObject)[0];
@@ -1013,67 +1010,6 @@ private:
   //               travel in a frame.
   std::atomic<uint32_t> m_fanoutPrevRejMatCount { 0 };
   std::atomic<uint32_t> m_fanoutPrevRejFarCount { 0 };
-
-  // ================================================================
-  // NV-DXVK [MapLedger] 2026-08-24b: the WRITE-SIDE verdict on every history
-  // miss, counted per frame. Answers residency handoff §5.5 — "why does a
-  // stationary prop's exact lookup miss when its transform has not changed" —
-  // which the handoff states explicitly must NOT be answered from the read side,
-  // because two read-side theories have already been refuted against it.
-  //
-  // PRE-REGISTERED READING. Decide what each outcome means here, before the
-  // capture, because that is the only thing that made §5.2 and §5.3 stick as
-  // refutations rather than turning into an argument:
-  //
-  //   none large      the key was NEVER written on this map. The writer files
-  //                   under a key the reader never forms, so the fault is in key
-  //                   COMPOSITION and the fix belongs at the write site. Read
-  //                   `evicted` on the same line first — a displaced record also
-  //                   reads none, and it is the one false positive available.
-  //   refile large    §5.5's own candidate, CONFIRMED: move() took the entry off
-  //                   this key and put it on another. The detail line names the
-  //                   new key, the frame, and whether the owner that vacated is
-  //                   the instance sitting next to the query.
-  //   ins large       the ledger says the entry is filed here and nothing
-  //                   removed it, and the lookup still missed. Then the fault is
-  //                   in the CACHE, not in the matcher and not in the writer;
-  //                   `bumped` on the detail line separates the collision-orphan
-  //                   case from a flat-cache defect.
-  //   erase large     the entry was destroyed between the write and the read, so
-  //                   this is a LIFETIME question and `frame` says how stale.
-  //
-  // AND THE SPLIT THAT DECIDES WHETHER §5.4 ASKED THE RIGHT QUESTION. §5.4
-  // argues the history retry "queries a matrix byte-identical to the one the
-  // exact stage just tried, so it must miss identically" — but the moved=0 it
-  // rests on compares TRANSLATIONS ONLY. A prop whose rotation or scale drifts
-  // reads moved=0 and still forms a different key, and then the retry is not a
-  // no-op at all and the premise is false. sameBytes memcmps the whole matrix:
-  //
-  //   sameBytes ~ miss   §5.4 holds. The retry genuinely cannot help a
-  //                      stationary prop and the ledger verdict is the answer.
-  //   diffBytes large    §5.4 does NOT hold. The matrices differ in a component
-  //                      moved= cannot see, the retry was never a no-op, and
-  //                      §5.5's question is differently shaped than it is stated.
-  //
-  // miss= must equal [FanoutPrev] prevMiss on the same frame. It is emitted
-  // beside that line on purpose, so the flip frames — 124 frames carrying 27,319
-  // of the session's 33,214 history misses, against 5,895 spread over 605
-  // ordinary frames — can be separated at read time instead of being averaged
-  // into the steady state, which is trap §6.2 made once already.
-  struct MapLedgerAgg {
-    std::atomic<uint32_t> miss      { 0 };
-    std::atomic<uint32_t> sameBytes { 0 };
-    std::atomic<uint32_t> sameNone  { 0 };
-    std::atomic<uint32_t> sameIns   { 0 };
-    std::atomic<uint32_t> sameRefile{ 0 };
-    std::atomic<uint32_t> sameErase { 0 };
-    std::atomic<uint32_t> diffNone  { 0 };
-    std::atomic<uint32_t> diffIns   { 0 };
-    std::atomic<uint32_t> diffRefile{ 0 };
-    std::atomic<uint32_t> diffErase { 0 };
-    std::atomic<uint32_t> evicted   { 0 };
-  };
-  MapLedgerAgg m_mapLedgerAgg;
 
   ResourceCache* m_pResourceCache;
 

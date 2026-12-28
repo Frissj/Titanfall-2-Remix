@@ -306,6 +306,73 @@ void resolveVertexFinalContinue<T : IBasePayloadState>(
   }
 }
 
+#ifdef RAY_TRACING_PRIMARY_RAY
+// The sun's reflection in glass that the ray goes on through. Such a layer is never shaded as a hit, so its highlight is
+// worked out here, with the material's own normal, roughness and reflectivity and a shadow ray to the sun.
+// ponytail: only the sun, no lamps or surroundings, and leaves and fences cast no shadow on it. Remix's translucent
+// material would show all of it, but needs the game's gloss and specular maps added first.
+vec3 sunGlintOnLayer(
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction, SurfaceInteraction surfaceInteraction, RayInteraction rayInteraction)
+{
+  vec3 glint = vec3(0.0f);
+  const LightRangeInfo suns = cb.lightRanges[lightTypeDistant];
+  for (uint i = 0; i < min(uint(suns.count), 4u); ++i)
+  {
+    const DistantLight sun = distantLightCreate(decodePolymorphicLight(lights[uint(suns.offset) + i]));
+    const vec3 toSun = -sun.direction;
+    if (dot(toSun, opaqueSurfaceMaterialInteraction.shadingNormal) <= 0.0f || dot(toSun, surfaceInteraction.geometryNormal) <= 0.0f)
+    {
+      continue;
+    }
+    // The light's radiance is divided by sin^2 of its half angle where it is sampled, so over its disc this is what arrives.
+    const vec3 light = opaqueSurfaceMaterialInteractionCalcProjectedWeight(
+      opaqueSurfaceMaterialInteraction, rayInteraction, toSun).specularReflectionWeight * sun.radiance * pi;
+    if (max(light.r, max(light.g, light.b)) < 1e-3f)
+    {
+      continue;
+    }
+
+    RayDesc shadowRay;
+    shadowRay.Origin = rayOffsetSurfaceOriginHelper(surfaceInteraction, false);
+    shadowRay.Direction = toSun;
+    shadowRay.TMin = 0.0f;
+    shadowRay.TMax = 1000000.0f;
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> shadowQuery;
+    shadowQuery.TraceRayInline(topLevelAS, 0, OBJECT_MASK_OPAQUE, shadowRay);
+    shadowQuery.Proceed();
+    if (shadowQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+      glint += light;
+    }
+  }
+  // The game's own limit for lit surfaces.
+  const float maxLighting = max(cb.tf2FogMisc.y, 1.0f);
+  return glint * (maxLighting / max(max(glint.r, max(glint.g, glint.b)), maxLighting));
+}
+#endif
+
+// The bright line where an energy shield meets the ground or a wall: `behind` is how much further the ray goes until it
+// hits something solid. The formula is at TwoTextureLook in d3d11_rtx.cpp.
+vec3 shieldEdgeGlow(const OpaqueSurfaceMaterial opaqueSurfaceMaterial, const Surface surface, vec3 direction, float behind)
+{
+  if (!isTwoTextureGlow(opaqueSurfaceMaterial))
+  {
+    return vec3(0.0f);
+  }
+  const SubsurfaceMaterial glow2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+  const float reach = float(glow2.singleScatteringAlbedo.x);
+  const vec3 color = twoTextureColor(surface.tFactor) * 0.5f * vec3(glow2.volumetricAttenuationCoefficient);
+  if (reach <= 0.0f)
+  {
+    return vec3(0.0f);
+  }
+#ifdef RAY_TRACING_PRIMARY_RAY
+  // The game measures straight ahead of the camera, not along the ray.
+  behind *= abs(mul(cb.camera.worldToView, vec4(direction, 0.0f)).z);
+#endif
+  return min(color * pow(1.0f - saturate(behind / reach), max(float(glow2.singleScatteringAlbedo.y), 1e-3f)), vec3(5.0f));
+}
+
 #if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_PSR)
 // How far apart along the ray a layer and the surface it covers can be hit. The rounding error grows with the size of
 // the coordinates. geometryResolverVertex looks for layers this far to both sides of a surface.
@@ -537,6 +604,9 @@ float resolveVertex<T: IBasePayloadState>(
     // A clear spot of a sheet that gives off nothing: the nearly transparent case below, without the full material.
     float clearOpacity;
     if (separateUnorderedApproximations && !surface.isFullyOpaque && resolveVertexState.continueResolving &&
+#ifdef RAY_TRACING_PRIMARY_RAY
+        !isShinyLayer(opaqueSurfaceMaterial) &&   // clear, but the sun glints on it
+#endif
         opaqueSurfaceMaterial.emissiveIntensity == 0.0f &&
         (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE) == 0u &&
         !opaqueSurfaceMaterial.hasValidDisplacement() && !(cb.eyeArgs.enableEyes && surface.isEye) &&
@@ -716,6 +786,12 @@ float resolveVertex<T: IBasePayloadState>(
       // was seen but lit nothing (2026-12-26).
       emissiveRadiance +=
         opaqueSurfaceMaterialInteractionEvalEmissiveRadiance(opaqueSurfaceMaterialInteraction) * radianceAttenuation;
+#ifdef RAY_TRACING_PRIMARY_RAY
+      if (isLitLayer(opaqueSurfaceMaterial))
+      {
+        emissiveRadiance += sunGlintOnLayer(opaqueSurfaceMaterialInteraction, surfaceInteraction, rayInteraction) * radianceAttenuation;
+      }
+#endif
 
       // Note: Must call resolve final on any return which expects resolving to continue.
       resolveVertexFinalContinue(ray, surfaceInteraction, teleport, teleportMatrix, resolveVertexState);
@@ -1332,6 +1408,7 @@ float resolveVertexUnorderedParticles<
         resolveMode | resolveModeForceOpacityLightingApprox,
         surface, surfaceInteraction, opaqueSurfaceMaterialInteraction, portalSpace,
         vec3(1.0f), currentRadianceAttenuation, currentEmissiveRadiance);
+      currentEmissiveRadiance += shieldEdgeGlow(opaqueSurfaceMaterial, surface, vec3(ray.direction), ray.tMax - rayHitInfo.hitDistance);
       handledInteraction = true;
     }
     else if (polymorphicType == surfaceMaterialTypeTranslucent)
@@ -2002,6 +2079,7 @@ void resolveVertexUnordered<
           resolveMode | resolveModeForceOpacityLightingApprox,
           surface, surfaceInteraction, opaqueSurfaceMaterialInteraction, portalSpace,
           vec3(1.0f), currentRadianceAttenuation, currentEmissiveRadiance);
+        currentEmissiveRadiance += shieldEdgeGlow(opaqueSurfaceMaterial, surface, vec3(ray.direction), ray.tMax - rayHitInfo.hitDistance);
         handledInteraction = true;
       }
     }

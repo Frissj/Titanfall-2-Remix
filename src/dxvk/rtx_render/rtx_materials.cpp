@@ -48,7 +48,7 @@ uint32_t UvDistortion::add(const UvDistortion& params, bool& isNew) {
       return 0;
     }
   }
-  if (std::fabs(params.uv1X[0] * params.uv1Y[1] - params.uv1X[1] * params.uv1Y[0]) <= 1e-12f) {
+  if (params.intensity2[1] != -1536.0f && std::fabs(params.uv1X[0] * params.uv1Y[1] - params.uv1X[1] * params.uv1Y[0]) <= 1e-12f) {
     return 0;
   }
   std::lock_guard<std::mutex> lock(g_uvDistortionMutex);

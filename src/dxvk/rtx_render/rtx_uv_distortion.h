@@ -49,6 +49,11 @@ namespace dxvk {
     // where the emissive texture is read too; opacityMultiplyTexture is in the detail slot, at uv1 + d. uv3 holds
     // the edge fades: uv3X = opacity exponent, inner; uv3Y = opacity outer, glow exponent; uv3T = glow inner, outer.
 
+    // Two glowing textures (twoTextureDress; the formula is at TwoTextureLook) have intensity2 = { edge power, -1536 }
+    // and no coordinates at uv1. uv1X, uv1Y, uv1T = the first layer's colour, then the second's, both times their opacity;
+    // uv2X, uv2Y = the second texture's place on the screen; uv2T, uv3X[0] = the first fresnel's bias, scale, sharpness;
+    // uv3X[1], uv3Y = the second's; uv3T, intensity = the edge's colour, then its reach.
+
     // Entry number of these parameters, 0 when the table is full or uv1 has no area.
     static uint32_t add(const UvDistortion& params, bool& isNew);
     // Entries never change once added, so the pointer stays valid. Null for 0.

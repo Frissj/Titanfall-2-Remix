@@ -233,35 +233,14 @@ AtmosphereArgs RtxAtmosphere::getAtmosphereArgs() const {
       // Defaults to (1,1,1) when nothing was captured.
       args.skyTint = snap.skyColor;
 
-      // [SkyTune.fog] TF2 fog: fogParam0.rgb is the authored colour
-      // (HDR linear), multiplied by c_fogColorFactor for some
-      // sequences. fogParam1.y is fogMaxDensity (the asymptotic
-      // visibility-loss factor at far distance), in [0..1]. Map it to
-      // a 0..1 strength used by composite.comp.slang to lerp Hillaire
-      // AP inscatter toward fogColor. Conservative: fogStrength saturates
-      // and applies a user gain via RtxOptions::engineFogStrengthScale.
-      args.fogColor = Vector3 {
-        snap.fogParam0[0] * snap.fogColorFactor.x,
-        snap.fogParam0[1] * snap.fogColorFactor.y,
-        snap.fogParam0[2] * snap.fogColorFactor.z
-      };
-      // [SkyTune.fog.gate] If fogColor is essentially zero, fog isn't
-      // actually configured on this map (TF2 leaves c_fogParams.rgb
-      // at 0 when fog is disabled, but fogParam1.y still reads ~1.0
-      // as a default which we'd otherwise interpret as "100% density").
-      // Without this gate, every Ark-style fog-disabled map gets its
-      // distant Hillaire inscatter lerped toward pure black with full
-      // strength, crushing distant geometry into silhouettes (verified
-      // visually on Ark — see compare screenshots, scene was solid
-      // dim/silhouette before this gate). Properly plumbing TF2's
-      // actual fog-enabled bit would be the right long-term fix; this
-      // is a correctness gate, not a heuristic — black fog with full
-      // density is meaningless physically.
-      const float fogColorMag = std::abs(args.fogColor.x)
-                              + std::abs(args.fogColor.y)
-                              + std::abs(args.fogColor.z);
-      const bool fogColorValid = fogColorMag > 1e-4f;
-      const float fogMaxDensity = fogColorValid ? snap.fogParam1[1] : 0.0f;
+      // [SkyTune.fog] Where the game has fog of its own (calculateEngineFog in composite.comp.slang draws it, colour and
+      // all), this haze steps back, and adds no colour. fogParam0 is k0 of c_fogParams: three densities and the most the
+      // fog may cover. It was read as a colour, and the 3D skybox camera's densities are 1000 times the main camera's:
+      // whenever that camera drew first in a frame, the whole sky got 0.2,0,-0.2 on top and turned orange (2026-12-28).
+      args.fogColor = Vector3 { 0.0f, 0.0f, 0.0f };
+      // ponytail: fogParam1.y is really the green of the fog's colour. It is kept as the strength because the haze has
+      // been looked at and found right with it; the haze would have to be matched to the game again without.
+      const float fogMaxDensity = snap.fogParam0[3] > 0.0f ? snap.fogParam1[1] : 0.0f;
       const float fogGain = RtxOptions::engineFogStrengthScale();
       args.fogStrength = std::max(0.0f, std::min(1.0f, fogMaxDensity * fogGain));
     } else {

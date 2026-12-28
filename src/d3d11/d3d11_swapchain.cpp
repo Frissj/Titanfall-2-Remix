@@ -709,7 +709,9 @@ namespace dxvk {
       } else {
         immediateContext->m_rtx.EndFrame(m_swapImage);
         const int request = LiveTweak::screenshot();
-        if (std::exchange(s_lastRequest, request) != request && request < 0)
+        // From 0 is live.conf being read for the first time, with the last session's request still in it.
+        const int before = std::exchange(s_lastRequest, request);
+        if (before != request && before != 0 && request < 0)
           s_nativeFrames = 600;
       }
       D3D11Rtx::SetPresentBlocked(s_nativeFrames > 0);

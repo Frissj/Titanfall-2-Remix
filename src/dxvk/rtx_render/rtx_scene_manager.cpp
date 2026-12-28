@@ -7342,6 +7342,21 @@ namespace dxvk {
     if (d == nullptr) {
       return;
     }
+    if (d->intensity2[1] == -1536.0f) {   // two glowing textures, nothing flows: the shader takes the numbers as they are
+      const auto addNumbers = [&](uint32_t textureIndex, const Vector3& a, const Vector3& b, float c, float e) {
+        return uint32_t(cache.track(RtSubsurfaceMaterial {
+          textureIndex, kSurfaceMaterialInvalidTextureIndex, kSurfaceMaterialInvalidTextureIndex, a, 1.0f, b, c, 1.0f, e }));
+      };
+      distortionIndex = addNumbers(texture, Vector3(d->uv1X[0], d->uv1X[1], d->uv1Y[0]), Vector3(d->uv1Y[1], d->uv1T[0], d->uv1T[1]), d->uv3X[0], d->uv3Y[1]);
+      distortion2Index = addNumbers(texture2, Vector3(d->uv3T[0], d->uv3T[1], d->intensity[0]), Vector3(d->intensity[1], d->intensity2[0], d->uv2T[0]), d->uv2T[1], -1536.0f);
+      secondaryTextureIndex = texture;
+      heightTextureIndex = texture2;
+      displaceIn = displaceOut = 0.0f;
+      row0 = Vector2(d->uv2X[0], d->uv2X[1]);
+      row1 = Vector2(d->uv2Y[0], d->uv2Y[1]);
+      translate = Vector2(d->uv3X[1], d->uv3Y[0]);
+      return;
+    }
     const float det = d->uv1X[0] * d->uv1Y[1] - d->uv1X[1] * d->uv1Y[0];
     // A shield's edge fades (rtx_uv_distortion.h): the exponents take each layer's radius scale, inner and outer take
     // the rows below, which the shader works out from the layers' matrices for this kind.

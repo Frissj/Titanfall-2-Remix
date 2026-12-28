@@ -11589,7 +11589,10 @@ namespace dxvk {
   static EnginePlaces g_enginePlaces;
   static uint32_t g_enginePlaceClashes = 0u;   // one object at two places in a frame: 0, or the identity is wrong
 
-  static void notePlaces(uint32_t count, const uint8_t* entries) {
+  struct NativeModelGroup;
+  static void noteGroupModel(NativeModelGroup& group, const uint64_t entry[4], const uint8_t* instance);
+
+  static void notePlaces(uint32_t count, const uint8_t* entries, NativeModelGroup& group) {
     if (entries == nullptr || count > 4096u)
       return;
     const uint32_t frame = g_engineMainFrame;
@@ -11618,6 +11621,7 @@ namespace dxvk {
         std::memcpy(&entity, instances.data() + k * 112u + 72u, sizeof(entity));
         if (!engineRead(reinterpret_cast<const uint8_t*>(place) + 16u, m, sizeof(m)))
           continue;
+        noteGroupModel(group, entry, instances.data() + k * 112u);
         EnginePlaces::Track& t = g_enginePlaces.tracks[entry[0] * 0x9E3779B97F4A7C15ull + entity];
         const bool again = t.n != 0u && t.frame[(t.n - 1u) % 4u] == frame;   // another pass of the same frame
         const uint32_t at = (again ? t.n - 1u : t.n++) % 4u;
@@ -11645,11 +11649,15 @@ namespace dxvk {
     uint32_t entityNumber = 0u;
     uint32_t skin = 0u;
     uint32_t flags = 0u;
+    uint32_t group = 0u;          // of the first of a group: how many calls it is, numbered on from here
     std::vector<float> palette;   // 12 per bone
+    std::array<float, 4> colour { 1.0f, 1.0f, 1.0f, 1.0f };   // the game's own for this one model, opacity last
   };
   struct NativeModelCalls {
     std::mutex mu;
-    std::array<NativeModelCall, 2048> ring;   // some 30 a frame, and the draws follow within a few frames
+    // Some 30 a frame, with groups some 400, and the draws follow within a few frames. Not an array: a live patch that
+    // grows this struct by more than its spare 64 KB ends the game (2026-12-27).
+    std::vector<NativeModelCall> ring = std::vector<NativeModelCall>(16384);
     uint32_t next = 0u;
   };
   static NativeModelCalls& nativeModelCalls() {
@@ -11657,8 +11665,20 @@ namespace dxvk {
     return s_calls.get();
   }
 
-  // Its number, 0 if it has none.
-  static uint32_t noteModelCall(const uint8_t* info, const uint8_t* bones, uint32_t flags) {
+  // A model of an effect, such as an afterburner, has no object: its call names a record that is made anew every frame, with
+  // rubbish for a number (2026-12-28: 1029 calls, 1029 objects). A real object starts with a pointer into the game's own code.
+  static void keepRealEntity(NativeModelCall& c) {
+    const void* start = nullptr;
+    MEMORY_BASIC_INFORMATION info = {};
+    if (c.entity != 0ull && engineRead(reinterpret_cast<const void*>(c.entity), &start, sizeof(start))
+        && VirtualQuery(start, &info, sizeof(info)) != 0 && info.State == MEM_COMMIT && info.Type == MEM_IMAGE)
+      return;
+    c.entity = 0ull;
+    c.entityNumber = 0u;
+  }
+
+  // Its number, 0 if it has none. `settings`: the renderer's for this model (kStudioSettingsOffset).
+  static uint32_t noteModelCall(const uint8_t* info, const uint8_t* bones, uint32_t flags, const uint8_t* settings) {
     if (info == nullptr || bones == nullptr)
       return 0u;
     const auto at = [](const uint8_t* p, size_t offset) { return *reinterpret_cast<const uint8_t* const*>(p + offset); };
@@ -11683,6 +11703,8 @@ namespace dxvk {
     c.entityNumber = *reinterpret_cast<const uint16_t*>(info + 40);
     c.skin = *reinterpret_cast<const uint16_t*>(info + 34);
     c.flags = flags;
+    c.group = 0u;
+    std::memcpy(c.colour.data(), settings + tf2sym::kStudioColourInSettings, sizeof(c.colour));
     c.palette.resize(size_t(count) * 12u);
     for (uint32_t i = 0; i < count; ++i) {
       if (list[i] >= boneCount) {
@@ -11699,9 +11721,63 @@ namespace dxvk {
     return c.number;
   }
 
+  // The same for models handed over in groups: an entry is (header, its meshes, instances, how many), an instance (112 bytes)
+  // has +8 skin, +16 its bones, +48 its colour and opacity, +64 the entity's number, +72 the entity. These bones have the bind matrix in them already and
+  // say themselves which of them the vertices use, in order: +0 how many (u16), +8 the list (bytes), +16 the matrices.
+  struct NativeModelGroup { std::vector<NativeModelCall> models; };
+  static void noteGroupModel(NativeModelGroup& group, const uint64_t entry[4], const uint8_t* instance) {
+    const auto at = [](const uint8_t* p, size_t offset) { return *reinterpret_cast<const uint8_t* const*>(p + offset); };
+    const auto num = [](const uint8_t* p, size_t offset) { return *reinterpret_cast<const uint32_t*>(p + offset); };
+    const auto* const header = reinterpret_cast<const uint8_t*>(entry[0]);
+    const auto* const meshes = reinterpret_cast<const uint8_t*>(entry[1]);
+    if (header == nullptr || meshes == nullptr || num(meshes, 4) == 0u || at(meshes, 8) == nullptr)
+      return;
+    const uint8_t* const bones = at(instance, 16);
+    uint8_t info[16], list[256];
+    if (!engineRead(bones, info, sizeof(info)))
+      return;
+    const uint32_t count = *reinterpret_cast<const uint16_t*>(info);
+    if (count == 0u || count > sizeof(list) || !engineRead(at(info, 8), list, count))
+      return;
+    static std::vector<float> s_bones;   // notePlaces holds its lock
+    s_bones.resize((size_t(*std::max_element(list, list + count)) + 1u) * 12u);
+    if (!engineRead(bones + 16u, s_bones.data(), s_bones.size() * sizeof(float)))
+      return;
+    group.models.emplace_back();
+    NativeModelCall& c = group.models.back();
+    c.header = header;
+    c.meshes = meshes;
+    std::memcpy(&c.entity, instance + 72, sizeof(c.entity));
+    std::memcpy(&c.entityNumber, instance + 64, sizeof(c.entityNumber));
+    keepRealEntity(c);
+    std::memcpy(&c.skin, instance + 8, sizeof(c.skin));
+    std::memcpy(c.colour.data(), instance + 48, sizeof(c.colour));
+    if (c.skin >= num(header, 228)) c.skin = 0u;   // as the engine does
+    c.palette.resize(size_t(count) * 12u);
+    for (uint32_t i = 0; i < count; ++i)
+      std::copy_n(s_bones.data() + size_t(list[i]) * 12u, 12, c.palette.data() + size_t(i) * 12u);
+  }
+
+  // The number of the first, 0 if there is none.
+  static uint32_t noteModelGroup(NativeModelGroup& group) {
+    NativeModelCalls& mc = nativeModelCalls();
+    const uint32_t count = uint32_t(group.models.size());
+    if (count == 0u || count > mc.ring.size() / 4u)
+      return 0u;
+    std::lock_guard<std::mutex> lk(mc.mu);
+    if (mc.next + count > 0xFFFFu) mc.next = 0u;   // one after the other
+    const uint32_t first = mc.next + 1u;
+    for (NativeModelCall& c : group.models) {
+      c.number = ++mc.next;
+      mc.ring[c.number % mc.ring.size()] = std::move(c);
+    }
+    mc.ring[first % mc.ring.size()].group = count;
+    return first;
+  }
+
   static void studioDrawWrapper(uint64_t a1, uint64_t a2, uint8_t* a3,
                                 uint64_t a4, int a5, uint32_t a6) {
-    const uint32_t call = noteModelCall(a3, reinterpret_cast<const uint8_t*>(a4), a6);
+    const uint32_t call = noteModelCall(a3, reinterpret_cast<const uint8_t*>(a4), a6, reinterpret_cast<const uint8_t*>(a1) + tf2sym::kStudioSettingsOffset);
     // t_rend, NOT currentRenderable(): this runs on the SUBMIT thread, where
     // the direct latch is the only one that can be live. Reading the replay
     // latch here would pick up whatever the draw thread happens to be
@@ -11727,8 +11803,9 @@ namespace dxvk {
     // a7, not a6: sub_180015A60(ctx, count, array, a4, a5) forwards a4/a5 to
     // sub_180013F30 as its sixth and seventh, so the flags word sits one
     // argument further out here than it does on the single-model path.
-    notePlaces(count, entries);
-    joinprobe::studioEnter(studiomodel::noteArray(count, entries, joinprobe::t_rend), a7 & 0xFFFFu);
+    NativeModelGroup group;
+    notePlaces(count, entries, group);
+    joinprobe::studioEnter(studiomodel::noteArray(count, entries, joinprobe::t_rend), (a7 & 0xFFFFu) | (noteModelGroup(group) << 16u));
     const uint64_t r = (g_studioArrayTramp != nullptr)
         ? g_studioArrayTramp(a1, a2, a3, count, entries, a6, a7) : 0ull;
     joinprobe::studioLeave();
@@ -11856,6 +11933,130 @@ namespace dxvk {
         " tramp=0x", reinterpret_cast<uintptr_t>(tramp), std::dec,
         " | the model-array enqueue; covers both clone entries at once"));
     return true;
+  }
+
+  // The level's moving parts (doors, lifts, ships), noted as the engine hands them to its renderer.
+  //   model: +320 the world's data, +328 its first surface there, +332 how many. Their vertices are around its own origin.
+  struct NativePartNote {
+    uint32_t first = 0u, count = 0u;
+    std::array<std::array<float, 12>, 8> at {};   // its last places, each different from the one before: draws follow within a few frames
+    uint32_t n = 0u;
+    int number = 0;                               // of its model, "*N": the props that ride on it name it by this
+    bool taken = false;                           // it has its records
+  };
+  struct NativePartNotes {
+    std::mutex mu;
+    std::map<std::pair<const uint8_t*, uint64_t>, NativePartNote> parts;   // by model and entity
+  };
+  static NativePartNotes& nativePartNotes() {
+    static livestate::LiveStaticBlock<NativePartNotes> s_notes;
+    return s_notes.get();
+  }
+
+  using BrushDrawFn_t = uint64_t (*)(uint64_t, uint64_t, const uint8_t*, const float*, const float*, uint32_t);
+  static BrushDrawFn_t g_brushDrawTramp = nullptr;
+
+  static uint64_t brushDrawWrapper(uint64_t entity, uint64_t proxy, const uint8_t* model, const float* origin, const float* angles, uint32_t flags) {
+    using AngleMatrixFn_t = void (*)(const float*, const float*, float*);
+    static const auto s_matrix = reinterpret_cast<AngleMatrixFn_t>(EngineSymbols::resolve(tf2sym::kAngleMatrix));
+    if (s_matrix != nullptr && model != nullptr && origin != nullptr && angles != nullptr) {
+      alignas(16) float a[4] = { angles[0], angles[1], angles[2], 0.0f };
+      alignas(16) std::array<float, 12> m;
+      s_matrix(a, origin, m.data());
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      // One noted from the engine's list (brushListWrapper) has no entity, and stays that one: two would be shown twice.
+      NativePartNote& p = notes.parts[{ model, notes.parts.count({ model, 0ull }) != 0u ? 0ull : entity }];
+      std::memcpy(&p.first, model + 328, sizeof(p.first));
+      std::memcpy(&p.count, model + 332, sizeof(p.count));
+      p.number = model[4] == '*' ? std::atoi(reinterpret_cast<const char*>(model) + 5) : 0;
+      if (p.n == 0u || p.at[(p.n - 1u) % p.at.size()] != m)
+        p.at[p.n++ % p.at.size()] = m;
+    }
+    return g_brushDrawTramp(entity, proxy, model, origin, angles, flags);
+  }
+
+  // The same for the parts the engine draws from a list. An entry is 40 bytes: +0 its matrix, +8 its model.
+  using BrushListFn_t = uint64_t (*)(uint64_t, uint64_t, int32_t, const uint8_t*);
+  static BrushListFn_t g_brushListTramp = nullptr;
+
+  static uint64_t brushListWrapper(uint64_t self, uint64_t context, int32_t count, const uint8_t* list) {
+    {
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      for (int32_t i = 0; list != nullptr && i < count; ++i) {
+        const auto* const matrix = *reinterpret_cast<const float* const*>(list + size_t(i) * 40u);
+        const auto* const model = *reinterpret_cast<const uint8_t* const*>(list + size_t(i) * 40u + 8u);
+        if (matrix == nullptr || model == nullptr) continue;
+        std::array<float, 12> m;
+        std::memcpy(m.data(), matrix, sizeof(m));
+        // Its entity is not here. A model of the level belongs to one, so if the other way has noted it, it is that one.
+        auto p = notes.parts.lower_bound({ model, 0ull });
+        if (p == notes.parts.end() || p->first.first != model)
+          p = notes.parts.emplace(std::make_pair(model, 0ull), NativePartNote()).first;
+        NativePartNote& n = p->second;
+        std::memcpy(&n.first, model + 328, sizeof(n.first));
+        std::memcpy(&n.count, model + 332, sizeof(n.count));
+        n.number = model[4] == '*' ? std::atoi(reinterpret_cast<const char*>(model) + 5) : 0;
+        if (n.n == 0u || n.at[(n.n - 1u) % n.at.size()] != m)
+          n.at[n.n++ % n.at.size()] = m;
+      }
+    }
+    return g_brushListTramp(self, context, count, list);
+  }
+
+  static void brushDrawPatch(uintptr_t fn, const uint8_t (&kPro)[5], void* wrapper, void** original);
+
+  // Once, when the other hooks go in.
+  static void brushDrawInstallHook(bool wanted) {
+    static bool s_done = false, s_listDone = false;   // apart: a live patch may bring the second one to a game that has the first
+    if (!wanted || s_listDone || !joinstack::censusDone())
+      return;
+    s_listDone = true;
+    // Each first instruction is whole, and may stand anywhere: mov [rsp+10h], rbx and mov [rsp+20h], r9.
+    static const uint8_t kOne[5] = { 0x48, 0x89, 0x5C, 0x24, 0x10 }, kList[5] = { 0x4C, 0x89, 0x4C, 0x24, 0x20 };
+    if (!std::exchange(s_done, true) && EngineSymbols::resolve(tf2sym::kAngleMatrix) != 0u)
+      brushDrawPatch(EngineSymbols::resolve(tf2sym::kDrawBrushModel), kOne, reinterpret_cast<void*>(&brushDrawWrapper), reinterpret_cast<void**>(&g_brushDrawTramp));
+    brushDrawPatch(EngineSymbols::resolve(tf2sym::kDrawBrushModelList), kList, reinterpret_cast<void*>(&brushListWrapper), reinterpret_cast<void**>(&g_brushListTramp));
+  }
+
+  static void brushDrawPatch(uintptr_t fn, const uint8_t (&kPro)[5], void* wrapper, void** original) {
+    if (fn == 0u)
+      return;                                        // the parts keep their draws; logged by the resolver
+    if ((fn & 7u) != 0u || std::memcmp(reinterpret_cast<const void*>(fn), kPro, sizeof(kPro)) != 0) {
+      Logger::warn("[NativeWorld] moving parts: unexpected entry, nothing patched");
+      return;
+    }
+    uint8_t* tramp = nullptr;
+    for (intptr_t step = 0x10000; step <= 0x40000000 && tramp == nullptr; step += 0x10000)
+      for (const intptr_t d : { -step, step })
+        if (tramp == nullptr)
+          tramp = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(fn + d), 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    int32_t rel = 0;
+    DWORD oldProt = 0;
+    if (tramp == nullptr || !hookEntryRel32(fn, 0u, wrapper, tramp, rel)
+        || !VirtualProtect(reinterpret_cast<void*>(fn), 8, PAGE_EXECUTE_READWRITE, &oldProt)) {
+      Logger::warn("[NativeWorld] moving parts: no hook, nothing patched");
+      if (tramp != nullptr) VirtualFree(tramp, 0, MEM_RELEASE);
+      return;
+    }
+    std::memcpy(tramp, kPro, sizeof(kPro));
+    const int32_t back = int32_t(intptr_t(fn + sizeof(kPro)) - (reinterpret_cast<intptr_t>(tramp) + 10));
+    tramp[5] = 0xE9;
+    std::memcpy(tramp + 6, &back, 4);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    *original = tramp;
+    uint8_t bytes[8];
+    std::memcpy(bytes, reinterpret_cast<const void*>(fn), sizeof(bytes));
+    bytes[0] = 0xE9;
+    std::memcpy(bytes + 1, &rel, 4);
+    LONG64 next = 0;
+    std::memcpy(&next, bytes, sizeof(next));
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(fn), next);
+    DWORD tmp = 0;
+    VirtualProtect(reinterpret_cast<void*>(fn), 8, oldProt, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(fn), 8);
+    Logger::info("[NativeWorld] moving parts: hook installed");
   }
 
   static bool studioDrawInstallHook() {
@@ -17870,6 +18071,8 @@ namespace dxvk {
   static void captureSkyFog(const D3D11ContextState& st);
   static void blendDrawProbe(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool ui);
   static std::vector<std::pair<std::string, Rc<DxvkImage>>> nativePostInputs(const D3D11ContextState& st, bool native);
+  static void missedNote(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool blocked);
+  static std::function<void(DxvkContext*)> gameHighlightDraw(const D3D11ContextState& st, UINT count, UINT instances, UINT start, UINT startInstance);
 
   bool D3D11Rtx::OnDraw(UINT vertexCount, UINT startVertex) {
     for (const auto& input : nativePostInputs(m_context->m_state, s_presentBlocked.load(std::memory_order_relaxed)))
@@ -17887,6 +18090,7 @@ namespace dxvk {
     const auto tD = std::chrono::steady_clock::now();
     SubmitDraw(false, vertexCount, startVertex, 0);
     blendDrawProbe(m_context->m_state, "Draw", vertexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
+    missedNote(m_context->m_state, "Draw", vertexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, s_presentBlocked.load(std::memory_order_relaxed));
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("Draw", dUs, vertexCount, 1);
@@ -17910,7 +18114,86 @@ namespace dxvk {
     return true;
   }
 
-  static bool nativePropsSkipSingle(const D3D11ContextState& st, uint32_t frame);
+  static bool nativePropsSkipSingle(const D3D11ContextState& st, uint32_t frame, UINT startIndex, INT baseVertex, UINT startInstance = 0u);
+  static bool nativePropsSkipBones(const D3D11ContextState& st, uint32_t frame, const std::vector<uint8_t>& boneList, UINT copies, UINT startInstance);
+  static bool nativeMarkNote(const D3D11ContextState& st, uint32_t frame, UINT indexCount, UINT startIndex, INT baseVertex);
+
+  // Which of the game's objects a draw of the 3D skybox is of, 0 if the engine did not say. Its models move (sp_s2s), so
+  // nothing about where one stands can name it.
+  static UINT s_drawStartInstance = 0u;   // of the draw being looked at, if it is of a group
+  static bool drawsInstance(const D3D11ContextState& st, float (&instance)[28], Vector3& where, UINT startInstance = 0u);
+  static bool modelHasVertices(const NativeModelCall& c, const ID3D11Buffer* vb);
+  static void smallPathNote(const D3D11ContextState& st, uint32_t id, uint32_t next, bool captured, UINT copies, UINT startInstance, UINT startIndex, INT baseVertex);
+  static uint64_t skyModelName(const NativeModelCall& c) {
+    const uint64_t name[4] = { c.entity, c.entityNumber, reinterpret_cast<uint64_t>(c.header), c.skin };
+    return c.entity != 0ull ? XXH64(name, sizeof(name), 0ull) : 0ull;
+  }
+  static uint64_t skyModelObject(const D3D11ContextState& st) {
+    const uint32_t call = joinprobe::currentStudioCall();
+    float origin[3];
+    if (call == 0u || st.ps.shader == nullptr || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !isSkyCamera(origin))
+      return 0ull;
+    NativeModelCalls& mc = nativeModelCalls();
+    std::lock_guard<std::mutex> lk(mc.mu);
+    const NativeModelCall& first = mc.ring[call % mc.ring.size()];
+    if (first.number != call)
+      return 0ull;
+    if (first.group <= 1u)
+      return skyModelName(first);
+    float instance[28];
+    Vector3 where;
+    if (!drawsInstance(st, instance, where, s_drawStartInstance))
+      return 0ull;
+    for (uint32_t k = 0; k < first.group; ++k) {
+      const NativeModelCall& c = mc.ring[(call + k) % mc.ring.size()];
+      if (c.number == call + k && c.palette.size() >= 12u && lengthSqr(where - Vector3(c.palette[3], c.palette[7], c.palette[11])) < 0.05f * 0.05f
+          && modelHasVertices(c, static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr())))
+        return skyModelName(c);
+    }
+    return 0ull;
+  }
+
+  // The same for a group of them: each copy gets the very matrix its object was drawn with in the last frame, which the scene
+  // finds it by. The engine's own last places do not do: they come from last frame's camera, and are rounded differently.
+  static bool skyGroupLastPlaces(const D3D11ContextState& st, const std::vector<Matrix4>& now, std::vector<Matrix4>& last, uint32_t frame) {
+    const uint32_t call = joinprobe::currentStudioCall();
+    float origin[3];
+    if (call == 0u || now.size() != last.size() || st.ps.shader == nullptr || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !isSkyCamera(origin))
+      return false;
+    struct Place { uint32_t frame = 0u; Matrix4 now, last; };
+    static std::unordered_map<uint64_t, Place> s_places;   // by object and mesh
+    static uint32_t s_swept = 0u;
+    NativeModelCalls& mc = nativeModelCalls();
+    std::lock_guard<std::mutex> lk(mc.mu);
+    if (frame - s_swept > 256u) {
+      s_swept = frame;
+      for (auto p = s_places.begin(); p != s_places.end();)
+        p = frame - p->second.frame > 64u ? s_places.erase(p) : std::next(p);
+    }
+    const NativeModelCall& first = mc.ring[call % mc.ring.size()];
+    if (first.number != call)
+      return true;
+    for (size_t i = 0; i < now.size(); ++i) {
+      for (uint32_t k = 0; k < std::max(first.group, 1u); ++k) {
+        const NativeModelCall& c = mc.ring[(call + k) % mc.ring.size()];
+        if (c.number != call + k || c.palette.size() < 12u
+            || lengthSqr(now[i][3].xyz() - Vector3(c.palette[3], c.palette[7], c.palette[11])) > 0.05f * 0.05f)
+          continue;
+        const uint64_t name[2] = { skyModelName(c), reinterpret_cast<uint64_t>(st.ia.vertexBuffers[0].buffer.ptr()) };
+        const auto known = s_places.try_emplace(XXH64(name, sizeof(name), 0ull));
+        Place& p = known.first->second;
+        if (known.second) p.now = now[i];
+        if (known.second || p.frame != frame) {   // not again for its other passes
+          p.last = p.now;
+          p.now = now[i];
+          p.frame = frame;
+        }
+        last[i] = p.last;
+        break;
+      }
+    }
+    return true;
+  }
 
   // [NativeLeft.cost]: what our handling of the game's draws costs its thread, by where the draw ended up.
   static void drawCost(const D3D11ContextState& st, std::chrono::steady_clock::time_point t0, bool depthOnly, uint32_t exitLine, bool captured, uint32_t frame) {
@@ -17983,15 +18266,25 @@ namespace dxvk {
         }
       }
     }
+    const uint32_t firstId = m_drawCallID;
+    s_drawStartInstance = 0u;
+    m_meshTraceCp = 1u;   // stays so when the engine's own data stands in for the draw: SubmitDraw starts it at 0
     (m_compositeOutputPending == nullptr && isDepthOnlyDraw(m_context->m_state))
-      || (!s_presentBlocked.load(std::memory_order_relaxed) && nativePropsSkipSingle(m_context->m_state, m_context->m_device->getCurrentFrameId()))
+      || (!s_presentBlocked.load(std::memory_order_relaxed)
+          && (nativePropsSkipSingle(m_context->m_state, m_context->m_device->getCurrentFrameId(), startIndex, baseVertex)
+              || nativePropsSkipBones(m_context->m_state, m_context->m_device->getCurrentFrameId(), m_fullBoneCache, 1u, 0u)
+              || (m_compositeOutputPending == nullptr
+                  && nativeMarkNote(m_context->m_state, m_context->m_device->getCurrentFrameId(), indexCount, startIndex, baseVertex))))
       ? void() : SubmitDraw(true, indexCount, startIndex, baseVertex);
+    smallPathNote(m_context->m_state, firstId, m_drawCallID, m_lastDrawCaptured, 1u, 0u, startIndex, baseVertex);
     blendDrawProbe(m_context->m_state, "DrawIndexed", indexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
+    missedNote(m_context->m_state, "DrawIndexed", indexCount, 1u, m_meshTraceCp, m_lastDrawCaptured, s_presentBlocked.load(std::memory_order_relaxed));
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawIndexed", dUs, indexCount, 1);
     drawCost(m_context->m_state, tD, isDepthOnlyDraw(m_context->m_state), m_meshTraceCp, m_lastDrawCaptured, m_context->m_device->getCurrentFrameId());
-    if (m_lastDrawCaptured) m_remixActiveThisFrame.store(true, std::memory_order_release);
+    if (m_lastDrawCaptured || (m_meshTraceCp == 1u && !isDepthOnlyDraw(m_context->m_state)))   // or the engine's own data stood in for it
+      m_remixActiveThisFrame.store(true, std::memory_order_release);
     // NV-DXVK [HUD-Option5 v4]: rescue-override for TF2's composite-
     // chain VSes. In gameplay, Remix's classifier was capturing these
     // draws for RT (m_lastDrawCaptured=true), so OnDrawIndexed returned
@@ -18036,8 +18329,17 @@ namespace dxvk {
     // it will be derived from. No-op unless RTX_D3D11_VERDICT_CELLS=1.
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
+    if (!s_presentBlocked.load(std::memory_order_relaxed)) {
+      if (const auto draw = gameHighlightDraw(m_context->m_state, vertexCountPerInstance, instanceCount, startVertex, startInstance)) {
+        m_context->EmitCs([draw](DxvkContext* ctx) { draw(ctx); });
+        m_context->BindFramebuffer();
+        m_context->ApplyBlendState();
+        m_context->ApplyViewportState();
+      }
+    }
     SubmitInstancedDraw(false, vertexCountPerInstance, startVertex, 0, instanceCount, startInstance);
     blendDrawProbe(m_context->m_state, "DrawInstanced", vertexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
+    missedNote(m_context->m_state, "DrawInstanced", vertexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, s_presentBlocked.load(std::memory_order_relaxed));
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawInstanced", dUs, vertexCountPerInstance, instanceCount);
@@ -18060,12 +18362,19 @@ namespace dxvk {
     // it will be derived from. No-op unless RTX_D3D11_VERDICT_CELLS=1.
     beginDrawVerdict();
     const auto tD = std::chrono::steady_clock::now();
-    SubmitInstancedDraw(true, indexCountPerInstance, startIndex, baseVertex, instanceCount, startInstance);
+    s_drawStartInstance = startInstance;
+    const uint32_t firstId = m_drawCallID;
+    m_meshTraceCp = 1u;   // stays so when the engine's own data stands in for the draw: SubmitDraw starts it at 0
+    !s_presentBlocked.load(std::memory_order_relaxed)
+        && nativePropsSkipBones(m_context->m_state, m_context->m_device->getCurrentFrameId(), m_fullBoneCache, instanceCount, startInstance)
+      ? void() : SubmitInstancedDraw(true, indexCountPerInstance, startIndex, baseVertex, instanceCount, startInstance);
+    smallPathNote(m_context->m_state, firstId, m_drawCallID, m_lastDrawCaptured, instanceCount, startInstance, startIndex, baseVertex);
     blendDrawProbe(m_context->m_state, "DrawIndexedInstanced", indexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, m_lastDrawFilteredAsUI);
+    missedNote(m_context->m_state, "DrawIndexedInstanced", indexCountPerInstance, instanceCount, m_meshTraceCp, m_lastDrawCaptured, s_presentBlocked.load(std::memory_order_relaxed));
     const int64_t dUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tD).count();
     s_perfSubmitDrawAccUs += dUs; s_perfSubmitDrawCount++; if (dUs > s_perfSubmitDrawMaxUs) s_perfSubmitDrawMaxUs = dUs;
     recordSubmitStall("DrawIdxInst", dUs, indexCountPerInstance, instanceCount);
-    if (m_lastDrawCaptured) m_remixActiveThisFrame.store(true, std::memory_order_release);
+    if (m_lastDrawCaptured || m_meshTraceCp == 1u) m_remixActiveThisFrame.store(true, std::memory_order_release);   // 1: the engine's own data stood in for it
     // [XfDefer] step 4c: the cell carries EXACTLY the bool returned below --
     // filled here, from the same expression, so the two cannot drift.
     const bool deCapV = m_lastDrawFilteredAsUI
@@ -20385,15 +20694,16 @@ namespace dxvk {
     uint8_t  pad8[44];
     float    origin[3];        // +52
     float    fadeDist;         // +64
-    float    objectToWorld[12];// +68, row-major 3x4
-    uint8_t  pad116[12];
+    float    objectToWorld[12];// +68, row-major 3x4. With `mover`, its place on that
+    uint8_t  pad116[4];
+    const uint8_t* mover;      // +120, set for a prop that rides on a moving part of the level (a ship); +48 there: its number, u16
     void*    model;            // +128, model_t*; name at +4
     uint8_t  pad136[21];
     uint8_t  skin;             // +157
     uint8_t  pad158[50];
   };
   static_assert(sizeof(NativeStaticProp) == 208 && offsetof(NativeStaticProp, objectToWorld) == 68
-             && offsetof(NativeStaticProp, model) == 128);
+             && offsetof(NativeStaticProp, mover) == 120 && offsetof(NativeStaticProp, model) == 128);
 
   // The engine's static prop manager, or null.
   static const uint8_t* staticPropManager(const EngineSymbols::ModuleView*& engine) {
@@ -20495,6 +20805,51 @@ namespace dxvk {
     }
   }
 
+  // Where every ship is as the engine gathers its props. brushDrawWrapper has that too, but not for a ship whose own hull has
+  // nothing to draw (two of sp_s2s's).
+  static void nativeShipPlaces(const NativeStaticProp* props, int n) {
+    static std::vector<std::pair<uint16_t, int>> s_ships;   // a ship's number, and the first prop on it
+    static const NativeStaticProp* s_props = nullptr;
+    static int s_count = 0;
+    if (props == nullptr || n <= 0 || n > 0xFFFF)
+      return;
+    const auto numberOf = [&](int i) {
+      uint16_t number = 0u;
+      return props[i].mover != nullptr && engineRead(props[i].mover + 48, &number, sizeof(number)) ? number : uint16_t(0);
+    };
+    if (props != s_props || n != s_count
+        || std::any_of(s_ships.begin(), s_ships.end(), [&](const auto& s) { return numberOf(s.second) != s.first; })) {
+      s_props = props;
+      s_count = n;
+      s_ships.clear();
+      for (int i = 0; i < n; ++i) {
+        const uint16_t number = props[i].mover != nullptr ? numberOf(i) : uint16_t(0);
+        if (number != 0u && std::none_of(s_ships.begin(), s_ships.end(), [&](const auto& s) { return s.first == number; }))
+          s_ships.push_back({ number, i });
+      }
+    }
+    for (const auto& ship : s_ships) {
+      const NativeStaticProp& p = props[ship.second];
+      const uint8_t* object = nullptr;
+      std::array<float, 12> m;
+      if (!engineRead(p.mover + 64, &object, sizeof(object)) || object == nullptr
+          || !engineRead(object + tf2sym::kMoverPlaceOffset, m.data(), sizeof(m)))
+        continue;
+      bool fits = true;
+      for (size_t r = 0; r < 3u && fits; ++r)
+        fits = std::abs(m[r * 4u] * p.objectToWorld[3] + m[r * 4u + 1u] * p.objectToWorld[7] + m[r * 4u + 2u] * p.objectToWorld[11] + m[r * 4u + 3u] - p.origin[r]) < 0.05f;
+      if (!fits)
+        continue;
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      NativePartNote& note = notes.parts[{ nullptr, ship.first }];
+      note.number = ship.first;
+      note.taken = true;   // a place only, no hull
+      if (note.n == 0u || note.at[(note.n - 1u) % note.at.size()] != m)
+        note.at[note.n++ % note.at.size()] = m;
+    }
+  }
+
   static void nativePropGatherHook(uint8_t* manager, uint8_t* view) {
     nativePropZoom(view);
     constexpr size_t kListLimit = 0x3FC0u;             // where the engine's gather stops
@@ -20522,6 +20877,7 @@ namespace dxvk {
           " firstLeftOut=", rank.size() > kListLimit ? rank[kListLimit].first : 0.0f, " (1 = at its fade distance)"));
     }
     s_propGatherOrig(manager, view);
+    nativeShipPlaces(props, n);
   }
 
   // `site` is an address inside the engine's gather, which the CullOff table already
@@ -20601,8 +20957,13 @@ namespace dxvk {
     bool skinned() const { return (vertexFormat & 0x30000ull) != 0ull; }
     uint32_t weightsAt() const { return packed() ? 8u : 12u; }
     uint32_t normalAt() const { return weightsAt() + (skinned() ? 8u : 0u); }
-    uint32_t uvAt() const { return normalAt() + (coloured() ? 8u : 4u); }
-    bool known() const { return (vertexFormat & ~0x4041ull) == (skinned() ? 0x240030226ull : 0x240000224ull) && stride == uvAt() + 8u; }
+    // Unlit see-through ones (glows, clouds) have no normal.
+    bool normals() const { return (vertexFormat & 0x204ull) != 0ull; }
+    uint32_t colourAt() const { return normalAt() + (normals() ? 4u : 0u); }
+    uint32_t uvAt() const { return colourAt() + (coloured() ? 4u : 0u); }
+    // 0x2 adds nothing to the vertex: the shields' third layers have it (fx/xo_shield_wall_01, 24 bytes with a colour).
+    bool known() const { return (vertexFormat & ~0x4043ull) == (skinned() ? 0x240030224ull : 0x240000224ull) && stride == uvAt() + 8u; }
+    bool bare() const { return (vertexFormat & ~0x4041ull) == (skinned() ? 0x240030022ull : 0x240000020ull) && stride == uvAt() + 8u; }
   };
   struct NativeMeshEntry { void* material; void* lightmap; const NativeMeshRec* mesh; void* index; };
   struct NativeModelMeshes {
@@ -20647,7 +21008,8 @@ namespace dxvk {
     out.skins = *reinterpret_cast<const int*>(hdr + 228);
     NativeMeshEntry e[64];
     for (int lod = *reinterpret_cast<const int*>(hw); lod < *reinterpret_cast<const int*>(hw + 4) && lod < 8; ++lod) {
-      const uint32_t n = getMeshes(s_studio, hdr, hw, skin, lod, 1, e, 64);
+      // The 6th: which materials' meshes, by the pass they are drawn in. 1 is the solid ones, the other bits the see-through.
+      const uint32_t n = getMeshes(s_studio, hdr, hw, skin, lod, 0xFFFF, e, 64);
       out.meshes.insert(out.meshes.end(), e, e + std::min(n, 64u));
       out.lods.resize(out.meshes.size(), lod);
     }
@@ -21109,7 +21471,18 @@ namespace dxvk {
   struct NativeMaterial;
   struct DrawWorkItem;
   struct NativeFeed {
-    struct Prop { Matrix4 m; Vector3 pos; float fade; int model; uint8_t skin; };
+    struct Prop { Matrix4 m; Vector3 pos; float fade; int model; uint8_t skin; int ship; };   // with a ship, m and pos are on it
+    // A moving part of the level that props ride on: 5,725 of sp_s2s's 6,551 do. The engine draws them at its place times theirs.
+    struct Ship {
+      int number = 0;                    // of its model, "*N"
+      std::vector<int> props;
+      std::array<float, 12> at {}, last {};   // its place, by rows; and when the scene last got its props
+      uint32_t seen = 0u;                // the last pass that drew it or one of its props
+      bool here = false;                 // its props were in the scene after the last pass
+      static Matrix4 matrix(const std::array<float, 12>& m) {
+        return Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f), Vector4(m[2], m[6], m[10], 0.0f), Vector4(m[3], m[7], m[11], 1.0f));
+      }
+    };
     struct Part { int model; int lod; int id; };
     // One (mesh, skin) of the level, made from the engine's own mesh and material. The scene gets it once and holds it
     // (SceneManager::holdResident). It is only worked on again when its places or its material change.
@@ -21121,6 +21494,8 @@ namespace dxvk {
       uint64_t vb = 0ull, ib = 0ull;     // the engine's buffers
       int model = -1;                    // of a prop's mesh
       uint8_t skin = 0u;
+      int ship = -1;                     // whose props these are, -1: they stand still
+      std::shared_ptr<const std::vector<Matrix4>> before;   // of a ship's: where they were last, in the order of `where`
       bool tried = false, usable = false;
       bool enrolled = false;             // in byKey and looks
       bool relist = false;               // a prop of it came or went in this frame
@@ -21146,12 +21521,20 @@ namespace dxvk {
     std::unordered_map<const void*, Part> parts;             // engine vertex buffer -> which mesh this is
     std::unordered_map<const DxvkBuffer*, Part> partsRt;     // the same, by the buffer a queued draw carries
     std::unordered_map<uint64_t, std::vector<int>> grid;
+    mutable std::vector<Ship> ships;                         // a draw found by find() also says where its ship is
+    std::vector<std::vector<int>> shipsOf;                   // per model: the ships that have it
     // The device's frame number moves on another thread, between a frame's draws and its flush. This one does not.
     uint32_t pass = 1u;                                      // moved on by nativePropsSubmit only
     std::vector<uint8_t> shown;                              // per prop: 1 while it is in the scene
-    std::map<std::pair<int, uint8_t>, bool> whole;           // by (model, skin): every mesh of its best detail level has a usable record
+    // By (model, skin), of its best detail level: 2 every mesh has a usable record, 1 every solid one has, so the see-through
+    // ones keep their draws, 0 all of it does.
+    std::map<std::pair<int, uint8_t>, uint8_t> whole;
+    bool inScene(int prop, bool seeThrough) const {
+      const auto w = prop >= 0 ? whole.find({ props[size_t(prop)].model, props[size_t(prop)].skin }) : whole.end();
+      return w != whole.end() && w->second > (seeThrough ? 1u : 0u);
+    }
     std::unordered_map<int, uint32_t> changes;               // props whose `shown` changed since the last log line
-    std::map<std::pair<int, uint8_t>, Record> records;       // by (mesh, skin)
+    std::map<std::tuple<int, uint8_t, int>, Record> records; // by (mesh, skin, ship)
     // Of these records and those of the level's surfaces:
     bool fresh = true;                                       // a new level: the scene must let go of the old one first
     std::vector<Record*> work;                               // what the scene does not hold yet
@@ -21181,14 +21564,17 @@ namespace dxvk {
       int n = 0;
       const NativeStaticProp* s = nativeStaticProps(n);
       float e[6] = {};
-      if (s != nullptr) {
-        std::memcpy(e, s[0].origin, 12);
-        std::memcpy(e + 3, s[n - 1].origin, 12);
+      if (s != nullptr) {   // not `origin`: that moves with a ship
+        for (int k = 0; k < 3; ++k) {
+          e[k] = s[0].objectToWorld[k * 4 + 3];
+          e[k + 3] = s[n - 1].objectToWorld[k * 4 + 3];
+        }
       }
       if (s == src && n == count && std::memcmp(e, ends, sizeof(e)) == 0)
         return;
       src = s; count = n; std::memcpy(ends, e, sizeof(e));   // new level
       props.clear(); byModel.clear(); whole.clear(); partsOf.clear(); skinsOf.clear(); parts.clear(); partsRt.clear(); grid.clear();
+      ships.clear(); shipsOf.clear();
       work.clear(); byKey.clear(); looks.clear(); records.clear(); shown.clear(); changes.clear();
       fresh = true;
       std::unordered_map<const void*, int> index;
@@ -21199,6 +21585,7 @@ namespace dxvk {
         if (ins.second) {
           byModel.emplace_back();
           partsOf.emplace_back();
+          shipsOf.emplace_back();
           const NativeModelMeshes mm = nativeModelMeshes(p.model);
           skinsOf.push_back(mm.skins);
           for (size_t k = 0; k < mm.meshes.size(); ++k) {
@@ -21211,10 +21598,24 @@ namespace dxvk {
           }
         }
         const float* m = p.objectToWorld;
+        int ship = -1;
+        if (p.mover != nullptr) {
+          uint16_t number = 0u;
+          std::memcpy(&number, p.mover + 48, sizeof(number));
+          const auto known = std::find_if(ships.begin(), ships.end(), [&](const Ship& s) { return s.number == int(number); });
+          ship = int(known - ships.begin());
+          if (known == ships.end()) {
+            ships.emplace_back();
+            ships.back().number = number;
+          }
+          ships[size_t(ship)].props.push_back(i);
+          std::vector<int>& of = shipsOf[size_t(ins.first->second)];
+          if (std::find(of.begin(), of.end(), ship) == of.end()) of.push_back(ship);
+        }
         byModel[size_t(ins.first->second)].push_back(i);
         props.push_back(Prop { Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f),
                                        Vector4(m[2], m[6], m[10], 0.0f), Vector4(m[3], m[7], m[11], 1.0f)),
-                               Vector3(m[3], m[7], m[11]), p.fadeDist, ins.first->second, p.skin });
+                               Vector3(m[3], m[7], m[11]), p.fadeDist, ins.first->second, p.skin, ship });
         grid[key(int(std::floor(m[3])), int(std::floor(m[7])), int(std::floor(m[11])))].push_back(i);
       }
     }
@@ -21230,16 +21631,49 @@ namespace dxvk {
         return last;
       const int i = search(model, t);
       last = i >= 0 ? i : last;
-      return i;
+      return i >= 0 ? i : findOnShip(model, t);
     }
 
-    static bool isAt(const Prop& p, int model, const Matrix4& t) {
-      constexpr float e = 0.01f;
-      return p.model == model && std::abs(p.pos.x - t[3][0]) < e && std::abs(p.pos.y - t[3][1]) < e && std::abs(p.pos.z - t[3][2]) < e;
+    // The engine draws a ship's props a few frames after it placed the ship, so they stand by one of its last places. The one
+    // that fits is where this frame has the ship.
+    int findOnShip(int model, const Matrix4& t) const {
+      if (size_t(model) >= shipsOf.size() || shipsOf[size_t(model)].empty())
+        return -1;
+      const auto on = [&](Ship& s, const std::array<float, 12>& m) {
+        const Vector3 d(t[3][0] - m[3], t[3][1] - m[7], t[3][2] - m[11]);
+        Matrix4 local;
+        for (int c = 0; c < 3; ++c)
+          local[3][c] = d.x * m[size_t(c)] + d.y * m[size_t(c) + 4u] + d.z * m[size_t(c) + 8u];
+        const int i = search(model, local, int(&s - ships.data()), 0.05f);
+        if (i < 0) return -1;
+        s.at = m;
+        s.seen = pass;
+        return i;
+      };
+      for (const int k : shipsOf[size_t(model)]) {
+        Ship& s = ships[size_t(k)];
+        if (s.seen != pass) continue;
+        if (const int i = on(s, s.at); i >= 0) return i;
+      }
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      for (const int k : shipsOf[size_t(model)]) {
+        Ship& s = ships[size_t(k)];
+        for (const auto& note : notes.parts) {
+          const NativePartNote& p = note.second;
+          if (p.number != s.number) continue;
+          for (uint32_t back = 0; back < std::min<uint32_t>(p.n, uint32_t(p.at.size())); ++back)
+            if (const int i = on(s, p.at[(p.n - 1u - back) % p.at.size()]); i >= 0) return i;
+        }
+      }
+      return -1;
     }
 
-    int search(int model, const Matrix4& t) const {
-      constexpr float e = 0.01f;
+    static bool isAt(const Prop& p, int model, const Matrix4& t, int ship = -1, float e = 0.01f) {
+      return p.model == model && p.ship == ship && std::abs(p.pos.x - t[3][0]) < e && std::abs(p.pos.y - t[3][1]) < e && std::abs(p.pos.z - t[3][2]) < e;
+    }
+
+    int search(int model, const Matrix4& t, int ship = -1, float e = 0.01f) const {
       const int x0 = int(std::floor(t[3][0] - e)), x1 = int(std::floor(t[3][0] + e));
       const int y0 = int(std::floor(t[3][1] - e)), y1 = int(std::floor(t[3][1] + e));
       const int z0 = int(std::floor(t[3][2] - e)), z1 = int(std::floor(t[3][2] + e));
@@ -21247,7 +21681,7 @@ namespace dxvk {
         const auto it = grid.find(key(x, y, z));
         if (it == grid.end()) continue;
         for (int i : it->second)
-          if (isAt(props[size_t(i)], model, t))
+          if (isAt(props[size_t(i)], model, t, ship, e))
             return i;
       }
       return -1;
@@ -21332,12 +21766,10 @@ namespace dxvk {
     float origin[3];
     if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || isSkyCamera(origin))
       return false;
-    for (const Matrix4& t : tforms) {
-      const int i = nf.find(part.model, t);
-      const auto whole = i >= 0 ? nf.whole.find({ part.model, nf.props[size_t(i)].skin }) : nf.whole.end();
-      if (whole == nf.whole.end() || !whole->second)
+    const bool seeThrough = st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable;
+    for (const Matrix4& t : tforms)
+      if (!nf.inScene(nf.find(part.model, t), seeThrough))
         return false;
-    }
     return true;
   }
 
@@ -21349,19 +21781,21 @@ namespace dxvk {
     const uint32_t* state = nullptr;             // +80, blend of 4 targets, write mask, depth and raster flags
     const char* shaderName = "";                 // +144 -> +8
     ID3D11PixelShader* const* pixelShaders = nullptr;   // +144 -> +80 -> +16, 16 variants, every other pointer
-    ID3D11VertexShader* const* vertexShaders = nullptr; // +144 -> +72 -> +16, the same way
+    ID3D11VertexShader* const* vertexShaders = nullptr; // +144 -> +72 -> +16, the same way, 32 variants
     ID3D11Buffer* constants = nullptr;           // +216
     std::vector<ID3D11ShaderResourceView* const*> textures;   // +152, each texture's view at +288: streaming replaces it
     bool world = false;                          // drawn as part of the level, not as a model
+    bool sky = false;                            // worn in the 3D sky, whose fades are measured in its own small units
     bool adds() const { return state[0] == 0xF0138086u; }                 // ONE + ONE
     bool blended() const { return state[0] == 0xF0138286u || adds(); }    // the first: ONE + INV_SRC_ALPHA
+    std::array<float, 4> colour { 1.0f, 1.0f, 1.0f, 1.0f };   // not the material's: the game's own for the one model that wears it
     int pixelDrawn = -1, vertexDrawn = -1;       // the variants a model drawn by itself uses, as its draw has them
     int pixelVariant() const { return pixelDrawn >= 0 ? pixelDrawn : world ? 0 : pixelShaders[2 * 2] != nullptr ? 2 : 10; }
     // Which of its variants these are. False: neither the colour pass nor any other of this material.
     bool setDrawn(const ID3D11PixelShader* ps, const ID3D11VertexShader* vs) {
       pixelDrawn = vertexDrawn = -1;
       for (int i = 0; i < 16; ++i) if (pixelShaders[2 * i] == ps) { pixelDrawn = i; break; }
-      for (int i = 0; i < 32; ++i) if (vertexShaders[i] == vs) { vertexDrawn = i; break; }
+      for (int i = 0; i < 64; ++i) if (vertexShaders[i] == vs) { vertexDrawn = i; break; }
       return pixelDrawn >= 0 && vertexDrawn >= 0;
     }
   };
@@ -21377,7 +21811,7 @@ namespace dxvk {
     const intptr_t count = (at(m, 160) - at(m, 152)) / 8;
     if (count <= 0 || count > 32 || !EngineSymbols::readable(list, size_t(count) * 8u) || !EngineSymbols::readable(shaders, 88)
         || !EngineSymbols::readable(at(shaders, 80), 24) || !EngineSymbols::readable(at(at(shaders, 80), 16), 256)
-        || !EngineSymbols::readable(at(shaders, 72), 24) || !EngineSymbols::readable(at(at(shaders, 72), 16), 256)) return nullptr;
+        || !EngineSymbols::readable(at(shaders, 72), 24) || !EngineSymbols::readable(at(at(shaders, 72), 16), 512)) return nullptr;
     for (intptr_t i = 0; i < count; ++i) {
       if (list[i] != nullptr && !EngineSymbols::readable(list[i], 304)) return nullptr;
       out.textures.push_back(list[i] != nullptr ? reinterpret_cast<ID3D11ShaderResourceView* const*>(list[i] + 288) : nullptr);
@@ -21392,13 +21826,126 @@ namespace dxvk {
     return result;
   }
 
+  // The old kind of material (a .vmt with the shader UnlitTwoTexture) has no such object: the highlight of a robot's weak
+  // points (models/titans/titan_ar_marker) and the third layer of an energy shield. What it is made of is taken from what
+  // is bound at its draw. Read out of PS 68297464 and e270a2ff (blended ONE + ONE):
+  //   x = (1 - |N.V|)^2, fresnel_i = bias_i + scale_i * x * lerp(1, x, sharpness_i)
+  //   layer_i = texture_i * c_layerColor_i * fresnel_i       the second is read at the place on the screen
+  //   sum = (layer_1.rgb * layer_1.a + layer_2.rgb * layer_2.a) * colour.rgb * 2 * colour.a
+  //   light = sum * max(sum), and at most 5
+  // and the shield's adds colour.rgb * colour.a * c_edgeConstants.rgb * .w * (1 - saturate(gap / reach))^power, where gap
+  // is how far behind the shield the next solid thing is.
+  struct TwoTextureLook {
+    struct Values {
+      float layer1[4], layer2[4];
+      float bias1, scale1, sharp1, bias2, scale2, sharp2;
+      float moveX[2], moveY[2], move[2];
+      float edge[4], reach, power;
+    };
+    Values v {};
+    Com<ID3D11PixelShader> ps;
+    Com<ID3D11VertexShader> vs;
+    Com<ID3D11ShaderResourceView> views[2];
+    ID3D11PixelShader* pixelShaders[32] = {};     // laid out as the engine's own lists are
+    ID3D11VertexShader* vertexShaders[64] = {};
+    ID3D11ShaderResourceView* textures[2] = {};
+    uint32_t slots[2] = {};
+    uint32_t state[6] = {};
+  };
+  struct NativeTwoTexture : NativeMaterial { const TwoTextureLook* bound = nullptr; };
+  using TwoTextureLooks = std::map<std::tuple<const void*, const void*, const void*>, TwoTextureLook>;   // material, shaders. Under nativeModelCalls().mu
+  static TwoTextureLooks& twoTextureLooks() {
+    static livestate::LiveStaticBlock<TwoTextureLooks> s_looks;
+    return s_looks.get();
+  }
+  static constexpr char kTwoTextureName[] = "UnlitTwoTexture";
+  static const TwoTextureLook* twoTextureOf(const NativeMaterial& m) {
+    return m.shaderName == kTwoTextureName ? static_cast<const NativeTwoTexture&>(m).bound : nullptr;
+  }
+  static void twoTextureNote(const D3D11ContextState& st, const void* material) {
+    const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    const auto read = [&](const char* field, float* to, size_t count, size_t after = 0u) {
+      const auto loc = psc->FindCBField("CBufUnlitTwoTexture", field);
+      if (!loc || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const auto& cb = st.ps.constantBuffers[loc->slot];
+      size_t size = 0;
+      const uint8_t* bytes = cb.buffer != nullptr ? stagedCbBytes(cb.buffer.ptr(), size) : nullptr;
+      if (bytes == nullptr && cb.buffer != nullptr) {
+        bytes = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
+        size = cb.buffer->Desc()->ByteWidth;
+      }
+      const size_t at = size_t(cb.constantOffset) * 16 + loc->offset + after;
+      if (bytes == nullptr || at + count * sizeof(float) > size) return false;
+      std::memcpy(to, bytes + at, count * sizeof(float));
+      return std::all_of(to, to + count, [](float f) { return std::isfinite(f); });
+    };
+    TwoTextureLook::Values v {};
+    if (!read("c_layerColor1", v.layer1, 4) || !read("c_layerColor2", v.layer2, 4)
+        || !read("c_fresnelBias1", &v.bias1, 1) || !read("c_fresnelScale1", &v.scale1, 1) || !read("c_fresnelCurveSharpness1", &v.sharp1, 1)
+        || !read("c_fresnelBias2", &v.bias2, 1) || !read("c_fresnelScale2", &v.scale2, 1) || !read("c_fresnelCurveSharpness2", &v.sharp2, 1)
+        || !read("c_base2TexCoordTransformRotateX", v.moveX, 2) || !read("c_base2TexCoordTransformRotateY", v.moveY, 2)
+        || !read("c_base2TexCoordTransformTranslate", v.move, 2))
+      return;
+    // Only the shield's shader looks at the depth behind it. The reach (a quarter of it) and the power come two rows after the edge's colour.
+    if (psc->FindResourceSlot("DepthTexture") != UINT32_MAX && read("c_edgeConstants", v.edge, 4) && read("c_edgeConstants", &v.reach, 2, 32u) && v.reach > 0.0f)
+      v.reach *= 4.0f;
+    else
+      v.edge[3] = v.reach = v.power = 0.0f;
+    const uint32_t slots[2] = { psc->FindResourceSlot("BaseTexture"), psc->FindResourceSlot("BaseTexture2") };
+    if (slots[0] >= 8u || slots[1] >= 8u || st.om.cbState == nullptr)
+      return;
+    const auto& blend = st.om.cbState->Desc()->RenderTarget[0];
+    if (!blend.BlendEnable || blend.SrcBlend != D3D11_BLEND_ONE || blend.DestBlend != D3D11_BLEND_ONE)
+      return;
+    auto* const ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
+    auto* const vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
+    TwoTextureLook& look = twoTextureLooks()[{ material, ps, vs }];
+    if (look.ps == nullptr)
+      Logger::warn(str::format("[TwoTexture] ps=", psc->GetShader()->getShaderKeyStr(), " edge=", v.edge[0], ",", v.edge[1], ",", v.edge[2], ",", v.edge[3],
+        " reach=", v.reach, " power=", v.power));
+    look.v = v;
+    look.ps = ps;
+    look.vs = vs;
+    look.pixelShaders[0] = ps;
+    look.vertexShaders[0] = vs;
+    look.state[0] = 0xF0138086u;
+    look.state[5] = st.rs.state != nullptr && st.rs.state->Desc()->CullMode == D3D11_CULL_BACK ? 0x00040000u : 0u;
+    for (int i = 0; i < 2; ++i) {
+      look.slots[i] = slots[i];
+      look.views[i] = static_cast<ID3D11ShaderResourceView*>(st.ps.shaderResources.views[slots[i]].ptr());
+      look.textures[i] = look.views[i].ptr();
+    }
+  }
+  static std::shared_ptr<NativeMaterial> twoTextureMaterial(const void* material, const void* ps, const void* vs) {
+    TwoTextureLooks& looks = twoTextureLooks();
+    const auto found = looks.find({ material, ps, vs });
+    if (found == looks.end() || found->second.textures[0] == nullptr || found->second.textures[1] == nullptr) return nullptr;
+    const TwoTextureLook& look = found->second;
+    const auto m = std::make_shared<NativeTwoTexture>();
+    m->bound = &look;
+    m->name = m->shaderName = kTwoTextureName;
+    m->state = look.state;
+    m->pixelShaders = look.pixelShaders;
+    m->vertexShaders = look.vertexShaders;
+    m->textures.resize(std::max(look.slots[0], look.slots[1]) + 1u, nullptr);
+    for (int i = 0; i < 2; ++i) m->textures[look.slots[i]] = &look.textures[i];
+    return m;
+  }
+
   // The material a mesh is drawn with, null if the mesh or the material cannot come from the engine. With shaders: of a
   // model drawn by itself, whose shaders must be this material's. Other ones are laid over it (a cloak, fire): that draw stays.
   static std::shared_ptr<NativeMaterial> nativeMeshMaterial(const NativeMeshEntry& e, const ID3D11PixelShader* ps, const ID3D11VertexShader* vs) {
-    if (e.mesh == nullptr || e.mesh->ib == nullptr || !e.mesh->known()) return nullptr;
+    if (e.mesh == nullptr || e.mesh->ib == nullptr || !(e.mesh->known() || e.mesh->bare())) return nullptr;
     std::shared_ptr<NativeMaterial> m = nativeMaterial(e.material);
     if (m != nullptr && m->colourPass != nullptr) m = nativeMaterial(m->colourPass);
-    return m != nullptr && (ps == nullptr || m->setDrawn(ps, vs)) ? m : nullptr;
+    if (m == nullptr && ps != nullptr) m = twoTextureMaterial(e.material, ps, vs);
+    // Of the listed props only the see-through ones may lack normals: a solid one is the sky's dome (nativeSkyPropNote).
+    if (m == nullptr || (ps == nullptr && !e.mesh->known() && !m->blended())) return nullptr;
+    return ps == nullptr || m->setDrawn(ps, vs) ? m : nullptr;
+  }
+  static bool nativeMeshSeeThrough(const NativeMeshEntry& e) {
+    const std::shared_ptr<NativeMaterial> m = nativeMaterial(e.material);
+    return m != nullptr && m->colourPass == nullptr && m->state[0] != 0xF0138004u;
   }
 
   // The engine's mesh and material for one part of a prop, in one skin.
@@ -21418,6 +21965,13 @@ namespace dxvk {
   static uint64_t nativeMaterialLook(const NativeMaterial& m) {
     const auto* const constants = static_cast<const D3D11Buffer*>(m.constants);
     uint64_t h = constants != nullptr ? constants->GetMapGeneration() + 1u : 1ull;
+    if (m.colour != std::array<float, 4>{ 1.0f, 1.0f, 1.0f, 1.0f })
+      h = XXH64(m.colour.data(), sizeof(m.colour), h);
+    if (const TwoTextureLook* const two = twoTextureOf(m)) {
+      TwoTextureLook::Values v = two->v;
+      if (m.colour[3] <= 0.0f) v.move[0] = v.move[1] = 0.0f;   // it moves all the time, seen or not
+      h = XXH64(&v, sizeof(v), h);
+    }
     for (const auto* view : m.textures) {
       const void* const v = view != nullptr ? *view : nullptr;
       h = XXH64(&v, sizeof(v), h);
@@ -21483,6 +22037,12 @@ namespace dxvk {
     }
   }
 
+  // True: the scene gets it from the feed, so the draw adds nothing.
+  // Of models handed over in a group a draw may have some: `places` says where its copies are, and `part` which listed prop
+  // has these vertices, if any.
+  // `bones`: those places are of animated copies, each its first bone's.
+  static bool nativeModelNote(const D3D11ContextState& st, const std::vector<Matrix4>* places = nullptr, const NativeFeed::Part* part = nullptr, bool bones = false);
+
   static void nativePropsFeed(std::vector<Matrix4>& tforms, std::vector<Matrix4>& prev, uint32_t frame,
                               const D3D11ContextState& st) {
     if (tforms.empty() || st.ps.shader == nullptr)
@@ -21491,10 +22051,14 @@ namespace dxvk {
     std::lock_guard<std::mutex> lk(nf.mu);
     nf.begin(frame);
     const auto part = nf.parts.find(static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr()));
-    // The engine also draws prop models as moving objects, in their own draws:
-    // those are not in the list and are left alone.
-    if (part == nf.parts.end() || nf.find(part->second.model, tforms[0]) < 0)
+    // The engine also draws prop models as moving objects, in their own draws: those are not in the list.
+    if (part == nf.parts.end() || nf.find(part->second.model, tforms[0]) < 0) {
+      if (nativeModelNote(st, &tforms, part != nf.parts.end() ? &part->second : nullptr)) {
+        nativeNoteView(nf, st);
+        tforms.clear(); prev.clear();
+      }
       return;
+    }
     // Depth only: nothing to place.
     if (st.om.renderTargetViews[0] == nullptr) {
       ++nf.nNoRt;
@@ -21514,7 +22078,7 @@ namespace dxvk {
     }
     if (!NativePropOptions::nativeStaticProps())
       return;
-    if (nativePropsSkipDraw(nf, part->second, tforms, st)) {
+    if (nativePropsSkipDraw(nf, part->second, tforms, st) || nativeModelNote(st, &tforms, &part->second)) {
       ++nf.nSkipped;
       tforms.clear(); prev.clear();
       return;
@@ -21522,7 +22086,7 @@ namespace dxvk {
     // The engine's exact placement, without the draw's camera rounding.
     for (size_t k = 0; k < tforms.size(); ++k) {
       const int i = nf.find(part->second.model, tforms[k]);
-      if (i < 0) continue;
+      if (i < 0 || nf.props[size_t(i)].ship >= 0) continue;
       tforms[k] = nf.props[size_t(i)].m;
       if (prev.size() == tforms.size()) prev[k] = tforms[k];   // static: last frame's place is this frame's
     }
@@ -21554,8 +22118,9 @@ namespace dxvk {
     const NativeWorldMesh* meshes = nullptr;
     const uint16_t* indices = nullptr;
     const NativeWorldSort* sorts = nullptr;
-    NativeWorldVertices vertices;               // of type 2, all but a few black surfaces and the sheets
+    NativeWorldVertices vertices;               // of type 2, all but the next two
     NativeWorldVertices sheets;                 // of type 3: fog, light shafts, painted-on shade
+    NativeWorldVertices unlit;                  // of type 1: plain black surfaces, hologram maps
     uint32_t drawnCount = 0u;                   // the solid ones, then decals, then see-through ones
     uint32_t allCount = 0u;                     // with a few special groups
   };
@@ -21574,19 +22139,36 @@ namespace dxvk {
     n.sorts = reinterpret_cast<const NativeWorldSort*>(pointer(168));
     return n.drawnCount != 0u && n.allCount >= n.drawnCount && n.allCount <= 0xFFFFFu
       && engineRead(reinterpret_cast<const NativeWorldVertices*>(buffers) + 2, &n.vertices, sizeof(n.vertices)) && n.vertices.buffer != nullptr
-      && engineRead(reinterpret_cast<const NativeWorldVertices*>(buffers) + 3, &n.sheets, sizeof(n.sheets));
+      && engineRead(reinterpret_cast<const NativeWorldVertices*>(buffers) + 3, &n.sheets, sizeof(n.sheets))
+      && engineRead(reinterpret_cast<const NativeWorldVertices*>(buffers), &n.unlit, sizeof(n.unlit));
   }
+
+  // One moving part of the level: its surfaces, one record per material, made when the engine first draws it.
+  struct NativeWorldPart {
+    const uint8_t* model = nullptr;
+    uint64_t entity = 0ull;
+    uint32_t first = 0u, count = 0u;            // surfaces
+    std::deque<NativeFeed::Record> records;
+    std::array<float, 12> at {}, last {};       // where it is, and was when the scene last got it
+    bool seen = false;                          // drawn in this frame
+  };
 
   // The world's solid surfaces, one record per material and cell of the level. Made once per level.
   struct NativeWorldFeed {
+    std::deque<NativeWorldPart> parts;
+    std::vector<uint16_t> partOf;               // by vertex: 1 + the first of `parts` that has it, 0 if none does
+    std::vector<NativeWorldPart*> partsSeen;    // this frame's
+    uint32_t partSkipped = 0u, partLost = 0u;   // draws of parts: not needed; of a place the engine did not give
     const void* meshes = nullptr;               // the engine's table these were made from
     Com<ID3D11Buffer> vertices;                 // the engine's vertex buffer its draws bind. Held: its address says which level this is
-    Com<ID3D11Buffer> sheets;                   // the same for the sheets
+    Com<ID3D11Buffer> sheets, unlit;            // the same for these
     std::deque<NativeFeed::Record> records;
     std::vector<Com<ID3D11Buffer>> buffers;    // the records' own: the engine's indices come in the order it draws them
     std::unordered_map<const void*, NativeFeed::Record*> byConstants;   // a material's constant buffer -> one of its records
     std::set<std::pair<const void*, uint32_t>> draws;   // what a draw of these binds: constants, and the offset into the vertices
-    uint32_t skipped = 0u;
+    std::vector<bool> inScene;                  // by vertex: the ordinary ones, the sheets', the unlit
+    uint32_t sheetsFrom = 0u, unlitFrom = 0u;   // where in it those start
+    uint32_t skipped = 0u, unread = 0u;
     float gameTime = 0.0f;
   };
   static NativeWorldFeed& nativeWorldFeed() {
@@ -21594,12 +22176,117 @@ namespace dxvk {
     return s_feed.get();
   }
 
+  // The first vertex a draw uses, UINT32_MAX if its indices cannot be read.
+  static uint32_t drawsFirstVertex(const D3D11ContextState& st, UINT startIndex, INT baseVertex) {
+    const auto& ib = st.ia.indexBuffer;
+    const auto& vb = st.ia.vertexBuffers[0];
+    if (ib.buffer == nullptr || vb.stride == 0u)
+      return UINT32_MAX;
+    const size_t size = ib.format == DXGI_FORMAT_R32_UINT ? 4 : 2, at = ib.offset + size_t(startIndex) * size;
+    // What the game wrote this frame, or the copy kept of a buffer that never changes.
+    const auto* data = reinterpret_cast<const uint8_t*>(ib.buffer->GetMappedSlice().mapPtr);
+    if (data == nullptr && ib.buffer->GetImmutableData().size() >= ib.buffer->Desc()->ByteWidth)
+      data = ib.buffer->GetImmutableData().data();
+    if (data == nullptr || at + size > ib.buffer->Desc()->ByteWidth)
+      return UINT32_MAX;
+    uint32_t index = 0u;
+    std::memcpy(&index, data + at, size);
+    return index + uint32_t(baseVertex) + vb.offset / vb.stride;
+  }
+
+  // The engine's ModelInstance of a draw of one object: its place (rows, relative to the camera), the last one, its colour;
+  // and where that is in the world.
+  static bool drawsInstance(const D3D11ContextState& st, float (&instance)[28], Vector3& where, UINT startInstance) {
+    const D3D11CommonShader* const vsc = st.vs.shader->GetCommonShader();
+    const uint8_t* bytes = nullptr;
+    size_t size = 0, offset = 0;
+    if (const auto at = vsc->FindCBField("CBufModelInstance", "c_modelInst")) {
+      if (at->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+        return false;
+      const auto& cb = st.vs.constantBuffers[at->slot];
+      bytes = cb.buffer != nullptr ? stagedCbBytes(cb.buffer.ptr(), size) : nullptr;
+      if (bytes == nullptr && cb.buffer != nullptr) {
+        bytes = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
+        size = cb.buffer->Desc()->ByteWidth;
+      }
+      offset = size_t(cb.constantOffset) * 16 + at->offset;
+    } else {
+      // Made for groups: the first of COLOR1's numbers, one set per copy, says which entry of a list of 208 bytes each.
+      const uint32_t slot = vsc->FindResourceSlot("g_modelInst");
+      const D3D11InputLayout* const layout = st.ia.inputLayout.ptr();
+      if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || layout == nullptr)
+        return false;
+      const auto* const view = static_cast<const D3D11ShaderResourceView*>(static_cast<ID3D11ShaderResourceView*>(st.vs.shaderResources.views[slot].ptr()));
+      if (view == nullptr || view->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return false;
+      auto* const list = static_cast<D3D11Buffer*>(view->GetViewInfo().pResource);
+      for (const D3D11RtxSemantic& s : layout->GetRtxSemantics()) {
+        if (!s.perInstance || s.index != 1u || std::strcmp(s.name, "COLOR") != 0 || s.format != VK_FORMAT_R16G16B16A16_UINT)
+          continue;
+        const auto& numbers = st.ia.vertexBuffers[s.inputSlot];
+        if (numbers.buffer == nullptr)
+          return false;
+        const std::vector<uint8_t>& kept = numbers.buffer->GetImmutableData();
+        const auto* const from = kept.empty() ? reinterpret_cast<const uint8_t*>(numbers.buffer->GetMappedSlice().mapPtr) : kept.data();
+        const size_t at = size_t(numbers.offset) + size_t(startInstance) * numbers.stride + s.byteOffset;
+        if (from == nullptr || at + 2u > (kept.empty() ? size_t(numbers.buffer->Desc()->ByteWidth) : kept.size()))
+          return false;
+        uint16_t number;
+        std::memcpy(&number, from + at, sizeof(number));
+        bytes = reinterpret_cast<const uint8_t*>(list->GetMappedSlice().mapPtr);
+        size = list->Desc()->ByteWidth;
+        offset = (size_t(view->Desc().Buffer.FirstElement) + number) * 208u;
+        break;
+      }
+    }
+    float camera[3];
+    if (bytes == nullptr || offset + sizeof(instance) > size || !psPerCameraFloats(st, "c_cameraOrigin", camera, 3))
+      return false;
+    std::memcpy(instance, bytes + offset, sizeof(instance));
+    where = Vector3(instance[3] + camera[0], instance[7] + camera[1], instance[11] + camera[2]);
+    return true;
+  }
+
+  // True: this draw is of a moving part, at a place the engine gave for it, so the scene gets it from there.
+  static bool nativePartNote(NativeWorldFeed& wf, const D3D11ContextState& st, uint32_t of) {
+    float instance[28];
+    Vector3 where;
+    if (!drawsInstance(st, instance, where))
+      return false;
+    for (int i = 24; i < 28; ++i)   // a colour of its own, which only the draw has
+      if (std::abs(instance[i] - 1.0f) > 1.0f / 512.0f) return false;
+    NativePartNotes& notes = nativePartNotes();
+    std::lock_guard<std::mutex> lk(notes.mu);
+    for (NativeWorldPart& part : wf.parts) {
+      if (part.first != wf.parts[of].first) continue;
+      const auto note = notes.parts.find({ part.model, part.entity });
+      if (note == notes.parts.end()) continue;
+      const NativePartNote& p = note->second;
+      for (uint32_t k = 0; k < std::min<uint32_t>(p.n, uint32_t(p.at.size())); ++k) {
+        const std::array<float, 12>& m = p.at[(p.n - 1u - k) % p.at.size()];
+        bool same = lengthSqr(Vector3(m[3], m[7], m[11]) - where) < 0.05f * 0.05f;
+        for (int i = 0; i < 12 && same; ++i)
+          same = (i & 3) == 3 || std::abs(m[i] - instance[i]) < 0.001f;
+        if (!same) continue;
+        part.at = m;
+        if (!std::exchange(part.seen, true)) wf.partsSeen.push_back(&part);
+        psPerCameraFloats(st, "c_gameTime", &wf.gameTime, 1);
+        ++wf.partSkipped;
+        return true;
+      }
+    }
+    ++wf.partLost;
+    return false;
+  }
+
   // True: this draw is of level surfaces that are in the scene already.
-  static bool nativeWorldSkipDraw(const D3D11ContextState& st) {
+  // Its first vertex says so for certain: no two of a level's meshes share one (map files of all 37 levels, 2026-12-27). Material
+  // and offset do not: doors, lifts and whole ships, and the special groups such as light blockers, may have those of the world.
+  static bool nativeWorldSkipDraw(const D3D11ContextState& st, UINT startIndex, INT baseVertex) {
     NativeWorldFeed& wf = nativeWorldFeed();
     const auto& vb = st.ia.vertexBuffers[0];
-    if (wf.vertices == nullptr
-        || (static_cast<ID3D11Buffer*>(vb.buffer.ptr()) != wf.vertices.ptr() && static_cast<ID3D11Buffer*>(vb.buffer.ptr()) != wf.sheets.ptr()))
+    auto* const from = static_cast<ID3D11Buffer*>(vb.buffer.ptr());
+    if (from == nullptr || wf.vertices == nullptr || (from != wf.vertices.ptr() && from != wf.sheets.ptr() && from != wf.unlit.ptr()))
       return false;
     const D3D11CbufferInfo* const info = st.ps.shader->GetCommonShader()->FindCBuffer("CBufUberStatic");
     if (info == nullptr || info->bindSlot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
@@ -21608,6 +22295,16 @@ namespace dxvk {
     if (wf.draws.count({ static_cast<ID3D11Buffer*>(st.ps.constantBuffers[info->bindSlot].buffer.ptr()), uint32_t(vb.offset) }) == 0u
         || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || isSkyCamera(origin))
       return false;
+    const uint32_t first = drawsFirstVertex(st, startIndex, baseVertex);
+    if (first == UINT32_MAX) {
+      ++wf.unread;
+      return false;
+    }
+    const size_t vertex = size_t(first) + (from == wf.sheets.ptr() ? wf.sheetsFrom : from == wf.unlit.ptr() ? wf.unlitFrom : 0u);
+    if (vertex >= wf.inScene.size())
+      return false;
+    if (!wf.inScene[vertex])
+      return wf.partOf[vertex] != 0u && nativePartNote(wf, st, wf.partOf[vertex] - 1u);
     psPerCameraFloats(st, "c_gameTime", &wf.gameTime, 1);   // water flows by it
     ++wf.skipped;
     return true;
@@ -21624,14 +22321,24 @@ namespace dxvk {
       ID3D11VertexShader* vs = nullptr;
       uint64_t owner = 0ull;
       bool tried = false, usable = false, made = false;
+      bool seeThrough = false;   // its material is,
+      bool linear = false;       // and gets its call's colour made linear
+      std::array<float, 4> tint { 1.0f, 1.0f, 1.0f, 1.0f };   // of a solid one: the colour its shader gets, for its glow
+      bool sky = false;       // stands in the 3D skybox,
+      bool painted = false;   // which the game does not light
       uint64_t pose = 0ull;   // hash of the last bones
       uint32_t call = 0u;     // the last one
       uint32_t unseen = 0u;   // frames since
+      Vector3 at, step;       // where it is, and how far it went since the last call
       float maxDepth = 1.0f;  // below 1: the gun or the cockpit,
       float camera[19] = {};  // seen by this camera
+      std::shared_ptr<const NativeModelCall> own;   // of a listed prop in the 3D skybox, which the engine draws without a call
     };
     std::map<std::tuple<uint64_t, uint32_t, const void*, uint32_t, const void*, const void*>, Object> objects;   // entity, its number, header, skin, vertices, shader
     std::vector<Object*> seen;   // this frame's
+    uint32_t effects = 0u;       // how many numbers were given to models without an entity
+    uint32_t groupSkipped = 0u, groupKept = 0u, groupLost = 0u;   // draws of groups: not needed; of a mesh that needs its draw; with a copy not found
+    std::string lostWhat;   // one such copy
   };
   static NativeMeshEntry nativeModelMesh(const NativeModelCall& c, const ID3D11Buffer* vb);
   static NativeModelFeed& nativeModelFeed() {
@@ -21639,20 +22346,165 @@ namespace dxvk {
     return s_feed.get();
   }
 
-  // True: the scene gets it from the feed, so the draw adds nothing.
-  static bool nativeModelNote(const D3D11ContextState& st) {
+  static bool drawsCockpitScreen(const D3D11CommonShader* psc);
+
+  // Which one this is of the models that have no entity: the one of the same mesh that was last seen nearest to where this
+  // one is, had it gone on as it went. A new number if none was near.
+  // ponytail: two that cross within a frame may swap; both look the same, so only their motion is wrong for that frame.
+  static uint32_t effectNumber(NativeModelFeed& mf, const NativeModelCall& c, const void* vb, const void* ps) {
+    const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
+    uint32_t best = 0u;
+    float nearest = 512.0f * 512.0f;
+    for (const auto& o : mf.objects) {
+      if (std::get<0>(o.first) != 0ull) break;   // those without an entity come first
+      if (std::get<2>(o.first) != c.header || std::get<3>(o.first) != c.skin || std::get<4>(o.first) != vb || std::get<5>(o.first) != ps) continue;
+      if (o.second.unseen == 0u) {   // this frame's
+        if (o.second.call == c.number) return std::get<1>(o.first);   // another draw of the same one
+        continue;
+      }
+      if (o.second.unseen > 2u) continue;
+      const float d = lengthSqr(o.second.at + o.second.step * float(o.second.unseen) - at);
+      if (d < nearest) {
+        nearest = d;
+        best = std::get<1>(o.first);
+      }
+    }
+    return best != 0u ? best : ++mf.effects;
+  }
+
+  // The colour of a call as the shaders of an energy shield get it: made linear by the engine, the opacity as it is.
+  static std::array<float, 4> linearColour(const std::array<float, 4>& c) {
+    return { std::pow(std::max(c[0], 0.0f), 2.2f), std::pow(std::max(c[1], 0.0f), 2.2f), std::pow(std::max(c[2], 0.0f), 2.2f), c[3] };
+  }
+
+  // True: this copy is drawn in the colour and opacity its call came with, or in that colour made linear. False too when it
+  // cannot be read.
+  static bool drawnInColour(const D3D11ContextState& st, UINT copy, bool group, const std::array<float, 4>& colour, bool& linear, std::array<float, 4>* actual = nullptr) {
+    linear = false;
+    float drawn[28];
+    Vector3 where;
+    if (!drawsInstance(st, drawn, where, copy)) {
+      const auto loc = st.ps.shader->GetCommonShader()->FindCBField("CBufModelInstance", "c_modelInst");
+      if (!loc)   // a single model whose shaders have no such colour looks the same in any
+        return !group && !st.vs.shader->GetCommonShader()->FindCBField("CBufModelInstance", "c_modelInst");
+      if (loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+        return false;
+      // With bones the vertex shader needs no instance, but the pixel shader has it.
+      const auto& cb = st.ps.constantBuffers[loc->slot];
+      size_t size = 0;
+      const uint8_t* bytes = cb.buffer != nullptr ? stagedCbBytes(cb.buffer.ptr(), size) : nullptr;
+      if (bytes == nullptr && cb.buffer != nullptr) {
+        bytes = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
+        size = cb.buffer->Desc()->ByteWidth;
+      }
+      const size_t offset = size_t(cb.constantOffset) * 16 + loc->offset;
+      if (bytes == nullptr || offset + sizeof(drawn) > size)
+        return false;
+      std::memcpy(drawn, bytes + offset, sizeof(drawn));
+    }
+    if (actual != nullptr)
+      std::copy_n(drawn + 24, 4, actual->begin());
+    const auto isDrawn = [&drawn](const std::array<float, 4>& c) {
+      for (int i = 0; i < 4; ++i)
+        if (!(std::abs(drawn[24 + i] - c[i]) < 1.0f / 512.0f))
+          return false;
+      return true;
+    };
+    if (isDrawn(colour))
+      return true;
+    return linear = isDrawn(linearColour(colour));
+  }
+
+  // The same for a see-through object, which keeps what it needs of the colour. One with two glowing textures goes by the draw
+  // alone: a script changes its opacity after the call, as for the weak points of a stalker, shown only while aimed at.
+  template<typename Object>
+  static bool takesColour(const D3D11ContextState& st, UINT copy, bool group, const std::array<float, 4>& colour, bool twoTexture, Object& o) {
+    if (!twoTexture)
+      return drawnInColour(st, copy, group, colour, o.linear);
+    o.tint = { 0.0f, 0.0f, 0.0f, -1.0f };
+    const bool same = drawnInColour(st, copy, group, colour, o.linear, &o.tint);
+    if (o.tint[3] >= 0.0f)
+      return true;
+    o.tint = colour;   // it has none, or it could not be read
+    return same;
+  }
+
+  // Whether what this shader draws in the 3D skybox is painted, not lit. Its draws tell: false until they did, they are needed.
+  static bool nativeSkyKind(const D3D11ContextState& st, bool& painted) {
+    if (g_engineSkyMainAnchorValid == 0u)
+      return false;
+    const auto& shader = st.vs.shader->GetCommonShader()->GetShader();
+    std::lock_guard<std::mutex> lock(g_subViewSkyboxByVsMu);
+    const auto told = shader != nullptr ? g_subViewSkyboxByVs.find(XXH64_hash_t(shader->getHash())) : g_subViewSkyboxByVs.end();
+    if (told == g_subViewSkyboxByVs.end())
+      return false;
+    painted = told->second;
+    return true;
+  }
+
+  // True: a listed prop of the 3D skybox, such as the dome, that the scene gets from the engine's list. nativePropsSubmit
+  // only places those of the world itself.
+  static bool nativeSkyPropNote(const D3D11ContextState& st, const NativeFeed& nf, const NativeFeed::Part& part, const Matrix4& place) {
+    const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    float origin[3];
+    bool painted = false;
+    if (psc == nullptr || !psc->HasColorOutput() || psc->WritesCoverageMask() || st.rs.viewports[0].MaxDepth < 0.99f
+        || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !isSkyCamera(origin) || !nativeSkyKind(st, painted))
+      return false;
+    const int i = nf.find(part.model, place);
+    if (i < 0 || nf.props[size_t(i)].ship >= 0)
+      return false;
+    const NativeFeed::Prop& p = nf.props[size_t(i)];
+    NativeModelFeed& mf = nativeModelFeed();
+    std::lock_guard<std::mutex> lk(nativeModelCalls().mu);
+    auto* const vb = static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr());
+    auto* const ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
+    NativeModelFeed::Object& o = mf.objects[{ 0ull, uint32_t(i), nullptr, uint32_t(p.skin), vb, ps }];
+    if (!std::exchange(o.tried, true)) {
+      o.ps = ps;
+      o.vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
+      o.mesh = nativePropMesh(nf, part, p.skin);
+      const auto material = nativeMeshMaterial(o.mesh, o.ps, o.vs);
+      o.seeThrough = material != nullptr && material->blended();
+      o.usable = material != nullptr;
+      const uint64_t owner[3] = { 0x534B59ull, uint64_t(i), p.skin };
+      o.owner = XXH64(owner, sizeof(owner), 0ull);
+      auto call = std::make_shared<NativeModelCall>();
+      for (int row = 0; row < 3; ++row)
+        for (int c = 0; c < 4; ++c) call->palette.push_back(p.m[size_t(c)][row]);
+      o.own = std::move(call);
+      Logger::warn(str::format("[NativeModel] prop of the 3D skybox: ", static_cast<const char*>(nf.src[i].model) + 4, o.usable ? "" : " keeps its draws"));
+    }
+    if (!o.usable)
+      return false;
+    o.pose = o.unseen > 1u ? 0ull : o.pose;
+    o.unseen = 0u;
+    o.sky = true;
+    o.painted = painted;
+    mf.seen.push_back(&o);
+    return true;
+  }
+
+  static bool nativeModelNote(const D3D11ContextState& st, const std::vector<Matrix4>* places, const NativeFeed::Part* part, bool bones) {
     const uint32_t call = joinprobe::currentStudioCall();
-    if (call == 0u || !NativePropOptions::nativeStaticProps() || nativeFeed().props.empty())   // without a level nothing is submitted
+    if (call == 0u || !NativePropOptions::nativeStaticProps() || nativeFeed().props.empty()   // without a level nothing is submitted
+        || st.vs.shader == nullptr || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr)
       return false;
     const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
-    if (psc == nullptr || !psc->HasColorOutput() || (psc->WritesCoverageMask() && !isDitherFadeShading(psc)))
+    if (psc == nullptr || !psc->HasColorOutput())
       return false;
-    // The game gives each see-through model a colour and an opacity of its own (a shield, a hologram, a cloak), and only the draw has them.
-    if (st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable)
+    // Covers samples by a mask, such as the one triangle of dev/empty_model. The scene hides what comes of it
+    // (sourcePsWritesCoverageMask), so there is nothing to put there.
+    if (psc->WritesCoverageMask() && !isDitherFadeShading(psc))
+      return true;
+    // A Titan's windscreen is drawn solid: the mask that makes it clear is the engine's, not its material's.
+    if (drawsCockpitScreen(psc))
       return false;
+    const bool seeThrough = st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable;
     NativeModelFeed& mf = nativeModelFeed();
     const float maxDepth = st.rs.viewports[0].MaxDepth;
     float camera[19] = {};   // the gun and the cockpit, in the front of the depth range, have cameras of their own
+    bool sky = false, painted = false;
     if (maxDepth < 0.99f) {
       const auto at = ownFovCamera(st.vs.shader.ptr(), maxDepth);
       if (!at)
@@ -21670,37 +22522,129 @@ namespace dxvk {
       std::memcpy(camera, bytes + offset, sizeof(camera));
     } else {
       float origin[3];
-      if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || isSkyCamera(origin))
+      if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3))
         return false;
+      sky = isSkyCamera(origin);
+      if (sky) {
+        if (!nativeSkyKind(st, painted))
+          return false;
+        part = nullptr;   // the listed props are those of the world itself
+      }
     }
     auto* const vb = static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr());
     auto* const ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
     auto* const vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
     NativeModelCalls& mc = nativeModelCalls();
     std::lock_guard<std::mutex> lk(mc.mu);
-    const NativeModelCall& c = mc.ring[call % mc.ring.size()];
-    if (c.number != call)
+    const NativeModelCall& first = mc.ring[call % mc.ring.size()];
+    if (first.number != call)
       return false;
-    NativeModelFeed::Object& o = mf.objects[{ c.entity, c.entityNumber, c.header, c.skin, vb, ps }];
-    if (!o.tried) {
-      o.tried = true;
-      o.ps = ps;
-      o.vs = vs;
-      o.mesh = nativeModelMesh(c, vb);
-      o.usable = nativeMeshMaterial(o.mesh, ps, vs) != nullptr;
-      const uint64_t owner[4] = { c.entity, c.entityNumber, reinterpret_cast<uint64_t>(c.header), c.skin };
-      o.owner = XXH64(owner, sizeof(owner), 0ull);
-      if (!o.usable)
-        Logger::warn(str::format("[NativeModel] keeps its draws: ", reinterpret_cast<const char*>(c.header) + 16, " mesh=", o.mesh.mesh != nullptr,
-          " format=0x", std::hex, o.mesh.mesh != nullptr ? o.mesh.mesh->vertexFormat : 0ull, std::dec, " vertices=", o.mesh.mesh != nullptr ? o.mesh.mesh->vertexCount : 0u));
+    const bool twoTexture = seeThrough && psc->FindCBuffer("CBufUnlitTwoTexture") != nullptr;
+    const bool tinted = !seeThrough && psc->ReadsCBField("CBufModelInstance", "c_modelInst") && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX;
+    const auto objectOf = [&](const NativeModelCall& c) -> NativeModelFeed::Object& {
+      const uint32_t number = c.entity != 0ull ? c.entityNumber : effectNumber(mf, c, vb, ps);
+      NativeModelFeed::Object& o = mf.objects[{ c.entity, number, c.header, c.skin, vb, ps }];
+      if (o.call != c.number) {
+        const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
+        o.step = o.tried ? (at - o.at) / float(std::max(o.unseen, 1u)) : Vector3();
+        o.at = at;
+        o.pose = o.unseen > 1u ? 0ull : o.pose;   // away for a frame: its draw may have changed what the scene has of it since
+      }
+      if (!o.tried) o.mesh = nativeModelMesh(c, vb);
+      if (twoTexture && o.mesh.mesh != nullptr) twoTextureNote(st, o.mesh.material);
+      if (!o.tried) {
+        o.tried = true;
+        o.ps = ps;
+        o.vs = vs;
+        const auto material = nativeMeshMaterial(o.mesh, ps, vs);
+        o.seeThrough = material != nullptr && material->blended();
+        o.usable = material != nullptr;
+        const uint64_t owner[4] = { c.entity, number, reinterpret_cast<uint64_t>(c.header), c.skin };
+        o.owner = XXH64(owner, sizeof(owner), 0ull);
+        if (!o.usable)
+          Logger::warn(str::format("[NativeModel] keeps its draws: ", reinterpret_cast<const char*>(c.header) + 16, " mesh=", o.mesh.mesh != nullptr,
+            " format=0x", std::hex, o.mesh.mesh != nullptr ? o.mesh.mesh->vertexFormat : 0ull, std::dec, " vertices=", o.mesh.mesh != nullptr ? o.mesh.mesh->vertexCount : 0u));
+      }
+      o.call = c.number;
+      o.unseen = 0u;
+      o.sky = sky;
+      o.painted = painted;
+      return o;
+    };
+    if (first.group == 0u) {
+      if (places != nullptr && places->size() != 1u)
+        return false;
+      NativeModelFeed::Object& o = objectOf(first);
+      if (!o.usable || o.seeThrough != seeThrough || (seeThrough && !takesColour(st, 0u, false, first.colour, twoTexture, o)))
+        return false;
+      if (seeThrough) psPerCameraFloats(st, "c_gameTime", &nativeWorldFeed().gameTime, 1);   // shields and flames move by it
+      bool unused;
+      if (tinted) drawnInColour(st, 0u, false, first.colour, unused, &o.tint);
+      o.maxDepth = maxDepth;
+      std::copy_n(camera, 19, o.camera);
+      mf.seen.push_back(&o);
+      return true;
     }
-    o.call = call;
-    o.unseen = 0u;
-    if (!o.usable)
+    if (places == nullptr || maxDepth < 0.99f)
       return false;
-    o.maxDepth = maxDepth;
-    std::copy_n(camera, 19, o.camera);
-    mf.seen.push_back(&o);
+    // Every copy in the draw has to be one of the group at that very place, or a listed prop that is in the scene.
+    const NativeFeed& nf = nativeFeed();
+    std::vector<NativeModelFeed::Object*> mine(places->size(), nullptr);
+    for (uint32_t k = 0; k < first.group; ++k) {
+      const NativeModelCall& c = mc.ring[(call + k) % mc.ring.size()];
+      if (c.number != call + k)
+        return false;
+      const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
+      for (size_t i = 0; i < mine.size(); ++i) {
+        if (mine[i] != nullptr || lengthSqr((*places)[i][3].xyz() - at) > 0.05f * 0.05f)
+          continue;
+        if (part != nullptr && nf.find(part->model, (*places)[i]) >= 0)
+          continue;
+        // Two copies of one name in different places cannot both be shown.
+        const auto known = mf.objects.find({ c.entity, c.entityNumber, c.header, c.skin, vb, ps });
+        const NativeModelCall* const before = known != mf.objects.end() && known->second.unseen == 0u ? &mc.ring[known->second.call % mc.ring.size()] : nullptr;
+        const bool twice = before != nullptr && before->number == known->second.call && before->number != c.number
+          && (std::find(mine.begin(), mine.end(), &known->second) != mine.end()
+              || (std::find(mf.seen.begin(), mf.seen.end(), &known->second) != mf.seen.end() && lengthSqr(Vector3(before->palette[3], before->palette[7], before->palette[11]) - at) > 0.05f * 0.05f));
+        NativeModelFeed::Object& o = objectOf(c);
+        if (o.mesh.mesh == nullptr)   // another model of the group, at the same place
+          continue;
+        if (!o.usable || (o.mesh.mesh->skinned() && !bones) || twice || o.seeThrough != seeThrough
+            || (seeThrough && !takesColour(st, s_drawStartInstance + UINT(i), true, c.colour, twoTexture, o))) {
+          ++mf.groupKept;
+          return false;
+        }
+        bool unused;
+        if (tinted) drawnInColour(st, s_drawStartInstance + UINT(i), true, c.colour, unused, &o.tint);
+        mine[i] = &o;
+        break;
+      }
+    }
+    for (size_t i = 0; i < mine.size(); ++i) {
+      if (mine[i] != nullptr)
+        continue;
+      const int prop = part != nullptr ? nf.find(part->model, (*places)[i]) : -1;
+      if (!nf.inScene(prop, seeThrough)) {
+        ++mf.groupLost;
+        if (mf.lostWhat.empty()) {
+          const Vector3 at = (*places)[i][3].xyz();
+          float nearest = FLT_MAX;
+          for (uint32_t k = 0; k < first.group; ++k) {
+            const std::vector<float>& p = mc.ring[(call + k) % mc.ring.size()].palette;
+            nearest = std::min(nearest, length(Vector3(p[3], p[7], p[11]) - at));
+          }
+          mf.lostWhat = str::format(" e.g. copy ", i, " of ", mine.size(), " at ", at, ", the nearest of a group of ", first.group, " (", reinterpret_cast<const char*>(first.header) + 16, ") is ", nearest, " away, listed=", part != nullptr);
+        }
+        return false;
+      }
+    }
+    for (NativeModelFeed::Object* const o : mine) {
+      if (o == nullptr) continue;
+      o->maxDepth = 1.0f;
+      mf.seen.push_back(o);
+    }
+    ++mf.groupSkipped;
+    if (seeThrough) psPerCameraFloats(st, "c_gameTime", &nativeWorldFeed().gameTime, 1);
     return true;
   }
 
@@ -21731,15 +22675,16 @@ namespace dxvk {
     }
     return NativeMeshEntry { };
   }
+  static bool modelHasVertices(const NativeModelCall& c, const ID3D11Buffer* vb) { return nativeModelMesh(c, vb).mesh != nullptr; }
 
   // True: a listed prop the engine draws by itself, in the scene from its record already.
-  static bool nativePropsSkipSingle(const D3D11ContextState& st, uint32_t frame) {
+  static bool nativePropsSkipSingle(const D3D11ContextState& st, uint32_t frame, UINT startIndex, INT baseVertex, UINT startInstance) {
     if (st.vs.shader == nullptr || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr
         || !NativePropOptions::nativeStaticProps())
       return false;
     NativeFeed& nf = nativeFeed();
     std::lock_guard<std::mutex> lk(nf.mu);
-    if (nativeWorldSkipDraw(st)) {
+    if (nativeWorldSkipDraw(st, startIndex, baseVertex)) {
       nativeNoteView(nf, st);
       return true;
     }
@@ -21749,26 +22694,223 @@ namespace dxvk {
       return true;
     }
     const auto part = nf.parts.find(static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr()));
-    if (part == nf.parts.end())
+    if (part == nf.parts.end() && joinprobe::currentStudioCall() == 0u)
       return false;
-    const auto at = st.vs.shader->GetCommonShader()->FindCBField("CBufModelInstance", "c_modelInst");
-    if (!at || at->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+    float instance[28];
+    Vector3 where;
+    if (!drawsInstance(st, instance, where, startInstance))
       return false;
-    const auto& cb = st.vs.constantBuffers[at->slot];
-    size_t size = 0;
-    const uint8_t* bytes = cb.buffer != nullptr ? stagedCbBytes(cb.buffer.ptr(), size) : nullptr;
-    if (bytes == nullptr && cb.buffer != nullptr) {
-      bytes = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
-      size = cb.buffer->Desc()->ByteWidth;
-    }
-    const size_t offset = size_t(cb.constantOffset) * 16 + at->offset;
-    float camera[3], place[12];   // rows, relative to the camera
-    if (bytes == nullptr || offset + sizeof(place) > size || !psPerCameraFloats(st, "c_cameraOrigin", camera, 3))
-      return false;
-    std::memcpy(place, bytes + offset, sizeof(place));
     static std::vector<Matrix4> s_one(1);
-    s_one[0][3] = Vector4(place[3] + camera[0], place[7] + camera[1], place[11] + camera[2], 1.0f);
-    if (!nativePropsSkipDraw(nf, part->second, s_one, st))
+    s_one[0][3] = Vector4(where.x, where.y, where.z, 1.0f);
+    const NativeFeed::Part* const listed = part != nf.parts.end() ? &part->second : nullptr;
+    if ((listed == nullptr || (!nativePropsSkipDraw(nf, *listed, s_one, st) && !nativeSkyPropNote(st, nf, *listed, s_one[0]))) && !nativeModelNote(st, &s_one, listed))
+      return false;
+    nativeNoteView(nf, st);
+    ++nf.nSkipped;
+    return true;
+  }
+
+  // The marks of shots and explosions: bullet holes, blood, scorch marks. The game cuts them out of the surface they land on
+  // and keeps no model of them, so their triangles are read from the draw, once: a mark is an object of the scene like any
+  // other from then on, lit by the path tracer, and only its place is looked at again.
+  // ponytail: a mark is known by its triangles. One whose triangles change, such as on a body that moves, is a new object
+  // in every frame it does; [NativeMark] counts them. Give those a name of their own if they flicker.
+  struct NativeMark {
+    struct Material : NativeMaterial {
+      Com<ID3D11PixelShader> ps;
+      Com<ID3D11VertexShader> vs;
+      Com<ID3D11Buffer> constantsRef;
+      std::array<Com<ID3D11ShaderResourceView>, 32> views;
+      std::array<ID3D11ShaderResourceView*, 32> raw {};
+      std::array<ID3D11PixelShader*, 32> psList {};
+      std::array<ID3D11VertexShader*, 64> vsList {};
+      std::array<uint32_t, 6> words {};
+    };
+    NativeFeed::Record record;
+    std::shared_ptr<Material> material;
+    Com<ID3D11Buffer> vb, ib;
+    std::vector<uint8_t> vertices;   // both only until the record is made
+    std::vector<uint32_t> indices;
+    uint32_t stride = 0u, positionAt = 0u, normalAt = 0u, colourAt = 0u, uvAt = 0u;
+    VkFormat normal = VK_FORMAT_UNDEFINED, colour = VK_FORMAT_UNDEFINED, uv = VK_FORMAT_UNDEFINED;
+    std::array<float, 12> at {}, last {};
+    uint32_t unseen = 0u;
+    bool made = false, usable = false, seen = false, raised = false;
+  };
+  struct NativeMarkFeed {   // under nativeFeed().mu
+    std::map<uint64_t, NativeMark> marks;
+    std::vector<std::pair<uint64_t, NativeMark*>> seen;   // this frame's
+    uint32_t drawn = 0u, fresh = 0u;                      // since the last log line
+    std::map<std::string, uint32_t> left;                 // why others keep their draws
+  };
+  static NativeMarkFeed& nativeMarkFeed() {
+    static livestate::LiveStaticBlock<NativeMarkFeed> s_feed;
+    return s_feed.get();
+  }
+  static bool nativeMarkNote(const D3D11ContextState& st, uint32_t frame, UINT indexCount, UINT startIndex, INT baseVertex) {
+    if (st.vs.shader == nullptr || st.ps.shader == nullptr || st.om.renderTargetViews[0] == nullptr || st.om.cbState == nullptr || st.ia.inputLayout == nullptr
+        || st.ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || indexCount < 3u || indexCount > 30000u
+        || st.rs.viewports[0].MaxDepth < 0.99f || !NativePropOptions::nativeStaticProps())
+      return false;
+    const auto& blend = st.om.cbState->Desc()->RenderTarget[0];
+    const auto& ib = st.ia.indexBuffer;
+    if (!blend.BlendEnable || blend.BlendOp != D3D11_BLEND_OP_ADD || blend.SrcBlend != D3D11_BLEND_ONE || blend.DestBlend != D3D11_BLEND_INV_SRC_ALPHA || ib.buffer == nullptr)
+      return false;
+    const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    const D3D11CbufferInfo* const info = psc->FindCBuffer("CBufUberStatic");
+    if (info == nullptr || info->bindSlot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT || !psc->HasColorOutput() || psc->WritesCoverageMask()
+        || psc->FindResourceSlot("albedoTexture") == UINT32_MAX || drawsCockpitScreen(psc))
+      return false;
+    const auto& vb = st.ia.vertexBuffers[0];
+    auto* const constants = st.ps.constantBuffers[info->bindSlot].buffer.ptr();
+    if (vb.buffer == nullptr || vb.buffer->Desc()->Usage != D3D11_USAGE_DYNAMIC || constants == nullptr || vb.stride == 0u)   // a model's or the level's own
+      return false;
+
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> lk(nf.mu);
+    if (nf.props.empty()) return false;   // without a level nothing is submitted
+    nf.begin(frame);
+    NativeMarkFeed& mf = nativeMarkFeed();
+    const auto leave = [&](const char* why) { ++mf.left[str::format(why, " ps=", psc->GetShader()->getShaderKeyStr().substr(0, 11), " stride=", vb.stride)]; return false; };
+    float origin[3], instance[28];
+    Vector3 where;
+    if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !drawsInstance(st, instance, where, 0u)) return leave("no place");
+    if (isSkyCamera(origin)) return leave("in the 3D skybox");
+
+    const D3D11RtxSemantic* position = nullptr, * normal = nullptr, * colour = nullptr, * uv = nullptr;
+    for (const D3D11RtxSemantic& s : st.ia.inputLayout->GetRtxSemantics()) {
+      if (s.perInstance) continue;
+      if (std::strncmp(s.name, "BLEND", 5) == 0) return leave("has bones");
+      const bool first = s.index == 0u && s.inputSlot == 0u;
+      if (first && std::strncmp(s.name, "POSITION", 8) == 0) position = &s;
+      else if (first && std::strncmp(s.name, "NORMAL", 6) == 0) normal = &s;
+      else if (first && std::strncmp(s.name, "COLOR", 5) == 0) colour = &s;
+      else if (first && std::strncmp(s.name, "TEXCOORD", 8) == 0) uv = &s;
+    }
+    if (position == nullptr || uv == nullptr || position->format != VK_FORMAT_R32G32B32_SFLOAT || position->byteOffset + 12u > vb.stride) return leave("vertices not understood");
+
+    const auto bytesOf = [](D3D11Buffer* b) {
+      const std::vector<uint8_t>& kept = b->GetImmutableData();
+      return kept.size() >= b->Desc()->ByteWidth ? kept.data() : reinterpret_cast<const uint8_t*>(b->GetMappedSlice().mapPtr);
+    };
+    const uint8_t* const from = bytesOf(vb.buffer.ptr());
+    const uint8_t* const numbers = bytesOf(ib.buffer.ptr());
+    const size_t size = ib.format == DXGI_FORMAT_R32_UINT ? 4u : 2u, numbersAt = ib.offset + size_t(startIndex) * size;
+    if (from == nullptr || numbers == nullptr || numbersAt + size_t(indexCount) * size > ib.buffer->Desc()->ByteWidth) return leave("not readable");
+    static std::vector<uint32_t> s_indices;
+    s_indices.assign(indexCount, 0u);
+    uint32_t least = UINT32_MAX, most = 0u;
+    for (UINT i = 0; i < indexCount; ++i) {
+      std::memcpy(&s_indices[i], numbers + numbersAt + size_t(i) * size, size);
+      least = std::min(least, s_indices[i]);
+      most = std::max(most, s_indices[i]);
+    }
+    const int64_t firstVertex = int64_t(baseVertex) + least;
+    const size_t count = size_t(most - least) + 1u, start = vb.offset + size_t(std::max<int64_t>(firstVertex, 0)) * vb.stride;
+    if (firstVertex < 0 || count > 65536u || start + count * vb.stride > vb.buffer->Desc()->ByteWidth) return leave("not readable");
+    for (uint32_t& i : s_indices) i -= least;
+    static std::vector<uint8_t> s_vertices;   // read once: the game's memory may be slow to read
+    s_vertices.assign(from + start, from + start + count * vb.stride);
+
+    auto* const ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
+    auto* const vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
+    const uint64_t name[4] = { XXH3_64bits(s_vertices.data(), s_vertices.size()), XXH3_64bits(s_indices.data(), s_indices.size() * 4u),
+      reinterpret_cast<uint64_t>(constants), reinterpret_cast<uint64_t>(ps) };
+    const uint64_t key = XXH64(name, sizeof(name), 0ull);
+    NativeMark& mark = mf.marks[key];
+    if (mark.made && !mark.usable) return leave("no record");
+    if (mark.material == nullptr) {
+      ++mf.fresh;
+      mark.vertices = s_vertices;
+      mark.indices = s_indices;
+      mark.stride = vb.stride;
+      mark.positionAt = position->byteOffset;
+      if (normal != nullptr) { mark.normalAt = normal->byteOffset; mark.normal = normal->format; }
+      if (colour != nullptr) { mark.colourAt = colour->byteOffset; mark.colour = colour->format; }
+      mark.uvAt = uv->byteOffset;
+      mark.uv = uv->format;
+      const auto* const raster = st.rs.state != nullptr ? st.rs.state->Desc() : nullptr;
+      mark.raised = raster != nullptr && (raster->DepthBias < 0 || raster->SlopeScaledDepthBias < 0.0f);
+      const auto m = mark.material = std::make_shared<NativeMark::Material>();
+      m->ps = m->psList[0] = ps;
+      m->vs = m->vsList[0] = vs;
+      m->constantsRef = static_cast<ID3D11Buffer*>(constants);
+      m->words[0] = 0xF0138286u;
+      m->words[5] = raster != nullptr && raster->CullMode == D3D11_CULL_BACK ? 0x00040000u : 0u;
+      m->name = "mark";
+      m->state = m->words.data();
+      m->pixelShaders = m->psList.data();
+      m->vertexShaders = m->vsList.data();
+      m->constants = m->constantsRef.ptr();
+      m->pixelDrawn = m->vertexDrawn = 0;
+      for (const auto& view : m->raw) m->textures.push_back(&view);
+    }
+    for (size_t i = 0; i < mark.material->raw.size(); ++i) {   // streaming replaces them
+      if (mark.material->raw[i] == st.ps.shaderResources.views[i].ptr()) continue;
+      mark.material->views[i] = static_cast<ID3D11ShaderResourceView*>(st.ps.shaderResources.views[i].ptr());
+      mark.material->raw[i] = mark.material->views[i].ptr();
+    }
+    std::copy_n(instance + 24, 4, mark.material->colour.begin());
+    std::copy_n(instance, 12, mark.at.begin());
+    mark.at[3] = where.x; mark.at[7] = where.y; mark.at[11] = where.z;
+    if (!std::exchange(mark.seen, true)) mf.seen.push_back({ key, &mark });
+    ++mf.drawn;
+    return true;
+  }
+
+  // The same for a draw of animated models of a group. `boneList` is a copy of the one list of all bones. The view of it starts
+  // at a single model's bones; for several copies the shader adds the second of COLOR1's numbers, where each one's start.
+  // The bones are in the world, so the first one says which model of the group it is.
+  static bool nativePropsSkipBones(const D3D11ContextState& st, uint32_t frame, const std::vector<uint8_t>& boneList, UINT copies, UINT startInstance) {
+    if (joinprobe::currentStudioCall() == 0u || copies == 0u || copies > 1024u || st.vs.shader == nullptr || st.ps.shader == nullptr
+        || st.om.renderTargetViews[0] == nullptr || st.ia.inputLayout == nullptr)
+      return false;
+    const uint32_t slot = st.vs.shader->GetCommonShader()->FindResourceSlot("g_boneMatrix");
+    if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+      return false;
+    const auto* const view = static_cast<const D3D11ShaderResourceView*>(static_cast<ID3D11ShaderResourceView*>(st.vs.shaderResources.views[slot].ptr()));
+    if (view == nullptr || view->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+      return false;
+    const size_t start = view->Desc().Buffer.FirstElement;
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> lk(nf.mu);
+    nf.begin(frame);
+    static std::vector<Matrix4> s_places;
+    s_places.clear();
+    const auto add = [&](size_t bone) {
+      float m[12];
+      if ((bone + 1u) * sizeof(m) > boneList.size())
+        return false;
+      std::memcpy(m, boneList.data() + bone * sizeof(m), sizeof(m));
+      s_places.emplace_back();
+      s_places.back()[3] = Vector4(m[3], m[7], m[11], 1.0f);
+      return true;
+    };
+    bool ownStarts = false;
+    for (const D3D11RtxSemantic& s : st.ia.inputLayout->GetRtxSemantics()) {
+      if (!s.perInstance || s.index != 1u || std::strcmp(s.name, "COLOR") != 0 || s.format != VK_FORMAT_R16G16B16A16_UINT)
+        continue;
+      const auto& numbers = st.ia.vertexBuffers[s.inputSlot];
+      if (numbers.buffer == nullptr)
+        return false;
+      const std::vector<uint8_t>& kept = numbers.buffer->GetImmutableData();
+      const auto* const from = kept.empty() ? reinterpret_cast<const uint8_t*>(numbers.buffer->GetMappedSlice().mapPtr) : kept.data();
+      const size_t size = kept.empty() ? size_t(numbers.buffer->Desc()->ByteWidth) : kept.size();
+      for (UINT i = 0; i < copies; ++i) {
+        const size_t at = size_t(numbers.offset) + size_t(startInstance + i) * numbers.stride + s.byteOffset + 2u;
+        uint16_t first;
+        if (from == nullptr || at + sizeof(first) > size)
+          return false;
+        std::memcpy(&first, from + at, sizeof(first));
+        if (!add(start + first))
+          return false;
+      }
+      ownStarts = true;
+      break;
+    }
+    if (!ownStarts && (copies != 1u || !add(start)))
+      return false;
+    if (!nativeModelNote(st, &s_places, nullptr, true))
       return false;
     nativeNoteView(nf, st);
     ++nf.nSkipped;
@@ -21940,7 +23082,8 @@ namespace dxvk {
                       &instCoCbReadNs, &instCoVpScanNs, &instAllocNs, &instPostLoopNs };
 
     if (instanceCount <= 1) {
-      SubmitDraw(indexed, count, start, base);
+      indexed && nativePropsSkipSingle(m_context->m_state, m_context->m_device->getCurrentFrameId(), start, base, startInstance)
+        ? void() : SubmitDraw(indexed, count, start, base);
       return;
     }
 
@@ -24211,6 +25354,7 @@ namespace dxvk {
             // Of what that leaves: the props of the engine's list stand still. Only in the main view: shadow maps and side
             // views had another camera last frame, so everything in them seems to move.
             m_context->m_state.om.renderTargetViews[0] != nullptr && m_context->m_state.rs.viewports[0].Width >= nativeFeed().viewW
+              && !skyGroupLastPlaces(m_context->m_state, *tforms, *prevTforms, m_context->m_device->getCurrentFrameId())
               ? pairLastPlaces(*tforms, *prevTforms) : void();
             if (kInstTiming) {
               loopUs += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -35040,6 +36184,14 @@ namespace dxvk {
     XXH64_hash_t    psHash        = 0;
     bool            gameplayReady = false;
     bool            deferred      = false;
+    // Where the engine's material says its main texture is read: 1 at uv1, which moves, 2 at the mesh's own coordinates. 0: a draw's, not known.
+    uint8_t         albedoAt      = 0;
+    uint8_t         cutout        = 0;   // the least opacity that shows, of a material whose depth pass alone cuts it out
+    // Three more that only the engine's material says. Its glow takes the colour the game gives the one model that wears it
+    // (PS 250e93ee: emissiveTexture * c_emissiveTint * c_modelInst.diffuseModulation), such as the lights on a robot.
+    bool            glowTinted    = false;
+    std::array<float, 4>  colour { 1.0f, 1.0f, 1.0f, 1.0f };
+    const TwoTextureLook* twoTexture = nullptr;
 
     const uint8_t* cbBase(uint32_t slot) const { return slot < cb.size() ? cb[slot].base : nullptr; }
     size_t cbByteWidth(uint32_t slot) const { return slot < cb.size() ? cb[slot].byteWidth : 0; }
@@ -41286,7 +42438,8 @@ namespace dxvk {
     if (!m.world && m.vertexShaders[vertexVariant] != nullptr)
       td.vertexShaderHash = XXH64_hash_t(static_cast<D3D11VertexShader*>(m.vertexShaders[vertexVariant])->GetCommonShader()->GetShader()->getHash());
     r.dcs.modifyGeometryData().cullMode = (m.state[5] & 0x00040000u) != 0u ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    if (m.world) td.textureTransform = nativeTextureTransform(m, psc);
+    // The far mountains (uberUnlitCutUV21Samp2) repeat their texture twice in height. Their draws never told: they showed half of it, stretched.
+    if (m.world || m.sky || m.blended()) td.textureTransform = nativeTextureTransform(m, psc);
     return true;
   }
 
@@ -41311,8 +42464,8 @@ namespace dxvk {
     g.frontFace = VK_FRONT_FACE_CLOCKWISE;
     g.forceCullBit = true;
     g.positionBuffer = RasterBuffer(vertices, 0u, mesh.stride, packed ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32_SFLOAT);
-    g.normalBuffer = RasterBuffer(vertices, normalAt, mesh.stride, VK_FORMAT_R32_UINT);
-    g.color0Buffer = coloured ? RasterBuffer(vertices, normalAt + 4u, mesh.stride, VK_FORMAT_R8G8B8A8_UNORM) : RasterBuffer();
+    g.normalBuffer = mesh.normals() ? RasterBuffer(vertices, normalAt, mesh.stride, VK_FORMAT_R32_UINT) : RasterBuffer();
+    g.color0Buffer = coloured ? RasterBuffer(vertices, mesh.colourAt(), mesh.stride, VK_FORMAT_R8G8B8A8_UNORM) : RasterBuffer();
     g.texcoordBuffer = RasterBuffer(vertices, uvAt, mesh.stride, VK_FORMAT_R32G32_SFLOAT);
     g.indexBuffer = RasterBuffer(ib->GetBufferSlice(0), 0u, 2u, VK_INDEX_TYPE_UINT16);
     g.vertexCount = mesh.vertexCount;
@@ -41356,7 +42509,8 @@ namespace dxvk {
     DrawCallState& d = r.dcs;
     d.usesVertexShader = d.usesPixelShader = true;
     d.vertexShaderInfo = d.pixelShaderInfo = ShaderProgramInfo { 4, 0 };
-    d.zEnable = d.zWriteEnable = true;
+    d.zEnable = true;
+    d.zWriteEnable = !r.material->blended();
     d.cameraType = CameraType::Unknown;
     const uint64_t name[4] = { 0x4E50524F50ull, id, owner, r.vb };
     d.residentKey = d.residentIdentity = XXH64(name, sizeof(name), 0ull);
@@ -41365,6 +42519,41 @@ namespace dxvk {
     DrawCallTransforms& td = d.modifyTransformData();
     td.isFanoutBatch = td.isEngineListed = true;
     return nativePropDress(r, buildMaterial);
+  }
+
+  // Goes in as a UvDistortion entry marked -1536; rtx_uv_distortion.h says what is where.
+  static void captureTwoTexture(const TwoTextureLook& look, Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
+    const TwoTextureLook::Values& v = look.v;
+    UvDistortion d = {};
+    const float light1[3] = { v.layer1[0] * v.layer1[3], v.layer1[1] * v.layer1[3], v.layer1[2] * v.layer1[3] };
+    const float light2[3] = { v.layer2[0] * v.layer2[3], v.layer2[1] * v.layer2[3], v.layer2[2] * v.layer2[3] };
+    d.uv1X[0] = light1[0]; d.uv1X[1] = light1[1]; d.uv1Y[0] = light1[2];
+    d.uv1Y[1] = light2[0]; d.uv1T[0] = light2[1]; d.uv1T[1] = light2[2];
+    std::copy_n(v.moveX, 2, d.uv2X);
+    std::copy_n(v.moveY, 2, d.uv2Y);
+    d.uv2T[0] = v.bias1; d.uv2T[1] = v.scale1; d.uv3X[0] = v.sharp1;
+    d.uv3X[1] = v.bias2; d.uv3Y[0] = v.scale2; d.uv3Y[1] = v.sharp2;
+    d.uv3T[0] = v.edge[0] * v.edge[3]; d.uv3T[1] = v.edge[1] * v.edge[3]; d.intensity[0] = v.edge[2] * v.edge[3];
+    d.intensity[1] = v.reach;
+    d.intensity2[0] = v.power;
+    d.intensity2[1] = -1536.0f;
+    bool isNew;
+    const uint32_t id = UvDistortion::add(d, isNew);
+    if (id == 0u) return;
+    entry = Vector2(float(id), 0.0f);
+    const auto image = [&](int i) { return TextureRef(static_cast<D3D11ShaderResourceView*>(look.textures[i])->GetImageView()); };
+    distortion = image(0);
+    distortion2 = image(1);
+    detail = TextureRef();
+  }
+  // What changes all the time goes in the texture factor: the table has no room for every step.
+  // rgb = sqrt(colour * 2 * opacity / 50), each at most 5 in the game. a = how far the second texture has moved in height.
+  // ponytail: it does not move sideways; neither of the two seen does.
+  static uint32_t twoTextureFactor(const TwoTextureLook& look, const std::array<float, 4>& colour) {
+    const auto pack = [](float f) { return uint32_t(std::lround(std::clamp(std::isfinite(f) ? f : 0.0f, 0.0f, 1.0f) * 255.0f)); };
+    const auto light = [&](int i) { return pack(std::sqrt(std::clamp(colour[i], 0.0f, 5.0f) * std::clamp(colour[3], 0.0f, 5.0f) * 2.0f / 50.0f)); };
+    const uint32_t moved = colour[3] > 0.0f ? uint32_t((look.v.move[1] - std::floor(look.v.move[1])) * 256.0f) & 0xFFu : 0u;
+    return (moved << 24) | (light(0) << 16) | (light(1) << 8) | light(2);
   }
 
   // N1: what a draw of this material would have bound, taken from the engine's object. `fill` (FillMaterialData) does the rest.
@@ -41403,7 +42592,7 @@ namespace dxvk {
       if (FAILED(dev->CreateBlendState(&blend, &s_add)) || FAILED(dev->CreateDepthStencilState(&depth, &s_test))) return false;
     }
     ID3D11PixelShader* const shader = m.pixelShaders[2 * m.pixelVariant()];
-    if (shader == nullptr || m.constants == nullptr) return false;
+    if (shader == nullptr || (m.constants == nullptr && twoTextureOf(m) == nullptr)) return false;
     Snapshot snap;
     snap.deferred = true;
     snap.ps.shader = static_cast<D3D11PixelShader*>(shader);
@@ -41416,7 +42605,7 @@ namespace dxvk {
     }
     snap.omCbState = static_cast<D3D11BlendState*>(m.adds() ? s_add.ptr() : m.blended() ? s_over.ptr() : s_blend.ptr());
     snap.omDsState = static_cast<D3D11DepthStencilState*>(m.blended() ? s_test.ptr() : s_depth.ptr());
-    if (m.blended()) snap.vsShader = static_cast<D3D11VertexShader*>(m.vertexShaders[16]);
+    if (m.blended()) snap.vsShader = static_cast<D3D11VertexShader*>(m.vertexShaders[m.vertexDrawn >= 0 ? m.vertexDrawn : 16]);
     const D3D11CbufferInfo* const info = psc->FindCBuffer("CBufUberStatic");
     if (info != nullptr && info->bindSlot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
       auto* const constants = static_cast<D3D11Buffer*>(m.constants);
@@ -41427,11 +42616,39 @@ namespace dxvk {
       snap.cb[info->bindSlot].byteWidth = constants->Desc()->ByteWidth;
       snap.cb[info->bindSlot].gen = constants->GetContentGeneration();
     }
-    snap.sceneManager = &device->getCommon()->getSceneManager();
+    snap.albedoAt = nativeTextureTransform(m, psc) != Matrix4() ? 1u : 2u;
+    // An unlit cutout's colour pass (uberUnlitCut, the far mountains) shades only where its depth pass left something, and does
+    // not cut out itself: its shader never reads the reference, but the material has it.
+    const auto reference = psc->FindCBField("CBufUberStatic", "c_alphaTestReference");
+    if (info != nullptr && reference && std::strstr(m.shaderName, "UnlitCut") != nullptr && reference->slot == info->bindSlot
+        && snap.cb[info->bindSlot].base != nullptr && reference->offset + 4u <= snap.cb[info->bindSlot].byteWidth) {
+      float least = 0.0f;
+      std::memcpy(&least, snap.cb[info->bindSlot].base + reference->offset, sizeof(least));
+      if (least > 0.0f && least <= 1.0f) snap.cutout = uint8_t(std::lround(least * 255.0f));
+    }
+    float instance[52] = {};   // the engine's ModelInstance: two places, 3x4 each, then the colour
+    std::copy(m.colour.begin(), m.colour.end(), instance + 24);
+    const D3D11CbufferInfo* const model = psc->FindCBuffer("CBufModelInstance");
+    if (model != nullptr && model->bindSlot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+      snap.cb[model->bindSlot].base = reinterpret_cast<const uint8_t*>(instance);
+      snap.cb[model->bindSlot].byteWidth = sizeof(instance);
+    }
+    uint8_t perCamera[1024] = {};   // only where the sky's camera stands
+    const auto eye = psc->FindCBField("CBufCommonPerCamera", "c_cameraOrigin");
+    if (m.sky && eye && eye->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT && eye->offset + 12u <= sizeof(perCamera)) {
+      const float origin[3] = { g_engineSkyCamOrigin[0], g_engineSkyCamOrigin[1], g_engineSkyCamOrigin[2] };
+      std::memcpy(perCamera + eye->offset, origin, sizeof(origin));
+      snap.cb[eye->slot].base = perCamera;
+      snap.cb[eye->slot].byteWidth = eye->offset + 12u;
+    }
+    snap.sceneManager =&device->getCommon()->getSceneManager();
     snap.defaultSampler = defaultSampler;
     snap.frameId = device->getCurrentFrameId();
     snap.psHash = sha1HashPrefix64(psc->GetShader()->getShaderKey().sha1());
     snap.gameplayReady = true;
+    snap.twoTexture = twoTextureOf(m);
+    snap.colour = m.colour;
+    snap.glowTinted = std::strstr(m.shaderName, "ntcolme") != nullptr;   // "..EmitEntcolme.."
     (self->*fill)(out, snap);
     return true;
   }
@@ -41457,47 +42674,66 @@ namespace dxvk {
 
   // N4: the level's surfaces, made into records once. A piece is one material in one cell: whole materials reach
   // across the level, and rays would have to look into all of them everywhere.
+  // With a part: the surfaces of that one, which moves. A piece is one material of it.
   static void nativeWorldBuild(NativeWorldFeed& wf, const NativeWorld& w, ID3D11DeviceContext* ctx,
-                               const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh) {
+                               const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh, NativeWorldPart* part = nullptr) {
     constexpr float kCell = 4096.0f;
-    wf.records.clear();
-    wf.buffers.clear();
-    wf.byConstants.clear();
-    wf.draws.clear();
+    if (part == nullptr) {
+      wf = NativeWorldFeed();
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      notes.parts.clear();   // of the last level
+    }
     wf.meshes = w.meshes;
     wf.vertices = w.vertices.buffer;
     wf.sheets = w.sheets.buffer;
+    wf.unlit = w.unlit.buffer;
     const std::vector<uint8_t>& bytes = static_cast<D3D11Buffer*>(w.vertices.buffer)->GetImmutableData();
-    // Position as floats, packed normal, colour, packed texture coordinate, lightmap coordinate. The sheets are the same without the last.
+    // Position as floats, packed normal, colour, packed texture coordinate, lightmap coordinate. The other two are the same without the last.
     static const std::vector<uint8_t> s_none;
-    const std::vector<uint8_t>& sheetBytes = w.sheets.buffer != nullptr && w.sheets.format == 0x24000427Cull && w.sheets.stride == 28u
-      ? static_cast<D3D11Buffer*>(w.sheets.buffer)->GetImmutableData() : s_none;
-    const uint32_t vertexCount = w.vertices.count + uint32_t(sheetBytes.size() / 28u);   // numbered on from the others
+    const auto bytesOf = [](const NativeWorldVertices& v, uint64_t format) -> const std::vector<uint8_t>& {
+      return v.buffer != nullptr && v.format == format && v.stride == 28u ? static_cast<D3D11Buffer*>(v.buffer)->GetImmutableData() : s_none;
+    };
+    const std::vector<uint8_t>& sheetBytes = bytesOf(w.sheets, 0x24000427Cull);
+    const std::vector<uint8_t>& unlitBytes = bytesOf(w.unlit, 0x24000027Cull);
+    // All numbered in one row.
+    const uint32_t sheetsFrom = wf.sheetsFrom = w.vertices.count;
+    const uint32_t unlitFrom = wf.unlitFrom = sheetsFrom + uint32_t(sheetBytes.size() / 28u);
+    const uint32_t vertexCount = unlitFrom + uint32_t(unlitBytes.size() / 28u);
     if (w.vertices.format != 0x124000427Cull || w.vertices.stride != 32u || bytes.size() < size_t(w.vertices.count) * 32u
-        || !EngineSymbols::readable(w.meshes, size_t(w.allCount) * sizeof(NativeWorldMesh))) {
+        || !EngineSymbols::readable(w.meshes + (part != nullptr ? part->first : 0u), size_t(part != nullptr ? part->count : w.allCount) * sizeof(NativeWorldMesh))) {
       Logger::warn(str::format("[NativeWorld] not used: format=0x", std::hex, w.vertices.format, std::dec, " stride=", w.vertices.stride, " count=", w.vertices.count));
       return;
     }
-    // Materials that a special group draws with too, light blockers and the like: those draws could not be told apart.
-    std::unordered_set<const void*> shared;
-    for (uint32_t i = w.drawnCount; i < w.allCount; ++i) shared.insert(w.meshes[i].material);
+    if (part == nullptr) {
+      wf.inScene.assign(vertexCount, false);
+      wf.partOf.assign(vertexCount, uint16_t(0));
+    }
     std::map<std::tuple<const void*, int, int, int>, std::vector<uint32_t>> pieces;   // of vertex numbers, three per triangle
     std::unordered_map<const void*, std::shared_ptr<NativeMaterial>> materials;
     std::unordered_map<const void*, std::set<uint32_t>> offsets;   // of a material's vertices, as its draws bind them
-    const auto vertex = [&](uint32_t v) { return v < w.vertices.count ? bytes.data() + size_t(v) * 32u : sheetBytes.data() + size_t(v - w.vertices.count) * 28u; };
+    const auto vertex = [&](uint32_t v) {
+      return v < sheetsFrom ? bytes.data() + size_t(v) * 32u : v < unlitFrom ? sheetBytes.data() + size_t(v - sheetsFrom) * 28u : unlitBytes.data() + size_t(v - unlitFrom) * 28u;
+    };
     const auto position = [&](uint32_t v) { float p[3]; std::memcpy(p, vertex(v), 12); return Vector3(p[0], p[1], p[2]); };
     uint32_t left = 0u;
-    for (uint32_t i = 0; i < w.drawnCount; ++i) {
-      const NativeWorldMesh& mesh = w.meshes[i];
-      const bool sheet = (mesh.flags & 15u) == 3u;
-      if ((!sheet && (mesh.flags & 15u) != 2u) || shared.count(mesh.material) != 0u) { ++left; continue; }
+    std::map<std::string, uint32_t> leftOf;   // the same, by what they are
+    for (uint32_t i = 0; i < (part != nullptr ? part->count : w.drawnCount); ++i) {
+      const NativeWorldMesh& mesh = w.meshes[(part != nullptr ? part->first : 0u) + i];
+      const uint32_t type = mesh.flags & 15u;
+      const auto leave = [&](const char* why) {
+        ++left;
+        const std::shared_ptr<NativeMaterial> m = nativeMaterial(mesh.material);
+        const std::shared_ptr<NativeMaterial> c = m != nullptr && m->colourPass != nullptr ? nativeMaterial(m->colourPass) : m;
+        ++leftOf[str::format(why, " ", m != nullptr ? m->name : "?", " ", c != nullptr ? c->shaderName : "?", " state=0x", std::hex,
+          c != nullptr && c->state != nullptr ? c->state[0] : 0u, ",0x", c != nullptr && c->state != nullptr ? c->state[5] : 0u, " flags=0x", mesh.flags)];
+      };
+      if (type < 1u || type > 3u) { leave("vertices"); continue; }
       const auto known = materials.emplace(mesh.material, nullptr);
       if (known.second) {
         std::shared_ptr<NativeMaterial> m = nativeMaterial(mesh.material);
         if (m != nullptr && m->colourPass != nullptr) m = nativeMaterial(m->colourPass);
-        // Blended, or solid and not laid over another surface (0x100000).
-        if (m != nullptr && m->constants != nullptr && m->pixelShaders[0] != nullptr
-            && (m->blended() || (m->state[0] == 0xF0138004u && (m->state[5] & 0x00100000u) == 0u))) {
+        if (m != nullptr && m->constants != nullptr && m->pixelShaders[0] != nullptr && (m->blended() || m->state[0] == 0xF0138004u)) {
           m->world = true;
           known.first->second = m;
         }
@@ -41505,10 +42741,10 @@ namespace dxvk {
       NativeWorldSort sort;
       const size_t count = size_t(mesh.triangles) * 3u;
       if (known.first->second == nullptr || !engineRead(w.sorts + mesh.sort, &sort, sizeof(sort)) || sort.material != mesh.material
-          || !EngineSymbols::readable(w.indices + mesh.firstIndex, count * 2u)) { ++left; continue; }
+          || !EngineSymbols::readable(w.indices + mesh.firstIndex, count * 2u)) { leave(known.first->second == nullptr ? "material" : "sort"); continue; }
       Vector3 lo(FLT_MAX, FLT_MAX, FLT_MAX), hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-      const uint32_t first = sort.firstVertex + (sheet ? w.vertices.count : 0u);
-      const uint32_t end = sheet ? vertexCount : w.vertices.count;
+      const uint32_t first = sort.firstVertex + (type == 2u ? 0u : type == 3u ? sheetsFrom : unlitFrom);
+      const uint32_t end = type == 2u ? sheetsFrom : type == 3u ? unlitFrom : vertexCount;
       bool good = count != 0u;
       for (size_t k = 0; k < count && good; ++k) {
         const uint32_t v = first + w.indices[mesh.firstIndex + k];
@@ -41517,9 +42753,9 @@ namespace dxvk {
         const Vector3 p = position(v);
         for (int c = 0; c < 3; ++c) { lo[c] = std::min(lo[c], p[c]); hi[c] = std::max(hi[c], p[c]); }
       }
-      if (!good) { ++left; known.first->second = nullptr; continue; }   // then none of this material: a draw has many meshes
-      offsets[mesh.material].insert(sort.firstVertex * (sheet ? 28u : 32u));
-      const auto cell = [&](int c) { return int(std::floor((lo[c] + hi[c]) * 0.5f / kCell)); };
+      if (!good) { leave("indices"); known.first->second = nullptr; continue; }   // then none of this material: a draw has many meshes
+      offsets[mesh.material].insert(sort.firstVertex * (type == 2u ? 32u : 28u));
+      const auto cell = [&](int c) { return part != nullptr ? 0 : int(std::floor((lo[c] + hi[c]) * 0.5f / kCell)); };
       std::vector<uint32_t>& piece = pieces[{ mesh.material, cell(0), cell(1), cell(2) }];
       for (size_t k = 0; k < count; ++k) piece.push_back(first + w.indices[mesh.firstIndex + k]);
     }
@@ -41538,17 +42774,38 @@ namespace dxvk {
         const auto n = number.emplace(v, uint32_t(number.size()));
         indices.push_back(n.first->second);
         if (!n.second) continue;
-        vertices.insert(vertices.end(), vertex(v), vertex(v) + (v < w.vertices.count ? 32u : 28u));
+        vertices.insert(vertices.end(), vertex(v), vertex(v) + (v < sheetsFrom ? 32u : 28u));
         vertices.resize(number.size() * 32u);
         const Vector3 p = position(v);
         for (int c = 0; c < 3; ++c) { box.minPos[c] = std::min(box.minPos[c], p[c]); box.maxPos[c] = std::max(box.maxPos[c], p[c]); }
+      }
+      // The engine draws what is painted on a surface (decals, signs) with a depth bias, as some of it lies exactly on that
+      // surface. A ray that finds both at one distance may take either, so here these stand out by a thirty-second of a unit:
+      // over what a ray's origin is moved by (calculateRayOffset, 0.008 at the edge of the map). The front is the clockwise side.
+      if ((materials[std::get<0>(piece.first)]->state[5] & 0x00100000u) != 0u) {
+        std::vector<Vector3> out(number.size());
+        for (size_t t = 0; t + 2 < indices.size(); t += 3) {
+          const Vector3 a = position(piece.second[t]);
+          const Vector3 n = cross(position(piece.second[t + 2]) - a, position(piece.second[t + 1]) - a);
+          for (size_t k = 0; k < 3; ++k) out[indices[t + k]] += n;
+        }
+        for (size_t v = 0; v < out.size(); ++v) {
+          const float size = length(out[v]);
+          if (size <= 0.0f) continue;
+          Vector3 p;
+          std::memcpy(&p, vertices.data() + v * 32u, 12);
+          p += out[v] * (0.03125f / size);
+          std::memcpy(vertices.data() + v * 32u, &p, 12);
+        }
+        for (int c = 0; c < 3; ++c) { box.minPos[c] -= 0.03125f; box.maxPos[c] += 0.03125f; }
       }
       Com<ID3D11Buffer> vb, ib;
       CD3D11_BUFFER_DESC vd(UINT(vertices.size()), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE), id(UINT(indices.size() * 4u), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE);
       const D3D11_SUBRESOURCE_DATA vdata = { vertices.data(), 0, 0 }, idata = { indices.data(), 0, 0 };
       if (FAILED(dev->CreateBuffer(&vd, &vdata, &vb)) || FAILED(dev->CreateBuffer(&id, &idata, &ib))) continue;
-      wf.records.emplace_back();
-      NativeFeed::Record& r = wf.records.back();
+      std::deque<NativeFeed::Record>& records = part != nullptr ? part->records : wf.records;
+      records.emplace_back();
+      NativeFeed::Record& r = records.back();
       r.material = materials[std::get<0>(piece.first)];
       auto* const v11 = static_cast<D3D11Buffer*>(vb.ptr());
       auto* const i11 = static_cast<D3D11Buffer*>(ib.ptr());
@@ -41579,17 +42836,27 @@ namespace dxvk {
       d.zEnable = true;
       d.zWriteEnable = !r.material->blended();
       d.cameraType = CameraType::Unknown;
-      const uint64_t name[4] = { 0x4E574F524Cull, XXH64(r.material->name, std::strlen(r.material->name), 0ull),
-        uint64_t(uint32_t(std::get<1>(piece.first))) << 32 | uint32_t(std::get<2>(piece.first)), uint64_t(uint32_t(std::get<3>(piece.first))) };
+      const uint64_t name[5] = { 0x4E574F524Cull, XXH64(r.material->name, std::strlen(r.material->name), 0ull),
+        uint64_t(uint32_t(std::get<1>(piece.first))) << 32 | uint32_t(std::get<2>(piece.first)), uint64_t(uint32_t(std::get<3>(piece.first))) << 32 | (part != nullptr ? part->first : 0u),
+        part != nullptr ? part->entity : 0ull };
       d.residentKey = d.residentIdentity = XXH64(name, sizeof(name), 0ull);
       d.residentSrcVertexBuffer = r.vb;
       d.residentSrcIndexBuffer = r.ib;
       DrawCallTransforms& td = d.modifyTransformData();
-      td.isFanoutBatch = td.isEngineListed = true;
+      td.isFanoutBatch = td.isEngineListed = part == nullptr;
       td.texcoordEncoding = RtSurface::TexcoordEncoding::TF2BspUintPacked;
-      r.where = here;
+      if (part != nullptr) {
+        r.model = NativeModelFeed::kModel;
+        td.stablePropId = d.residentKey;
+      } else {
+        r.where = here;
+      }
       r.usable = hashed && nativePropDress(r, buildMaterial);
-      if (!r.usable) { wf.records.pop_back(); continue; }
+      if (!r.usable) { records.pop_back(); continue; }
+      for (const uint32_t v : piece.second) {
+        if (part == nullptr) wf.inScene[v] = true;
+        else if (wf.partOf[v] == 0u) wf.partOf[v] = uint16_t(wf.parts.size());
+      }
       wf.buffers.push_back(vb);
       wf.buffers.push_back(ib);
       wf.byConstants[r.material->constants] = &r;
@@ -41605,8 +42872,339 @@ namespace dxvk {
         if (own->constants != nullptr) wf.draws.insert({ own->constants, offset });
       }
     }
-    Logger::warn(str::format("[NativeWorld] pieces=", wf.records.size(), " materials=", wf.byConstants.size(), " triangles=", triangles,
-      " meshes=", w.drawnCount, " left to their draws=", left));
+    if (part != nullptr)
+      Logger::warn(str::format("[NativeWorld] moving part ", wf.parts.size(), ": pieces=", part->records.size(), " triangles=", triangles, " surfaces=", part->first, "+", part->count, " left to their draws=", left));
+    else
+      Logger::warn(str::format("[NativeWorld] pieces=", wf.records.size(), " materials=", wf.byConstants.size(), " triangles=", triangles,
+        " meshes=", w.drawnCount, " left to their draws=", left));
+    for (const auto& l : leftOf)
+      Logger::warn(str::format("[NativeWorld] left to its draws: ", l.second, "x ", l.first));
+  }
+
+  // [SmallPath]: can a leftover draw be placed from the engine's own record of it (its ModelInstance and the camera), without
+  // ExtractTransforms? Every such draw is placed both ways. The claim is wrong for each kind with `differs` or `no record`.
+  static std::map<uint32_t, std::vector<Matrix4>>& smallPathNotes() {
+    static std::map<uint32_t, std::vector<Matrix4>> s_notes;   // this frame's, by draw number
+    return s_notes;
+  }
+  // The camera each of those draws was made with, as the game gave it to the shader; and how far from it the scene's views stand.
+  static std::map<uint32_t, Vector3>& smallPathEyes() {
+    static std::map<uint32_t, Vector3> s_eyes;
+    return s_eyes;
+  }
+  static Vector3 eyeOf(const Matrix4& worldToView) {
+    Vector3 eye;
+    for (int c = 0; c < 3; ++c)
+      eye[c] = float(-(double(worldToView[c][0]) * worldToView[3][0] + double(worldToView[c][1]) * worldToView[3][1] + double(worldToView[c][2]) * worldToView[3][2]));
+    return eye;
+  }
+  static std::string smallPathViews(const std::vector<DrawWorkItem>& items, const DrawCallTransforms& engine) {
+    float draws = 0.0f, engines = 0.0f, turned = 0.0f;
+    uint32_t n = 0u;
+    Vector3 eye;
+    for (const DrawWorkItem& it : items) {
+      const DrawCallTransforms& td = it.dcs.getTransformData();
+      const auto e = smallPathEyes().find(it.seq);
+      if (td.isSubView || it.dcs.maxZ < 0.99f || e == smallPathEyes().end())
+        continue;
+      ++n;
+      eye = e->second;
+      draws = std::max(draws, length(eyeOf(td.worldToView) - eye));
+      engines = std::max(engines, length(eyeOf(engine.worldToView) - eye));
+      for (int c = 0; c < 3; ++c)
+        turned = std::max(turned, length(td.worldToView[c].xyz() - engine.worldToView[c].xyz()));
+    }
+    return str::format("\n  camera of ", n, " draws, last at ", eye, ": off by ", draws, " in the draws' view, by ", engines, " in the engine's; the two are turned by ", turned);
+  }
+  // [NativeBlend]: TEMPORARY. Is a see-through model's material the same when it is made of the engine's material and the
+  // colour in its call as when it is made of its draw? The claim is wrong for each line that names a field.
+  struct NativeBlendItem { std::string name, why; std::shared_ptr<NativeMaterial> material; NativeMeshEntry mesh {}; ID3D11PixelShader* ps = nullptr; ID3D11VertexShader* vs = nullptr; };
+  static std::map<uint32_t, NativeBlendItem>& nativeBlendNotes() {
+    static std::map<uint32_t, NativeBlendItem> s_items;   // by draw number
+    return s_items;
+  }
+  // Why a draw that is still needed is needed: its shaders and what it binds, which test for a level surface it fails, and
+  // who drew it if no model call did. The line that decides how each of them gets converted.
+  static std::string nativeLeftWhy(const D3D11ContextState& st, bool callers, UINT startIndex, INT baseVertex) {
+    const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    const D3D11CommonShader* const vsc = st.vs.shader->GetCommonShader();
+    const D3D11CbufferInfo* const info = psc->FindCBuffer("CBufUberStatic");
+    const auto& vb = st.ia.vertexBuffers[0];
+    auto* const from = static_cast<ID3D11Buffer*>(vb.buffer.ptr());
+    auto* const constants = info != nullptr && info->bindSlot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+      ? static_cast<ID3D11Buffer*>(st.ps.constantBuffers[info->bindSlot].buffer.ptr()) : nullptr;
+    std::string o = str::format(" | ps=", psc->GetShader()->getShaderKeyStr().substr(0, 19), " vs=", vsc->GetShader()->getShaderKeyStr().substr(0, 19),
+      " coverage=", psc->WritesCoverageMask(), " ditherFade=", isDitherFadeShading(psc), std::hex, " constants=0x", reinterpret_cast<uintptr_t>(constants),
+      " view0=0x", reinterpret_cast<uintptr_t>(st.ps.shaderResources.views[0].ptr()), std::dec);
+    float instance[28];
+    Vector3 where;
+    const bool placed = drawsInstance(st, instance, where, s_drawStartInstance);
+    if (placed)
+      o += str::format(" at ", where, " colour=", instance[24], ",", instance[25], ",", instance[26], ",", instance[27]);
+    const NativeWorldFeed& wf = nativeWorldFeed();
+    if (from != nullptr && wf.vertices != nullptr && (from == wf.vertices.ptr() || from == wf.sheets.ptr() || from == wf.unlit.ptr())) {
+      const uint32_t first = drawsFirstVertex(st, startIndex, baseVertex);
+      const size_t vertex = size_t(first) + (from == wf.sheets.ptr() ? wf.sheetsFrom : from == wf.unlit.ptr() ? wf.unlitFrom : 0u);
+      o += str::format(" | level: first vertex=", first, " known binding=", wf.draws.count({ constants, uint32_t(vb.offset) }), " offset=", vb.offset);
+      if (first != UINT32_MAX && vertex < wf.inScene.size()) {
+        o += str::format(" in scene=", uint32_t(wf.inScene[vertex]), " part=", wf.partOf[vertex]);
+        if (placed && wf.partOf[vertex] != 0u) {
+          float nearest = FLT_MAX;
+          NativePartNotes& pn = nativePartNotes();
+          std::lock_guard<std::mutex> lk(pn.mu);
+          for (const NativeWorldPart& part : wf.parts) {
+            const auto note = part.first == wf.parts[wf.partOf[vertex] - 1u].first ? pn.parts.find({ part.model, part.entity }) : pn.parts.end();
+            if (note == pn.parts.end()) continue;
+            for (uint32_t k = 0; k < std::min<uint32_t>(note->second.n, uint32_t(note->second.at.size())); ++k) {
+              const auto& m = note->second.at[k];
+              nearest = std::min(nearest, length(Vector3(m[3], m[7], m[11]) - where));
+            }
+          }
+          o += str::format(" nearest noted place=", nearest);
+        }
+      }
+    }
+    if (callers) {
+      void* frames[20] = {};
+      const USHORT n = RtlCaptureStackBackTrace(2, 20, frames, nullptr);
+      o += " from";
+      for (USHORT i = 0; i < n; ++i) {
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = {};
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(frames[i]), &module)
+            || GetModuleFileNameA(module, path, MAX_PATH) == 0u) continue;
+        const char* const name = std::strrchr(path, '\\');
+        if (name == nullptr || _stricmp(name + 1, "d3d11.dll") == 0) continue;
+        o += str::format(" ", name + 1, "+0x", std::hex, reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(module), std::dec);
+      }
+    }
+    return o;
+  }
+  static void nativeBlendNote(const D3D11ContextState& st, uint32_t id, UINT startIndex, INT baseVertex) {
+    auto& notes = nativeBlendNotes();
+    if (!notes.empty() && id < notes.rbegin()->first)
+      notes.clear();
+    if (((nativeFeed().pass + 1u) & 0xFFu) > 1u || st.ps.shader == nullptr || st.vs.shader == nullptr)
+      return;   // only around the frame that is logged
+    NativeBlendItem& n = notes[id];
+    n = NativeBlendItem();
+    const uint32_t call = joinprobe::currentStudioCall();
+    n.why = nativeLeftWhy(st, call == 0u, startIndex, baseVertex);
+    if (call == 0u) {
+      n.name = "no model call";
+      return;
+    }
+    NativeModelCalls& mc = nativeModelCalls();
+    std::lock_guard<std::mutex> lk(mc.mu);
+    const NativeModelCall* model = &mc.ring[call % mc.ring.size()];
+    if (model->number != call) {
+      n.name = "call lost";
+      return;
+    }
+    float drawn[28];
+    Vector3 where;
+    auto* const vb = static_cast<ID3D11Buffer*>(st.ia.vertexBuffers[0].buffer.ptr());
+    const uint32_t group = model->group;
+    const bool known = drawsInstance(st, drawn, where, group != 0u ? s_drawStartInstance : 0u);
+    if (group != 0u) {   // which of them the first copy is
+      const NativeModelCall* found = nullptr;
+      for (uint32_t k = 0; known && k < group && found == nullptr; ++k) {
+        const NativeModelCall& g = mc.ring[(call + k) % mc.ring.size()];
+        if (g.number == call + k && lengthSqr(Vector3(g.palette[3], g.palette[7], g.palette[11]) - where) < 0.05f * 0.05f && modelHasVertices(g, vb))
+          found = &g;
+      }
+      if (found == nullptr) {
+        n.name = str::format(reinterpret_cast<const char*>(model->header) + 16, " in a group, not found, placed=", known);
+        return;
+      }
+      model = found;
+    }
+    const NativeModelCall& c = *model;
+    n.name = str::format(reinterpret_cast<const char*>(c.header) + 16, group != 0u ? " in a group" : "", " bones=", c.palette.size() / 12u);
+    if (known) {
+      float off = 0.0f;
+      for (int i = 0; i < 4; ++i) off = std::max(off, std::abs(c.colour[i] - drawn[24 + i]));
+      n.name += off < 0.001f ? " colour right" : str::format(" COLOUR WRONG: drawn with ", drawn[24], ",", drawn[25], ",", drawn[26], ",", drawn[27]);
+    }
+    const NativeMeshEntry mesh = nativeModelMesh(c, vb);
+    n.ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
+    n.vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
+    n.mesh = mesh;
+    n.material = nativeMeshMaterial(mesh, n.ps, n.vs);
+    if (n.material != nullptr) {
+      n.material->colour = c.colour;
+      float origin[3];
+      n.material->sky = psPerCameraFloats(st, "c_cameraOrigin", origin, 3) && isSkyCamera(origin);
+      n.name += str::format(" ", n.material->name, " state=0x", std::hex, n.material->state[0], n.material->blended() ? "" : " (a blend we do not know)");
+    } else {
+      n.name += str::format(" no record: mesh=", mesh.mesh != nullptr, " format=0x", std::hex, mesh.mesh != nullptr ? mesh.mesh->vertexFormat : 0ull, std::dec,
+        " stride=", mesh.mesh != nullptr ? mesh.mesh->stride : 0u, " material=", mesh.mesh != nullptr && nativeMeshMaterial(mesh, nullptr, nullptr) != nullptr);
+    }
+  }
+  // Which of these private fields differ, by their place in the list.
+  std::string nativeBlendFields(const LegacyMaterialData& a, const LegacyMaterialData& b);
+  template<typename... Fields>
+  static std::string nativeBlendCompare(const LegacyMaterialData& a, const LegacyMaterialData& b, Fields... fields) {
+    std::string out;
+    int i = 0;
+    ((out += (a.*fields == b.*fields) ? std::string() : str::format(" field", i), ++i), ...);
+    return out;
+  }
+  template<auto... Fields>
+  struct NativeBlendPeek {
+    friend std::string nativeBlendFields(const LegacyMaterialData& a, const LegacyMaterialData& b) {
+      return nativeBlendCompare(a, b, Fields...);
+    }
+  };
+  template struct NativeBlendPeek<&LegacyMaterialData::sourceUsesEmission, &LegacyMaterialData::sourceAlphaModulatesEmissive, &LegacyMaterialData::sourceEmissiveTint,
+    &LegacyMaterialData::sourceIsUnlitUI, &LegacyMaterialData::sourceTf2FogCapable, &LegacyMaterialData::sourceAlbedoIsPremultiplied, &LegacyMaterialData::sourcePsWritesCoverageMask,
+    &LegacyMaterialData::sourceForceIgnoreAlphaChannel, &LegacyMaterialData::hasScreenSpaceEmissive, &LegacyMaterialData::screenSpaceEmissiveUv1RotScaleX,
+    &LegacyMaterialData::screenSpaceEmissiveUv1RotScaleY, &LegacyMaterialData::screenSpaceEmissiveUv1Translate, &LegacyMaterialData::screenSpaceEmissiveMaskTextureSlot>;
+  // The same for its shape and flags.
+  static std::string nativeBlendShape(const NativeBlendItem& n, const DrawCallState& theirs, const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh) {
+    NativeFeed::Record r;
+    if (!nativeMeshRecord(n.mesh, 1ull, 1ull, r, buildMaterial, hashMesh, n.ps, n.vs)) return " no shape";
+    const RasterGeometry& a = r.dcs.getGeometryData();
+    const RasterGeometry& b = theirs.getGeometryData();
+    std::string d;
+    const auto check = [&d](const char* what, const RasterBuffer& x, const RasterBuffer& y) {
+      if (x.defined() != y.defined()) d += str::format(" ", what, x.defined() ? " only ours" : " only theirs");
+      else if (x.defined() && (x.vertexFormat() != y.vertexFormat() || x.stride() != y.stride()))
+        d += str::format(" ", what, " ", uint32_t(x.vertexFormat()), "/", uint32_t(y.vertexFormat()), " stride ", x.stride(), "/", y.stride());
+      else if (x.defined() && (x.offsetFromSlice() + x.offset()) % x.stride() != (y.offsetFromSlice() + y.offset()) % y.stride())
+        d += str::format(" ", what, " offset");
+    };
+    check("position", a.positionBuffer, b.positionBuffer);
+    check("normal", a.normalBuffer, b.normalBuffer);
+    check("colour", a.color0Buffer, b.color0Buffer);
+    check("coordinate", a.texcoordBuffer, b.texcoordBuffer);
+    if (a.vertexCount != b.vertexCount || a.indexCount != b.indexCount) d += str::format(" count ", a.vertexCount, "/", b.vertexCount, " ", a.indexCount, "/", b.indexCount);
+    if (a.frontFace != b.frontFace || a.forceCullBit != b.forceCullBit || a.cullMode != b.cullMode) d += str::format(" facing ", uint32_t(a.frontFace), a.forceCullBit, a.cullMode, "/", uint32_t(b.frontFace), b.forceCullBit, b.cullMode);
+    if (r.dcs.zEnable != theirs.zEnable || r.dcs.zWriteEnable != theirs.zWriteEnable) d += str::format(" depth ", r.dcs.zEnable, r.dcs.zWriteEnable, "/", theirs.zEnable, theirs.zWriteEnable);
+    if (r.dcs.getCategoryFlags().raw() != theirs.getCategoryFlags().raw()) d += str::format(" category ", std::hex, uint64_t(r.dcs.getCategoryFlags().raw()), "/", uint64_t(theirs.getCategoryFlags().raw()), std::dec);
+    if (r.dcs.getTransformData().texcoordEncoding != theirs.getTransformData().texcoordEncoding) d += " coordinate encoding";
+    return d.empty() ? " shape SAME" : " shape DIFFERS:" + d;
+  }
+  static void nativeBlendLog(const std::vector<DrawWorkItem>& items, const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh) {
+    std::map<std::string, uint32_t> kinds;
+    const auto& notes = nativeBlendNotes();
+    for (const DrawWorkItem& it : items) {
+      const LegacyMaterialData& theirs = it.dcs.getMaterialData();
+      const auto n = notes.find(it.seq);
+      std::string o = str::format(theirs.blendMode.enableBlending ? "" : "solid, ",it.dcs.getTransformData().isSubView ? "sky, " : it.dcs.maxZ < 0.99f ? "in the hand, " : "", n == notes.end() ? "not noted" : n->second.name);
+      LegacyMaterialData ours;
+      if (n != notes.end() && n->second.material != nullptr) {
+        const NativeMaterial& m = *n->second.material;
+        if (!buildMaterial(m, ours)) {
+          o += " NOT BUILT";
+        } else {
+          std::string d = nativeBlendFields(ours, theirs);
+          if (ours.getHash() != theirs.getHash()) d += " textures or blend";
+          if (ours.tFactor != theirs.tFactor) d += str::format(" tFactor=", std::hex, ours.tFactor, "/", theirs.tFactor, std::dec);
+          if (ours.isTextureFactorBlend != theirs.isTextureFactorBlend || ours.textureFactorFade != theirs.textureFactorFade) d += " factor use";
+          if (ours.isVertexColorBakedLighting != theirs.isVertexColorBakedLighting) d += " baked";
+          if (ours.textureColorArg1Source != theirs.textureColorArg1Source || ours.textureColorArg2Source != theirs.textureColorArg2Source || ours.textureColorOperation != theirs.textureColorOperation
+              || ours.textureAlphaArg1Source != theirs.textureAlphaArg1Source || ours.textureAlphaArg2Source != theirs.textureAlphaArg2Source || ours.textureAlphaOperation != theirs.textureAlphaOperation
+              || ours.diffuseColorSource != theirs.diffuseColorSource || ours.specularColorSource != theirs.specularColorSource) d += " combiner";
+          if (it.dcs.getTransformData().textureTransform != nativeTextureTransform(m, static_cast<D3D11PixelShader*>(m.pixelShaders[2 * m.pixelVariant()])->GetCommonShader()))
+            d += str::format(" texture transform (", m.shaderName, ")");
+          if (it.dcs.getGeometryData().cullMode != ((m.state[5] & 0x00040000u) != 0u ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE)) d += " culling";
+          o += d.empty() ? " SAME" : " DIFFERS:" + d;
+          if (m.colour != std::array<float, 4>{ 1.0f, 1.0f, 1.0f, 1.0f })
+            o += str::format(" colour=", m.colour[0], ",", m.colour[1], ",", m.colour[2], ",", m.colour[3]);
+          o += nativeBlendShape(n->second, it.dcs, buildMaterial, hashMesh);
+        }
+      }
+      if (n != notes.end()) o += n->second.why;
+      ++kinds[o];
+    }
+    std::string all;
+    for (const auto& k : kinds)
+      all += str::format("\n  ", k.second, " ", k.first);
+    Logger::warn(str::format("[NativeBlend] draws still needed:", all));
+    nativeBlendNotes().clear();
+  }
+
+  static void smallPathNote(const D3D11ContextState& st, uint32_t id, uint32_t next, bool captured, UINT copies, UINT startInstance, UINT startIndex, INT baseVertex) {
+    if (next != id)   // else it is not needed any more
+      nativeBlendNote(st, id, startIndex, baseVertex);
+    auto& notes = smallPathNotes();
+    if (!notes.empty() && id < notes.rbegin()->first) {
+      notes.clear();   // the numbers start again with each frame
+      smallPathEyes().clear();
+    }
+    if (!captured || next != id + 1u || copies == 0u || copies > 1024u || st.vs.shader == nullptr || st.ps.shader == nullptr)
+      return;
+    std::vector<Matrix4> places(copies);
+    for (UINT i = 0; i < copies; ++i) {
+      float m[28];
+      Vector3 at;
+      if (!drawsInstance(st, m, at, startInstance + i))
+        return;
+      places[i] = Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f), Vector4(m[2], m[6], m[10], 0.0f), Vector4(at.x, at.y, at.z, 1.0f));
+    }
+    notes[id] = std::move(places);
+    float eye[3];
+    if (psPerCameraFloats(st, "c_cameraOrigin", eye, 3))
+      smallPathEyes()[id] = Vector3(eye[0], eye[1], eye[2]);
+  }
+  static void smallPathLog(const std::vector<DrawWorkItem>& items) {
+    struct Kind { uint32_t draws = 0u, same = 0u, differs = 0u, copies = 0u, none = 0u, view = 0u; std::string example; };
+    std::map<std::string, Kind> kinds;
+    const auto& notes = smallPathNotes();
+    DrawCallTransforms view;
+    const bool viewKnown = nativeEngineView(nativeFeed(), view);
+    const float skyScale = RtxOptions::skyReprojectScale();
+    const Vector3 anchor(g_engineSkyMainAnchor[0], g_engineSkyMainAnchor[1], g_engineSkyMainAnchor[2]);
+    for (const DrawWorkItem& it : items) {
+      const DrawCallTransforms& td = it.dcs.getTransformData();
+      const bool bones = it.dcs.getSkinningState().numBones != 0u;
+      Kind& k = kinds[str::format(td.isSubView ? "sub view, " : it.dcs.maxZ < 0.99f ? "in the hand, " : "", bones ? "bones" : td.instancesToObject != nullptr ? "list" : "single",
+        it.dcs.getMaterialData().blendMode.enableBlending ? ", blended" : "", ", vs=", std::hex, td.vertexShaderHash)];
+      ++k.draws;
+      if (viewKnown) {
+        float off = 0.0f;
+        for (int c = 0; c < 4; ++c)
+          for (int r = 0; r < 3; ++r)
+            off = std::max(off, std::abs(td.worldToView[c][r] - view.worldToView[c][r]));
+        k.view += off > 0.01f ? 1u : 0u;
+      }
+      const auto note = notes.find(it.seq);
+      if (note == notes.end()) {
+        ++k.none;
+        continue;
+      }
+      const size_t copies = td.instancesToObject != nullptr ? td.instancesToObject->size() : 1u;
+      if (copies != note->second.size()) {
+        ++k.copies;
+        continue;
+      }
+      float turned = 0.0f, moved = 0.0f;
+      for (size_t i = 0; i < copies; ++i) {
+        const Matrix4 theirs = td.instancesToObject != nullptr ? td.objectToWorld * (*td.instancesToObject)[i] : td.objectToWorld;
+        Matrix4 ours = note->second[i];
+        if (td.isSubView) {   // the 3D sky is shown at its full size, about its anchor
+          for (int c = 0; c < 3; ++c) ours[c] = Vector4(ours[c].xyz() * skyScale, 0.0f);
+          ours[3] = Vector4((ours[3].xyz() - anchor) * skyScale, 1.0f);
+        }
+        const float size = std::max(length(ours[0].xyz()), 1e-6f);
+        for (int c = 0; c < 3; ++c)
+          turned = std::max(turned, length(ours[c].xyz() - theirs[c].xyz()) / size);
+        moved = std::max(moved, length(ours[3].xyz() - theirs[3].xyz()) / (td.isSubView ? skyScale : 1.0f));
+      }
+      if (turned < 0.001f && moved < 0.05f) {
+        ++k.same;
+        continue;
+      }
+      ++k.differs;
+      if (k.example.empty())
+        k.example = str::format(" e.g. turned=", turned, " moved=", moved, " ours=", note->second[0][3], " theirs=", td.objectToWorld[3]);
+    }
+    std::string all;
+    for (const auto& k : kinds)
+      all += str::format("\n  ", k.second.draws, " ", k.first, ": same=", k.second.same, " differs=", k.second.differs, " other count=", k.second.copies,
+        " no record=", k.second.none, " another view=", k.second.view, k.second.example);
+    Logger::warn(str::format("[SmallPath] ", items.size(), " draws, view known=", viewKnown, ":", viewKnown ? smallPathViews(items, view) : "", all));
   }
 
   // [NativeLeft]: what still reaches the scene through draws, by kind. Says what to take from the engine next.
@@ -41627,6 +43225,26 @@ namespace dxvk {
     }
     std::string all;
     for (const auto& k : kinds) all += str::format("\n  ", k.second.draws, " (", k.second.kept, " unchanged, ", k.second.vertices, " vertices) ", k.first);
+    // The solid ones by name: a listed prop's, or that of a model the engine handed over lately.
+    const NativeFeed& nf = nativeFeed();
+    NativeModelCalls& mc = nativeModelCalls();
+    std::lock_guard<std::mutex> lk(mc.mu);
+    for (const DrawWorkItem& it : items) {
+      const DrawCallTransforms& td = it.dcs.getTransformData();
+      const RasterGeometry& g = it.dcs.getGeometryData();
+      if (td.isSubView || it.dcs.getMaterialData().blendMode.enableBlending) continue;
+      const auto part = nf.partsRt.find(g.positionBuffer.buffer().ptr());
+      std::string name = part == nf.partsRt.end() ? "" : str::format("listed ", static_cast<const char*>(nf.src[nf.byModel[size_t(part->second.model)][0]].model) + 4);
+      auto* const vb = static_cast<ID3D11Buffer*>(reinterpret_cast<D3D11Buffer*>(it.dcs.residentSrcVertexBuffer));
+      for (uint32_t k = 0; vb != nullptr && k < 2048u && k < mc.next; ++k) {
+        const NativeModelCall& c = mc.ring[(mc.next - k) % mc.ring.size()];
+        if (c.number == 0u || nativeModelMesh(c, vb).mesh == nullptr) continue;
+        name += str::format(" call ", reinterpret_cast<const char*>(c.header) + 16, " bones=", c.palette.size() / 12u, " number=", c.number, " of ", mc.next);
+        break;
+      }
+      all += str::format("\n  solid: ", name, " vertices=", g.vertexCount, " copies=", td.instancesToObject != nullptr ? td.instancesToObject->size() : 1u,
+        " at ", td.instancesToObject != nullptr && !td.instancesToObject->empty() ? (*td.instancesToObject)[0][3] : td.objectToWorld[3]);
+    }
     Logger::warn(str::format("[NativeLeft] ", items.size(), " draws:", all));
   }
 
@@ -41661,8 +43279,8 @@ namespace dxvk {
   // N5: the models the engine drew by themselves in this frame. Compared with ~35 real draws a frame on 2026-12-27: the same
   // geometry, material and place each, and the same bones where a vertex uses them.
   template<typename SetView>
-  static void nativeModelsSubmit(uint32_t& id, bool log, const SetView& setView, const NativeMaterialBuilder& buildMaterial,
-                                 const NativeMeshHasher& hashMesh, ID3D11DeviceContext* ctx, std::vector<NativeFeed::Record*>& native) {
+  static void nativeModelsSubmit(uint32_t& id, bool log, const SetView& setView, const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh,
+                                 void (*keepUnseen)(DrawCallState&), ID3D11DeviceContext* ctx, std::vector<NativeFeed::Record*>& native) {
     NativeModelFeed& mf = nativeModelFeed();
     NativeModelCalls& mc = nativeModelCalls();
     std::lock_guard<std::mutex> lk(mc.mu);
@@ -41670,8 +43288,9 @@ namespace dxvk {
     size_t bones = 0u;
     std::vector<std::pair<NativeModelFeed::Object*, const NativeModelCall*>> show;
     std::unordered_set<uint64_t> shown;   // a mesh the engine draws twice is one object
+    std::string glows;                    // for the log: what glows in a colour of its own
     for (NativeModelFeed::Object* const o : mf.seen) {
-      const NativeModelCall& c = mc.ring[o->call % mc.ring.size()];
+      const NativeModelCall& c = o->own != nullptr ? *o->own : mc.ring[o->call % mc.ring.size()];
       if (c.number != o->call) { ++lost; continue; }
       NativeFeed::Record& r = o->record;
       if (!std::exchange(o->made, true)) {
@@ -41679,11 +43298,21 @@ namespace dxvk {
         o->usable = nativeMeshRecord(o->mesh, 0x4D4F44454Cull, o->owner, r, buildMaterial, hashMesh, o->ps, o->vs);
         r.dcs.modifyTransformData().isFanoutBatch = r.dcs.modifyTransformData().isEngineListed = false;
         r.dcs.modifyTransformData().stablePropId = r.dcs.residentKey;
-      } else if (nativeMaterialLook(*r.material) != r.look) {
-        nativePropDress(r, buildMaterial);
+        if (o->usable && o->sky) {   // seen by the sky's own camera, so what the main one sees says nothing
+          r.dcs.modifyTransformData().isSubView = true;
+          keepUnseen(r.dcs);
+          r.material->sky = true;
+          nativePropDress(r, buildMaterial);
+        }
       }
       if (!o->usable) { ++failed; continue; }   // its draws come again from the next frame on
       if (!shown.insert(r.dcs.residentKey).second) continue;
+      if (o->seeThrough) r.material->colour = twoTextureOf(*r.material) != nullptr ? o->tint : o->linear ? linearColour(c.colour) : c.colour;
+      else if (std::strstr(r.material->shaderName, "ntcolme") != nullptr) {
+        r.material->colour = { o->tint[0], o->tint[1], o->tint[2], 1.0f };
+        if (log) glows += str::format("\n  glow of ", reinterpret_cast<const char*>(c.header) + 16, " ", r.material->name, " colour=", o->tint[0], ",", o->tint[1], ",", o->tint[2]);
+      }
+      if (nativeMaterialLook(*r.material) != r.look) o->pose = nativePropDress(r, buildMaterial) ? 0ull : o->pose;   // shown anew, even when it stands still
       bones += c.palette.size() / 12u;
       show.push_back({ o, &c });
     }
@@ -41703,6 +43332,10 @@ namespace dxvk {
     }
     if (to == nullptr)
       show.clear();
+    // The 3D skybox is a small copy of the far world. It is shown at its full size, about its anchor.
+    const float skyScale = RtxOptions::skyReprojectScale();
+    const Matrix4 fullSize(Vector4(skyScale, 0.0f, 0.0f, 0.0f), Vector4(0.0f, skyScale, 0.0f, 0.0f), Vector4(0.0f, 0.0f, skyScale, 0.0f),
+                           Vector4(-skyScale * g_engineSkyMainAnchor[0], -skyScale * g_engineSkyMainAnchor[1], -skyScale * g_engineSkyMainAnchor[2], 1.0f));
     size_t at = 0u;
     for (const auto& s : show) {
       NativeFeed::Record& r = s.first->record;
@@ -41726,13 +43359,18 @@ namespace dxvk {
         skin.numBones = uint32_t(palette.size() / 12u);
         skin.numBonesPerVertex = g.numBonesPerVertex;
         skin.boneHash = XXH3_64bits(b, bytes);
-        d.residentPredictHit = std::exchange(s.first->pose, skin.boneHash) == skin.boneHash;
+        if (s.first->sky) {
+          td.objectToWorld = fullSize;
+          td.objectToView = td.worldToView * td.objectToWorld;
+        }
       } else {                             // its one bone is its place
         td.objectToWorld = Matrix4(Vector4(b[0], b[4], b[8], 0.0f), Vector4(b[1], b[5], b[9], 0.0f), Vector4(b[2], b[6], b[10], 0.0f), Vector4(b[3], b[7], b[11], 1.0f));
+        if (s.first->sky) td.objectToWorld = fullSize * td.objectToWorld;
         td.objectToView = td.worldToView * td.objectToWorld;
-        const uint64_t place = XXH3_64bits(b, 48u);
-        d.residentPredictHit = std::exchange(s.first->pose, place) == place;
       }
+      td.isSubViewSkybox = s.first->painted;
+      const uint64_t place = XXH3_64bits_withSeed(&td.objectToWorld, sizeof(Matrix4), XXH3_64bits(b, bytes) + (s.first->painted ? 1u : 0u));
+      d.residentPredictHit = std::exchange(s.first->pose, place) == place;
       at += bytes;
       d.maxZ = s.first->maxDepth;
       if (d.maxZ < 0.99f) {
@@ -41744,7 +43382,168 @@ namespace dxvk {
       native.push_back(&r);
     }
     if (log)
-      Logger::warn(str::format("[NativeModel] draws skipped=", drawn, " shown=", show.size(), " known=", mf.objects.size(), " | call lost=", lost, " failed=", failed));
+      Logger::warn(str::format("[NativeModel] draws skipped=", drawn, " shown=", show.size(), " known=", mf.objects.size(), " | call lost=", lost, " failed=", failed,
+        " | of groups, since then: skipped=", std::exchange(mf.groupSkipped, 0u), " kept=", std::exchange(mf.groupKept, 0u), " not found=", std::exchange(mf.groupLost, 0u), std::exchange(mf.lostWhat, std::string()), glows));
+  }
+
+  // The marks drawn in this frame, each where the engine put it (nativeMarkNote).
+  static bool nativeMarkRecord(NativeMark& mark, uint64_t key, const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh, ID3D11DeviceContext* ctx) {
+    AxisAlignedBoundingBox box;
+    const size_t count = mark.vertices.size() / mark.stride;
+    const auto position = [&](size_t v) { Vector3 p; std::memcpy(&p, mark.vertices.data() + v * mark.stride + mark.positionAt, 12); return p; };
+    if (mark.raised) {   // drawn over its surface by a depth bias: stands out a little, as the level's own do (nativeWorldBuild)
+      std::vector<Vector3> out(count);
+      for (size_t t = 0; t + 2 < mark.indices.size(); t += 3) {
+        const Vector3 a = position(mark.indices[t]);
+        const Vector3 n = cross(position(mark.indices[t + 2]) - a, position(mark.indices[t + 1]) - a);
+        for (size_t k = 0; k < 3; ++k) out[mark.indices[t + k]] += n;
+      }
+      for (size_t v = 0; v < count; ++v) {
+        const float size = length(out[v]);
+        if (!(size > 0.0f)) continue;
+        const Vector3 p = position(v) + out[v] * (0.03125f / size);
+        std::memcpy(mark.vertices.data() + v * mark.stride + mark.positionAt, &p, 12);
+      }
+    }
+    for (size_t v = 0; v < count; ++v) {
+      const Vector3 p = position(v);
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+      for (int c = 0; c < 3; ++c) { box.minPos[c] = std::min(box.minPos[c], p[c]); box.maxPos[c] = std::max(box.maxPos[c], p[c]); }
+    }
+    Com<ID3D11Device> dev;
+    ctx->GetDevice(&dev);
+    CD3D11_BUFFER_DESC vd(UINT(mark.vertices.size()), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE), id(UINT(mark.indices.size() * 4u), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE);
+    const D3D11_SUBRESOURCE_DATA vdata = { mark.vertices.data(), 0, 0 }, idata = { mark.indices.data(), 0, 0 };
+    if (FAILED(dev->CreateBuffer(&vd, &vdata, &mark.vb)) || FAILED(dev->CreateBuffer(&id, &idata, &mark.ib))) return false;
+    auto* const vb = static_cast<D3D11Buffer*>(mark.vb.ptr());
+    auto* const ib = static_cast<D3D11Buffer*>(mark.ib.ptr());
+    NativeFeed::Record& r = mark.record;
+    r.model = NativeModelFeed::kModel;
+    r.material = mark.material;
+    r.vb = reinterpret_cast<uint64_t>(vb);
+    r.ib = reinterpret_cast<uint64_t>(ib);
+    const DxvkBufferSlice slice = vb->GetBufferSlice(0);
+    RasterGeometry& g = r.dcs.modifyGeometryData();
+    g.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    g.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    g.forceCullBit = true;
+    g.positionBuffer = RasterBuffer(slice, mark.positionAt, mark.stride, VK_FORMAT_R32G32B32_SFLOAT);
+    if (mark.normal != VK_FORMAT_UNDEFINED) g.normalBuffer = RasterBuffer(slice, mark.normalAt, mark.stride, mark.normal);
+    if (mark.colour != VK_FORMAT_UNDEFINED) g.color0Buffer = RasterBuffer(slice, mark.colourAt, mark.stride, mark.colour);
+    g.texcoordBuffer = RasterBuffer(slice, mark.uvAt, mark.stride, mark.uv);
+    g.indexBuffer = RasterBuffer(ib->GetBufferSlice(0), 0u, 4u, VK_INDEX_TYPE_UINT32);
+    g.vertexCount = uint32_t(count);
+    g.indexCount = r.params.indexCount = uint32_t(mark.indices.size());
+    g.boundingBox = box;
+    r.params.instanceCount = 1;
+    Future<GeometryHashes> hashes = hashMesh(g, g.vertexCount);
+    if (!hashes.valid()) return false;
+    g.hashes = hashes.get();
+    DrawCallState& d = r.dcs;
+    d.usesVertexShader = d.usesPixelShader = true;
+    d.vertexShaderInfo = d.pixelShaderInfo = ShaderProgramInfo { 4, 0 };
+    d.zEnable = true;
+    d.zWriteEnable = false;
+    d.cameraType = CameraType::Unknown;
+    const uint64_t name[2] = { 0x4E4D41524Bull, key };
+    d.residentKey = d.residentIdentity = XXH64(name, sizeof(name), 0ull);
+    d.residentSrcVertexBuffer = r.vb;
+    d.residentSrcIndexBuffer = r.ib;
+    d.modifyTransformData().stablePropId = d.residentKey;
+    mark.vertices = { };
+    mark.indices = { };
+    return nativePropDress(r, buildMaterial);
+  }
+  template<typename SetView>
+  static void nativeMarksSubmit(uint32_t& id, bool log, const SetView& setView, const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh,
+                                ID3D11DeviceContext* ctx, std::vector<NativeFeed::Record*>& native) {
+    NativeMarkFeed& mf = nativeMarkFeed();
+    const size_t drawn = mf.seen.size();
+    uint32_t failed = 0u;
+    for (const auto& s : mf.seen) {
+      NativeMark& mark = *s.second;
+      mark.seen = false;
+      const bool still = mark.unseen <= 1u && std::exchange(mark.last, mark.at) == mark.at;
+      mark.last = mark.at;
+      mark.unseen = 0u;
+      if (!std::exchange(mark.made, true)) mark.usable = nativeMarkRecord(mark, s.first, buildMaterial, hashMesh, ctx);
+      if (!mark.usable) { ++failed; continue; }   // its draws come again from the next frame on
+      NativeFeed::Record& r = mark.record;
+      const bool dressed = nativeMaterialLook(*r.material) != r.look;
+      if (dressed && !nativePropDress(r, buildMaterial)) { ++failed; continue; }
+      r.kept = std::make_shared<DrawWorkItem>();
+      r.kept->params = r.params;
+      r.kept->dcs = r.dcs;
+      DrawCallState& d = r.kept->dcs;
+      r.kept->seq = d.drawCallID = ++id;
+      d.residentGenHash = r.look;
+      d.residentPredictHit = still && !dressed;
+      DrawCallTransforms& td = d.modifyTransformData();
+      setView(td);
+      const std::array<float, 12>& m = mark.at;
+      td.objectToWorld = Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f), Vector4(m[2], m[6], m[10], 0.0f), Vector4(m[3], m[7], m[11], 1.0f));
+      td.objectToView = td.worldToView * td.objectToWorld;
+      native.push_back(&r);
+    }
+    mf.seen.clear();
+    for (auto m = mf.marks.begin(); m != mf.marks.end();)
+      m = ++m->second.unseen > 64u ? mf.marks.erase(m) : std::next(m);
+    if (!log) return;
+    std::string left;
+    for (const auto& l : mf.left) left += str::format("\n  left to its draws: ", l.second, "x ", l.first);
+    Logger::warn(str::format("[NativeMark] in this frame=", drawn, " failed=", failed, " known=", mf.marks.size(), " | since then: draws=", mf.drawn, " new=", mf.fresh, left));
+    mf.drawn = mf.fresh = 0u;
+    mf.left.clear();
+  }
+
+  // The moving parts of the level drawn in this frame, each where the engine put it. One drawn for the first time gets its
+  // records here, and keeps its draws until then.
+  template<typename SetView>
+  static void nativePartsSubmit(NativeWorldFeed& wf, const NativeWorld& w, uint32_t& id, const SetView& setView, const NativeMaterialBuilder& buildMaterial,
+                                const NativeMeshHasher& hashMesh, ID3D11DeviceContext* ctx, std::vector<NativeFeed::Record*>& native) {
+    if (w.meshes == nullptr || w.meshes != wf.meshes)
+      return;
+    for (NativeWorldPart* const part : wf.partsSeen) {
+      part->seen = false;
+      const bool still = std::exchange(part->last, part->at) == part->at;
+      const std::array<float, 12>& m = part->at;
+      for (NativeFeed::Record& r : part->records) {
+        const bool dressed = nativeMaterialLook(*r.material) != r.look;
+        if (dressed) nativePropDress(r, buildMaterial);
+        r.kept = std::make_shared<DrawWorkItem>();
+        r.kept->params = r.params;
+        r.kept->dcs = r.dcs;
+        DrawCallState& d = r.kept->dcs;
+        r.kept->seq = d.drawCallID = ++id;
+        d.residentGenHash = r.look;
+        d.residentPredictHit = still && !dressed;
+        DrawCallTransforms& td = d.modifyTransformData();
+        setView(td);
+        td.objectToWorld = Matrix4(Vector4(m[0], m[4], m[8], 0.0f), Vector4(m[1], m[5], m[9], 0.0f), Vector4(m[2], m[6], m[10], 0.0f), Vector4(m[3], m[7], m[11], 1.0f));
+        td.objectToView = td.worldToView * td.objectToWorld;
+        native.push_back(&r);
+      }
+    }
+    wf.partsSeen.clear();
+    std::deque<NativeWorldPart> fresh;
+    {
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      for (auto& p : notes.parts) {
+        if (p.second.taken) continue;
+        p.second.taken = true;
+        if (p.second.count == 0u || p.second.count > 0xFFFFu || wf.parts.size() + fresh.size() >= 0xFFFFu) continue;
+        fresh.emplace_back();
+        fresh.back().model = p.first.first;
+        fresh.back().entity = p.first.second;
+        fresh.back().first = p.second.first;
+        fresh.back().count = p.second.count;
+      }
+    }
+    for (NativeWorldPart& p : fresh) {
+      wf.parts.push_back(std::move(p));
+      nativeWorldBuild(wf, w, ctx, buildMaterial, hashMesh, &wf.parts.back());
+    }
   }
 
   // What the scene has already and found unchanged is done. The rest goes on with this frame's draws.
@@ -41781,12 +43580,10 @@ namespace dxvk {
   // makes the prop pop to and fro (2026-12-26: 2,381 times in 25 s, a sign beside the player among them). Tracing the best
   // level costs little, and the scene is spared the swap: a new object without a past, and a new BLAS.
   static void nativePropsSubmit(std::vector<DrawWorkItem>& items, uint32_t frame, bool (*isPrepass)(const DrawCallState&),
-                                const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh, ID3D11DeviceContext* ctx,
-                                SceneManager& scene, std::vector<NativeFeed::Record*>& native) {
+                                const NativeMaterialBuilder& buildMaterial, const NativeMeshHasher& hashMesh, void (*keepUnseen)(DrawCallState&),
+                                ID3D11DeviceContext* ctx, SceneManager& scene, std::vector<NativeFeed::Record*>& native) {
     NativeFeed& nf = nativeFeed();
     std::lock_guard<std::mutex> lk(nf.mu);
-    if (items.empty() && nativeModelFeed().seen.empty())
-      return;
     nf.begin(frame);
     nf.hasViewer = false;
     if (!NativePropOptions::nativeStaticProps() || nf.props.empty()) {
@@ -41838,6 +43635,7 @@ namespace dxvk {
       nf.nHeld = 0u;
       nf.gone = 0.0f;   // look at every prop
       nf.shown.assign(nf.props.size(), uint8_t(0));
+      for (NativeFeed::Ship& s : nf.ships) s.here = false;
       const auto forget = [](NativeFeed::Record& r) {
         r.enrolled = r.relist = r.moved = r.queued = r.held = false;
         r.placed.clear();
@@ -41870,19 +43668,22 @@ namespace dxvk {
     }
     if (log) {
       nativeLeftLog(items, wf);
+      smallPathLog(items);
+      nativeBlendLog(items, buildMaterial, hashMesh);
       EnginePlaces& ep = g_enginePlaces;
       std::lock_guard<std::mutex> lkPlaces(ep.mu);
       Logger::warn(str::format("[NativePlaces] objects=", ep.tracks.size(), " places noted=", ep.noted, " again in one frame=", ep.again, " elsewhere=", std::exchange(g_enginePlaceClashes, 0u),
         " | moving instances: named=", ep.found, " first seen=", ep.fresh, " not in the engine's list=", ep.unknown));
       ep.noted = ep.again = ep.found = ep.fresh = ep.unknown = 0u;
     }
-    const auto recordOf = [&](const NativeFeed::Part& part, uint8_t skin) -> NativeFeed::Record& {
-      NativeFeed::Record& r = nf.records[{ part.id, skin }];
+    const auto recordOf = [&](const NativeFeed::Part& part, uint8_t skin, int ship) -> NativeFeed::Record& {
+      NativeFeed::Record& r = nf.records[{ part.id, skin, ship }];
       if (!r.tried) {
         r.tried = true;
         r.model = part.model;
         r.skin = skin;
-        r.usable = nativeMeshRecord(nativePropMesh(nf, part, skin), uint64_t(uint32_t(part.id)), skin, r, buildMaterial, hashMesh);
+        r.ship = ship;
+        r.usable = nativeMeshRecord(nativePropMesh(nf, part, skin), uint64_t(ship + 1) << 32 | uint32_t(part.id), skin, r, buildMaterial, hashMesh);
         if (!r.usable)   // its draws keep coming the old way
           Logger::warn(str::format("[NativeFeed] no record: ", static_cast<const char*>(nf.src[nf.byModel[size_t(part.model)][0]].model) + 4, " lod=", part.lod, " skin=", uint32_t(skin)));
       }
@@ -41890,11 +43691,12 @@ namespace dxvk {
     };
     // Whether a prop comes from its records. If not, from its draws: all of it, at any level.
     const auto isWhole = [&](const NativeFeed::Prop& p) {
-      const auto w = nf.whole.emplace(std::make_pair(p.model, p.skin), true);
+      const auto w = nf.whole.emplace(std::make_pair(p.model, p.skin), uint8_t(2u));
       if (w.second) {
         const std::vector<NativeFeed::Part>& parts = nf.partsOf[size_t(p.model)];
         for (const NativeFeed::Part& part : parts)
-          if (part.lod == parts.front().lod && !recordOf(part, p.skin).usable) w.first->second = false;
+          if (part.lod == parts.front().lod && !recordOf(part, p.skin, p.ship).usable)
+            w.first->second = std::min(w.first->second, uint8_t(nativeMeshSeeThrough(nativePropMesh(nf, part, p.skin)) ? 1u : 0u));
       }
       return w.first->second;
     };
@@ -41916,7 +43718,7 @@ namespace dxvk {
         const int i = nf.find(part->second.model, single ? td.objectToWorld : (*td.instancesToObject)[k]);
         if (i < 0) continue;
         found.push_back(i);
-        usable = usable && isWhole(nf.props[size_t(i)]);
+        usable = usable && isWhole(nf.props[size_t(i)]) > (it.dcs.getMaterialData().blendMode.enableBlending ? 1u : 0u);
       }
       if (found.empty()) {   // the same model, moved by a script
         ++nUnlisted;
@@ -41947,7 +43749,17 @@ namespace dxvk {
       };
       setView(nf.viewer.modifyTransformData());
       nf.hasViewer = true;
-      nativeModelsSubmit(id, log, setView, buildMaterial, hashMesh, ctx, native);
+      for (const NativeWorldPart* const part : wf.partsSeen) {   // the ships drawn in this frame, and where
+        const int number = part->model[4] == '*' ? std::atoi(reinterpret_cast<const char*>(part->model) + 5) : 0;
+        for (NativeFeed::Ship& s : nf.ships) {
+          if (s.number != number) continue;
+          s.at = part->at;
+          s.seen = nf.pass;
+        }
+      }
+      nativeModelsSubmit(id, log, setView, buildMaterial, hashMesh, keepUnseen, ctx, native);
+      nativeMarksSubmit(id, log, setView, buildMaterial, hashMesh, ctx, native);
+      nativePartsSubmit(wf, world, id, setView, buildMaterial, hashMesh, ctx, native);
       Vector3 cam;   // this frame's own: g_engineMainCamOrigin stands still while the 3D sky is out of view
       for (int c = 0; c < 3; ++c)
         cam[c] = -(view.worldToView[c][0] * view.worldToView[3][0] + view.worldToView[c][1] * view.worldToView[3][1] + view.worldToView[c][2] * view.worldToView[3][2]);
@@ -41969,50 +43781,77 @@ namespace dxvk {
         look.push_back(nf.due.top().second);
       nLooked = uint32_t(look.size());
       std::vector<NativeFeed::Record*> relist;
-      for (const int i : look) {
+      // `moved`: it stands elsewhere than the scene has it.
+      const auto show = [&](int i, bool in, bool moved) {
         const NativeFeed::Prop& p = nf.props[size_t(i)];
+        if (nf.shown[size_t(i)] != uint8_t(in)) {
+          nf.shown[size_t(i)] = uint8_t(in);
+          ++nf.changes[i];
+        } else if (!in || !moved) {
+          return;
+        }
         const std::vector<NativeFeed::Part>& parts = nf.partsOf[size_t(p.model)];
-        if (parts.empty()) continue;
-        const float left = p.fade * gone - length(p.pos - cam);
-        const bool in = left > 0.0f && isWhole(p);
-        nf.due.push({ nf.travelled + std::abs(double(left)), i });
-        if (nf.shown[size_t(i)] == uint8_t(in)) continue;
-        nf.shown[size_t(i)] = uint8_t(in);
-        ++nf.changes[i];
         for (const NativeFeed::Part& part : parts) {
           if (part.lod != parts.front().lod) continue;
-          NativeFeed::Record& r = recordOf(part, p.skin);
-          if (!r.usable || r.relist) continue;
+          NativeFeed::Record& r = recordOf(part, p.skin, p.ship);
+          if (!r.usable || r.relist || !nf.inScene(i, r.material->blended())) continue;
           r.relist = true;
           relist.push_back(&r);
+        }
+      };
+      for (const int i : look) {
+        const NativeFeed::Prop& p = nf.props[size_t(i)];
+        if (p.ship >= 0 || nf.partsOf[size_t(p.model)].empty()) continue;
+        const float left = p.fade * gone - length(p.pos - cam);
+        nf.due.push({ nf.travelled + std::abs(double(left)), i });
+        show(i, left > 0.0f && isWhole(p) != 0u, false);
+      }
+      // A ship's props are there while the ship is: in the frames that draw it, like its hull.
+      for (NativeFeed::Ship& s : nf.ships) {
+        const bool here = s.seen == nf.pass;
+        const bool moved = here && s.at != s.last;
+        if (here == s.here && !moved && went == 0.0f && look.empty()) continue;
+        s.here = here;
+        const Matrix4 at = NativeFeed::Ship::matrix(s.at);
+        for (const int i : s.props) {
+          const NativeFeed::Prop& p = nf.props[size_t(i)];
+          if (nf.partsOf[size_t(p.model)].empty()) continue;
+          show(i, here && p.fade * gone > length((at * p.m)[3].xyz() - cam) && isWhole(p) != 0u, moved);
         }
       }
       for (NativeFeed::Record* const r : relist) {
         r->relist = false;
         if (!r->enrolled) enrol(*r);
-        std::vector<Matrix4> where;
+        std::vector<Matrix4> where, before;
         std::vector<float> fades;
+        const NativeFeed::Ship* const ship = r->ship >= 0 ? &nf.ships[size_t(r->ship)] : nullptr;
+        const Matrix4 now = ship != nullptr ? NativeFeed::Ship::matrix(ship->at) : Matrix4();
+        const Matrix4 last = ship != nullptr ? NativeFeed::Ship::matrix(ship->last) : Matrix4();
         // The levels have props that stand twice in the same place. The scene makes one object of them, so it never had as
         // many as it was given, and took the whole record for changed in every frame.
         std::unordered_map<uint64_t, size_t> at;
         r->placed.clear();
         for (const int i : nf.byModel[size_t(r->model)]) {
           const NativeFeed::Prop& p = nf.props[size_t(i)];
-          if (p.skin != r->skin || nf.shown[size_t(i)] == 0u) continue;
+          if (p.skin != r->skin || p.ship != r->ship || nf.shown[size_t(i)] == 0u) continue;
           const auto first = at.emplace(XXH64(&p.m, sizeof(p.m), 0ull), where.size());
           if (!first.second) {
             fades[first.first->second] = std::max(fades[first.first->second], p.fade);
             continue;
           }
           r->placed.push_back(i);
-          where.push_back(p.m);
+          where.push_back(ship != nullptr ? now * p.m : p.m);
+          if (ship != nullptr) before.push_back(last * p.m);
           fades.push_back(p.fade);
         }
         queue(*r);   // lets go of it, also when nothing is left of it
         r->moved = true;
         r->where = where.empty() ? nullptr : std::make_shared<const std::vector<Matrix4>>(std::move(where));
         r->fades = fades.empty() ? nullptr : std::make_shared<const std::vector<float>>(std::move(fades));
+        r->before = before.empty() ? nullptr : std::make_shared<const std::vector<Matrix4>>(std::move(before));
       }
+      for (NativeFeed::Ship& s : nf.ships)
+        if (s.here) s.last = s.at;
       nf.work.erase(std::remove_if(nf.work.begin(), nf.work.end(), [](NativeFeed::Record* r) {
         if (r->where == nullptr) r->queued = false;
         return !r->queued;
@@ -42036,21 +43875,25 @@ namespace dxvk {
         it.dcs.residentPredictHit = !moved && !dressed;   // the resident scene keeps it as it is
         DrawCallTransforms& td = it.dcs.modifyTransformData();
         setView(td);
-        td.prevInstancesToObjectOwner = td.instancesToObject = r.where;
-        td.prevInstancesToObject = td.instancesToObject.get();
+        td.instancesToObject = r.where;
+        td.prevInstancesToObjectOwner = moved && r.before != nullptr ? r.before : r.where;   // the scene finds each by it
+        td.prevInstancesToObject = td.prevInstancesToObjectOwner.get();
         td.instancesFadeDistance = r.fades;
         native.push_back(&r);
       }
     }
     if (log) {
-      Logger::warn(str::format("[NativeWorld] pieces=", wf.records.size(), " engine draws skipped=", wf.skipped));
-      wf.skipped = 0u;
+      Logger::warn(str::format("[NativeWorld] pieces=", wf.records.size(), " engine draws skipped=", wf.skipped, " indices not readable=", wf.unread));
+      Logger::warn(str::format("[NativeWorld] moving parts known=", wf.parts.size(), " engine draws skipped=", wf.partSkipped, " elsewhere=", wf.partLost));
+      wf.skipped = wf.unread = wf.partSkipped = wf.partLost = 0u;
     }
     if (log)
       Logger::warn(str::format("[NativeFeed] f=", frame, " zoom=", tf2::g_propFadeScale.load(std::memory_order_relaxed), " props=", nf.props.size(), " records=", nf.records.size(),
         " | held=", nf.nHeld, " shown to the scene=", native.size(), " moved=", nMoved, " dressed=", nDressed, " distances checked=", nLooked, " camera=", inView,
         " | engine draws skipped=", nf.nSkipped, " dropped=", covered.size(), " arrived=", nDraws, " single=", nSingle, " mixed=", nMixed, " unlisted=", nUnlisted,
-        " prepass=", nf.nCov, " noTarget=", nf.nNoRt));
+        " prepass=", nf.nCov, " noTarget=", nf.nNoRt,
+        " | ships here=", std::count_if(nf.ships.begin(), nf.ships.end(), [](const NativeFeed::Ship& s) { return s.here; }), " of ", nf.ships.size(),
+        " props on them=", std::count_if(nf.props.begin(), nf.props.end(), [&](const NativeFeed::Prop& p) { return p.ship >= 0 && nf.shown[size_t(&p - nf.props.data())] != 0u; })));
     nf.nCov = nf.nNoRt = nf.nSkipped = 0;
     if (log) {   // standing still, nothing may change: whatever does is what pops
       uint32_t total = 0, most = 0;
@@ -42085,10 +43928,13 @@ namespace dxvk {
     // [XfDefer] B3: `staged` counts toward emptiness. A frame in which every
     // captured draw routed would have an empty `items` and a full `staged`, and
     // the old guard would have returned and silently dropped the whole frame.
-    if (!m_geoBatch || (m_geoBatch->items.empty()
-                        && m_geoBatch->staged.empty()
-                        && m_geoBatch->replayArena.empty()))
+    // The same goes for a frame that needs none of its draws, as the engine's own data stood in for all of them: until
+    // 2026-12-28 every second frame lost the whole scene that way, as soon as the last six draws were converted.
+    if ((!m_geoBatch || (m_geoBatch->items.empty()
+                         && m_geoBatch->staged.empty()
+                         && m_geoBatch->replayArena.empty())) && !m_remixActiveThisFrame.load(std::memory_order_acquire))
       return;
+    m_geoBatch = m_geoBatch ? std::move(m_geoBatch) : std::make_unique<GeometryBatchArena>();
 
     // ==================================================================
     // [XfDefer] B3: MERGE THE CHAIN'S ARENA IN, IN DRAW ORDER.
@@ -42173,8 +44019,8 @@ namespace dxvk {
     // itemPeak of ~5 ms the ~6.5 ms critical path at 1x is already near its floor.
     // Balancing is finished as an avenue; the individual draws have to get cheaper.
     static constexpr uint32_t kChunksPerWorker = 1;
-    const uint32_t chunks  = std::min(workers * kChunksPerWorker, n);
-    const uint32_t chunkSz = (n + chunks - 1u) / chunks;
+    const uint32_t chunks  = std::max(1u, std::min(workers * kChunksPerWorker, n));   // n may be 0: all from the engine
+    const uint32_t chunkSz = std::max(1u, (n + chunks - 1u) / chunks);
 
     auto runOne = [this](uint32_t i, BjItemBreak& br) {
         // [BatchJoin] progress heartbeat — bumped by whichever thread runs this
@@ -42441,11 +44287,11 @@ namespace dxvk {
       [](const DrawCallState& d) { return d.getMaterialData().sourcePsWritesCoverageMask; },
       std::bind(&nativeMaterialBuild<MatSnapshot, D3D11Rtx, decltype(&D3D11Rtx::FillMaterialData)>, this, &D3D11Rtx::FillMaterialData, m_context,
                 m_context->m_device.ptr(), getDefaultSampler(), std::placeholders::_1, std::placeholders::_2),
-      std::bind(&D3D11Rtx::ComputeGeometryHashes, this, std::placeholders::_1, std::placeholders::_2, 0u, std::placeholders::_2), m_context,
-      sceneManager, native);
+      std::bind(&D3D11Rtx::ComputeGeometryHashes, this, std::placeholders::_1, std::placeholders::_2, 0u, std::placeholders::_2),
+      [](DrawCallState& d) { d.setCategory(InstanceCategories::IgnoreAntiCulling, true); }, m_context, sceneManager, native);
     const auto tShard = std::chrono::steady_clock::now();
 
-    if (shardOn && n > 0) {
+    if (shardOn) {   // also without a draw: it is what shows the engine's objects and keeps the held ones
       static thread_local livestate::LiveTlsCache<std::vector<SceneManager::ShardedDrawBatchItem>> sShardBatch;
       sShardBatch.clear();
       sShardBatch.reserve(items.size() + native.size());
@@ -42960,10 +44806,26 @@ namespace dxvk {
     return rt.BlendEnable && rt.SrcBlend == D3D11_BLEND_ONE && rt.DestBlend == D3D11_BLEND_INV_SRC_ALPHA;
   }
 
+  // The same formula blended ONE + ONE, without fades: the flames of engines (PS e89bfdfa, 09e68729). Those with fades are
+  // engineAdditiveFade's. The colour is read at the mesh's own coordinates and only the opacity mask at uv1, which makes the
+  // flame flicker: it hardly changes across the flame, only with time.
+  static bool drawsAdditiveSheet(const D3D11CommonShader* psc, D3D11BlendState* blend) {
+    if (psc == nullptr || blend == nullptr || psc->FindResourceSlot("albedoTexture") == UINT32_MAX
+        || psc->FindResourceSlot("normalTexture") != UINT32_MAX || psc->FindResourceSlot("emissiveTexture") != UINT32_MAX
+        || psc->FindResourceSlot("uvDistortionTexture") != UINT32_MAX || psc->FindResourceSlot("layerBlendTexture") != UINT32_MAX
+        || !psc->ReadsCBField("CBufUberStatic", "c_albedoTint")
+        || psc->ReadsCBField("CBufUberStatic", "c_alphaDistanceFadeScale") || psc->ReadsCBField("CBufUberStatic", "c_alphaEdgeFadeExponent")) return false;
+    D3D11_BLEND_DESC1 state = {};
+    blend->GetDesc1(&state);
+    const auto& rt = state.RenderTarget[0];
+    return rt.BlendEnable && rt.BlendOp == D3D11_BLEND_OP_ADD && rt.SrcBlend == D3D11_BLEND_ONE && rt.DestBlend == D3D11_BLEND_ONE;
+  }
+
   template<typename Snap>
   static void captureUnlitSheet(const Snap& snap, const D3D11CommonShader* psc,
                                 Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail) {
-    if (!drawsUnlitSheet(psc, snap.omCbState.ptr())) return;
+    const bool additive = drawsAdditiveSheet(psc, snap.omCbState.ptr());
+    if (!additive && !drawsUnlitSheet(psc, snap.omCbState.ptr())) return;
     const bool scrolls = psc->ReadsCBField("CBufUberStatic", "c_uv1RotScaleX");
     const auto view = [&](const char* name) {
       const uint32_t s = psc->FindResourceSlot(name);
@@ -43009,6 +44871,14 @@ namespace dxvk {
       std::memcpy(d.uv2X, d.uv1X, sizeof(d.uv1X));
       std::memcpy(d.uv2Y, d.uv1Y, sizeof(d.uv1Y));
       std::memcpy(d.uv2T, d.uv1T, sizeof(d.uv1T));
+    }
+    if (additive && snap.albedoAt != 1u) {
+      d.uv1X[0] = d.uv1Y[1] = 1.0f;
+      d.uv1X[1] = d.uv1Y[0] = d.uv1T[0] = d.uv1T[1] = 0.0f;
+      // ponytail: some read the mask at the place on the screen, bent by uvDistortion2Texture. At the scales the game
+      // gives them (0.001, 0.01) that moves it by 3 of the mask's 256 rows at most, so here it is the same all over.
+      if (psc->FindResourceSlot("uvDistortion2Texture") != UINT32_MAX)
+        d.uv2X[0] = d.uv2X[1] = d.uv2Y[0] = d.uv2Y[1] = 0.0f;
     }
     for (int i = 0; i < 2; ++i) {   // the shader is handed uv3 relative to uv1, which is then exactly the tint
       d.uv3X[i] = tint[0] * d.uv1X[i] + tint[1] * d.uv1Y[i];
@@ -43126,9 +44996,20 @@ namespace dxvk {
     const Rc<DxvkImageView> mask = view(drawsCockpitScreen(psc) ? "CockpitScreenMaskTexture" : "opacityMultiplyTexture");
     // The pixel shaders only declare the colour when they use it.
     const bool vertexAlpha = psc->GetInputSemanticComponentType("COLOR", 0) != D3D11CommonShader::InputCompType_Unknown;
-    if (albedo == nullptr || (mask == nullptr && !vertexAlpha)) return;
+    // Where c_useAlphaModulateSpecular is 0 the shader divides its reflections by the opacity before it multiplies all by it:
+    // clear glass (PS f20e4839) shines as strongly as solid glass.
+    float modulated = 1.0f;
+    const auto loc = psc->FindCBField("CBufUberStatic", "c_useAlphaModulateSpecular");
+    if (loc && loc->used && loc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT && !drawsCockpitScreen(psc)) {
+      const uint8_t* base = snap.cbBase(loc->slot);
+      const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset;
+      if (base != nullptr && at + sizeof(modulated) <= snap.cbByteWidth(loc->slot)) std::memcpy(&modulated, base + at, sizeof(modulated));
+    }
+    const bool shines = modulated == 0.0f;
+    if (albedo == nullptr || (mask == nullptr && !vertexAlpha && !shines)) return;
     // ponytail: the mask is read at the albedo's own coordinates, as in every lit shader seen.
     UvDistortion d = {};
+    d.intensity[0] = shines ? 1.0f : 0.0f;
     d.uv1X[0] = d.uv1Y[1] = d.uv2X[0] = d.uv2Y[1] = d.uv3X[0] = d.uv3Y[1] = 1.0f;
     d.intensity2[0] = vertexAlpha ? 1.0f : 0.0f;
     d.intensity2[1] = -4096.0f;
@@ -43212,6 +45093,18 @@ namespace dxvk {
     return color;
   }
 
+  // The same with its opacity.
+  template<typename Snap>
+  static Vector4 instanceModulation(const Snap& snap, const D3D11CommonShader* psc) {
+    Vector4 color(1.0f, 1.0f, 1.0f, 1.0f);
+    const auto loc = psc->FindCBField("CBufModelInstance", "c_modelInst");
+    if (!loc || !loc->used || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return color;
+    const uint8_t* base = snap.cbBase(loc->slot);
+    const size_t at = size_t(snap.ps.constantBuffers[loc->slot].constantOffset) * 16 + loc->offset + 96;
+    if (base != nullptr && at + sizeof(color) <= snap.cbByteWidth(loc->slot)) std::memcpy(&color, base + at, sizeof(color));
+    return color;
+  }
+
   // What a shield's c_albedoTint is divided by, to fit in the 8 bits of the texture factor.
   static float shieldTintScale(const Vector3& tint) {
     const float brightest = std::max(tint.x, std::max(tint.y, tint.z));
@@ -43237,10 +45130,24 @@ namespace dxvk {
     return (litLayerOpacity(snap, psc) << 24) | (pack(tint.x * color.x) << 16) | (pack(tint.y * color.y) << 8) | pack(tint.z * color.z);
   }
 
-  // The material shader reads a glow sheet's factor itself, so the texture stage must not.
+  // The material shader reads a glow sheet's factor itself, so the texture stage must not. An unlit sheet's is the colour
+  // and opacity the game gives this one model: they fade, and the table of UvDistortion entries has no room for every step.
   template<typename Snap>
   static void applyGlowSheet(const Snap& snap, const D3D11CommonShader* psc, uint32_t& tFactor,
-                             RtTextureArgSource& colorArg2, RtTextureArgSource& alphaArg2) {
+                             RtTextureArgSource& colorArg2, RtTextureArgSource& alphaArg2, const UvDistortion* entry) {
+    if (snap.twoTexture != nullptr) {
+      tFactor = twoTextureFactor(*snap.twoTexture, snap.colour);
+      colorArg2 = alphaArg2 = RtTextureArgSource::None;
+      return;
+    }
+    if ((entry != nullptr && entry->intensity2[1] == -2048.0f) || drawsAdditiveSheet(psc, snap.omCbState.ptr())) {
+      const Vector4 c = instanceModulation(snap, psc);
+      // ponytail: 8 bits, so a colour above 1 is cut there.
+      const auto pack = [](float v) { return uint32_t(std::lround(std::clamp(std::isfinite(v) ? v : 1.0f, 0.0f, 1.0f) * 255.0f)); };
+      tFactor = (pack(c.w) << 24) | (pack(c.x) << 16) | (pack(c.y) << 8) | pack(c.z);
+      colorArg2 = alphaArg2 = RtTextureArgSource::None;
+      return;
+    }
     if (!drawsGlowSheetOrShield(psc, snap.omCbState.ptr())) return;
     tFactor = glowSheetFactor(snap, psc);
     colorArg2 = alphaArg2 = RtTextureArgSource::None;
@@ -43354,6 +45261,10 @@ namespace dxvk {
   static void captureUvDistortion(const Snap& snap, const D3D11CommonShader* psc,
                                   Vector2& entry, TextureRef& distortion, TextureRef& distortion2, TextureRef& detail, TextureRef& metallic) {
     if (psc == nullptr) return;
+    if (snap.twoTexture != nullptr) {
+      captureTwoTexture(*snap.twoTexture, entry, distortion, distortion2, detail);
+      return;
+    }
     if (drawsGlowLayer(psc, snap.omCbState.ptr())) {
       captureGlowLayer(snap, psc, entry, distortion, distortion2, detail);
       return;
@@ -44691,7 +46602,7 @@ namespace dxvk {
                 float tint[3] = { 0.f, 0.f, 0.f };
                 std::memcpy(tint, base + cbBaseOff + tintLoc->offset, 12);
                 mat.sourceEmissiveTint = Vector3(tint[0], tint[1], tint[2])
-                  * (drawsGlowSheetOrShield(cs, snap.omCbState.ptr()) ? instanceColor(snap, cs) : Vector3(1.0f));
+                  * (snap.glowTinted || drawsGlowSheetOrShield(cs, snap.omCbState.ptr()) ? instanceColor(snap, cs) : Vector3(1.0f));
                 // Used flag plus non-zero magnitude â†’ material is genuinely
                 // emissive. A `used=1, tint=(0,0,0)` material is one whose
                 // PS reads the field but is currently configured dark (e.g.
@@ -46056,8 +47967,9 @@ namespace dxvk {
     const bool litLayer = additiveFade == 0 && ps.shader != nullptr && applyLitLayerOpacity(snap, ps.shader->GetCommonShader(),
       mat.tFactor, mat.textureAlphaArg2Source, mat.textureAlphaOperation, mat.sourceAlbedoIsPremultiplied);
     applyGlowSheet(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
-      mat.tFactor, mat.textureColorArg2Source, mat.textureAlphaArg2Source);
-    mat.diffuseColorSource      = RtTextureArgSource::None;
+      mat.tFactor, mat.textureColorArg2Source, mat.textureAlphaArg2Source,
+      mat.screenSpaceEmissiveMaskTexture.isValid() && !mat.hasScreenSpaceEmissive ? UvDistortion::find(uint32_t(mat.screenSpaceEmissiveUv1RotScaleX.x)) : nullptr);
+    mat.diffuseColorSource     = RtTextureArgSource::None;
     mat.specularColorSource     = RtTextureArgSource::None;
 
     // --- Blend state ---
@@ -46154,6 +48066,10 @@ namespace dxvk {
     // from a prior draw), then read the live per-draw value out of the
     // mapped cbuffer. The shader's clip keeps the pixel when alpha >= ref,
     // hence GREATER_OR_EQUAL.
+    // No if here: a live patch must not move the thread_locals below into another scope.
+    mat.alphaTestReferenceValue = snap.cutout != 0u ? snap.cutout : mat.alphaTestReferenceValue;
+    mat.alphaTestCompareOp      = snap.cutout != 0u ? VK_COMPARE_OP_GREATER_OR_EQUAL : mat.alphaTestCompareOp;
+    mat.alphaTestEnabled        = snap.cutout != 0u || mat.alphaTestEnabled;
     if (!mat.alphaTestEnabled) {
       const auto* psShader = ps.shader.ptr();
       const auto* cs = psShader ? psShader->GetCommonShader() : nullptr;
@@ -46531,6 +48447,91 @@ namespace dxvk {
       else
         ctx->draw(count, 1, start, 0);
     };
+  }
+
+  // The outlines the game puts around objects it wants noticed, such as weapons to pick up. It draws them into pictures of
+  // their own and lays those over the scene at the end (PS 4ef336e5, one card per tile of the screen). Remix's picture
+  // replaces that scene, so they go into the layer over Remix's picture, as particles do.
+  static std::function<void(DxvkContext*)> gameHighlightDraw(const D3D11ContextState& st, UINT count, UINT instances, UINT start, UINT startInstance) {
+    const D3D11CommonShader* const psc = st.ps.shader != nullptr ? st.ps.shader->GetCommonShader() : nullptr;
+    D3D11RenderTargetView* const rtv = st.om.renderTargetViews[0].ptr();
+    if (psc == nullptr || psc->FindCBuffer("CBufHighlightPostProcessStatic") == nullptr || psc->FindResourceSlot("colorBuffer") == UINT32_MAX
+        || rtv == nullptr || rtv->GetImageView() == nullptr
+        || st.om.cbState == nullptr || !st.om.cbState->Desc()->RenderTarget[0].BlendEnable)
+      return nullptr;
+    ONCE(Logger::warn(str::format("[GameHighlight] outlines are laid over the picture, the game's blend=", uint32_t(st.om.cbState->Desc()->RenderTarget[0].SrcBlend),
+      ",", uint32_t(st.om.cbState->Desc()->RenderTarget[0].DestBlend))));
+    return [cExtent = rtv->GetImageView()->mipLevelExtent(0), cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
+            count, instances, start, startInstance] (DxvkContext* ctx) {
+      GameParticles& particles = GameParticles::get();
+      particles.prepare(ctx, cExtent);
+      DxvkBlendMode blend = {};   // the layer's alpha is how much of the scene is left
+      blend.enableBlending = VK_TRUE;
+      blend.colorSrcFactor = VK_BLEND_FACTOR_ONE;
+      blend.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      blend.colorBlendOp   = VK_BLEND_OP_ADD;
+      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
+      blend.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
+      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      ctx->setBlendMode(0, blend);
+      DxvkRenderTargets targets;   // no depth: what is hidden was left out when the outlines were drawn
+      targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
+      ctx->bindRenderTargets(targets);
+      setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
+      ctx->draw(count, instances, start, startInstance);
+    };
+  }
+
+  // [Missed]: every draw with a picture to draw into that the scene did not take, by shader. Particles and heat haze are
+  // shown by layers of their own (captureHeatHaze) and marked so. What is left here is either a pass over the whole
+  // screen or something Remix does not show.
+  static void missedNote(const D3D11ContextState& st, const char* how, uint32_t count, uint32_t instances, uint32_t exitLine, bool captured, bool blocked) {
+    struct Kind { uint32_t draws = 0u, taken = 0u, native = 0u, blocked = 0u; std::string what; };
+    static std::mutex s_mu;
+    static std::map<std::pair<const void*, const void*>, Kind> s_kinds;
+    static auto s_since = std::chrono::steady_clock::now();
+    D3D11RenderTargetView* const rtv = st.om.renderTargetViews[0].ptr();
+    if (st.ps.shader == nullptr || st.vs.shader == nullptr || rtv == nullptr || rtv->GetImageView() == nullptr)
+      return;
+    std::lock_guard<std::mutex> lk(s_mu);
+    Kind& k = s_kinds[{ st.ps.shader.ptr(), rtv->GetImageView()->image().ptr() }];
+    ++k.draws;
+    k.taken += captured ? 1u : 0u;
+    k.native += !captured && exitLine == 1u ? 1u : 0u;
+    k.blocked += blocked ? 1u : 0u;
+    if (k.what.empty() || (!captured && exitLine != 1u && k.what[0] != '!')) {
+      const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+      const auto& target = rtv->GetImageView()->imageInfo();
+      const bool blend = st.om.cbState != nullptr && st.om.cbState->Desc()->RenderTarget[0].BlendEnable;
+      const uint32_t call = joinprobe::currentStudioCall();
+      k.what = str::format(!captured && exitLine != 1u ? "!" : "", "exit=", exitLine, " ps=", psc->GetShader()->getShaderKeyStr().substr(0, 11),
+        " vs=", st.vs.shader->GetCommonShader()->GetShader()->getShaderKeyStr().substr(0, 11), " ", how, " count=", count, "x", instances, " topo=", uint32_t(st.ia.primitiveTopology),
+        " into ", target.extent.width, "x", target.extent.height, "/f", uint32_t(target.format), " depth ", st.rs.viewports[0].MinDepth, "..", st.rs.viewports[0].MaxDepth,
+        blend ? " blended" : " solid", psOnlyBendsBackground(st.ps.shader.ptr()) || psIsSpriteCard(st.ps.shader.ptr()) || st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST ? " (own layer)" : "");
+      if (call != 0u) {
+        NativeModelCalls& mc = nativeModelCalls();
+        std::lock_guard<std::mutex> lkCalls(mc.mu);
+        const NativeModelCall& c = mc.ring[call % mc.ring.size()];
+        if (c.number == call) k.what += str::format(" model=", reinterpret_cast<const char*>(c.header) + 16);
+      }
+      size_t names = 0;
+      for (const auto& n : psc->GetResourceNamesAndSlots())
+        if (n.first.find("ampler") == std::string::npos && ++names <= 6u) k.what += " " + n.first;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_since < std::chrono::seconds(20))
+      return;
+    s_since = now;
+    std::string out;
+    size_t taken = 0u, native = 0u, all = 0u;
+    for (const auto& e : s_kinds) {
+      const Kind& i = e.second;
+      all += i.draws; taken += i.taken; native += i.native;
+      if (i.taken + i.native + i.blocked < i.draws) out += str::format("\n  ", i.draws - i.taken - i.native, " of ", i.draws, " ", i.what);
+    }
+    Logger::warn(str::format("[Missed] in 20 s: draws=", all, " taken=", taken, " from the engine=", native, ". Not taken:", out));
+    s_kinds.clear();
   }
 
   // While a shield is held, what glows in the hand is the shield's: it runs for seconds, and as a muzzle flash it lit
@@ -48601,6 +50602,7 @@ namespace dxvk {
     // wins and the handle stays 0 rather than inheriting a stale renderable.
     m_rsDrawEngineHandle = (upstreamKind == 1u)
       ? 0ull : reinterpret_cast<uint64_t>(joinprobe::currentRenderable());
+    m_rsDrawEngineHandle = m_rsDrawEngineHandle != 0ull || upstreamKind == 1u ? m_rsDrawEngineHandle : skyModelObject(m_context->m_state);
     // Beside it and unconditional for the same reason: residentGeomGenFold
     // reads this to decide whether the producer already proved the index
     // selection, and a dirty-test input must not depend on a probe.
@@ -74498,7 +76500,9 @@ namespace dxvk {
       }
     }
 
-    if (g_engineSkyCamOriginValid != 0u && inSubViewPass) {
+    // Or the draw's own camera is the sky's: inSubViewPass is of the last pass the engine began, not of this draw, and a sky
+    // piece it missed stayed in the sky's own small room, 1000 times too small (2026-12-28, 29 of ~5,300 draws in sp_s2s).
+    if (g_engineSkyCamOriginValid != 0u && (inSubViewPass || dcs.transformData.isSubView)) {
       const float sox = g_engineSkyCamOrigin[0];
       const float soy = g_engineSkyCamOrigin[1];
       const float soz = g_engineSkyCamOrigin[2];
@@ -74762,8 +76766,11 @@ namespace dxvk {
           // Those instances are ~1% ([Perf.UpdInst] xfChg=1%) and they already
           // resolve through the NEAREST stage rather than the exact one, so
           // this leaves them exactly where they were.
-          propId = static_cast<uint64_t>(
-            XXH64(&dcs.transformData.objectToWorld, sizeof(Matrix4), 0xA11CEBABEull));
+          //
+          // 2026-12-27: a moving one is named by the engine after all (skyModelObject), and that comes first.
+          propId = static_cast<uint64_t>(dcs.residentEngineHandle != 0ull
+            ? XXH64(&dcs.residentEngineHandle, sizeof(dcs.residentEngineHandle), 0xA11CEBABEull)
+            : XXH64(&dcs.transformData.objectToWorld, sizeof(Matrix4), 0xA11CEBABEull));
 
           // THE GEOMETRY IDENTITY IS FOLDED ON TOP OF THE MATRIX HASH.
           //
@@ -81523,6 +83530,8 @@ namespace dxvk {
             if (studioDrawInstallHook())
               s_studioDrawInstalled = true;
           }
+
+          brushDrawInstallHook(kEngineHooksEnabled);
 
           static bool s_studioArrayInstalled = false;
           if (kEngineHooksEnabled && !s_studioArrayInstalled
