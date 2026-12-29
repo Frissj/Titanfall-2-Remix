@@ -49,6 +49,21 @@
 #define POST_FX_HEAT_HAZE_PRIMARY_LINEAR_VIEW_Z_INPUT 4
 #define POST_FX_HEAT_HAZE_OUTPUT                      5
 
+#define POST_FX_HAZE_SHEET_VERTICES       0
+#define POST_FX_HAZE_SHEET_INDICES        1
+#define POST_FX_HAZE_SHEET_CONSTANTS      2
+#define POST_FX_HAZE_SHEET_NORMAL_0_INPUT 3
+#define POST_FX_HAZE_SHEET_NORMAL_1_INPUT 4
+#define POST_FX_HAZE_SHEET_OPACITY_INPUT  5
+
+#define HAZE_SHEET_PACKED_POSITIONS   1   // 21, 21 and 22 bits
+#define HAZE_SHEET_PACKED_TEXCOORDS   2
+#define HAZE_SHEET_SQUARED_COLORS     4
+#define HAZE_SHEET_BONES              8
+#define HAZE_SHEET_PACKED_WEIGHTS    16
+#define HAZE_SHEET_SECOND_NORMAL     32
+#define HAZE_SHEET_OPACITY           64
+
 #define POST_FX_GAME_PARTICLES_LAYER_INPUT                 0
 #define POST_FX_GAME_PARTICLES_PRIMARY_LINEAR_VIEW_Z_INPUT 1
 #define POST_FX_GAME_PARTICLES_COLOR_INPUT_OUTPUT          2
@@ -78,6 +93,21 @@ struct PostFxGameParticlesArgs {
   float2 gunFlashMiddle;      // on an 8-byte boundary, as both compilers would have it
   float  gunSmokeDistance;    // the same for the gun's smoke; 0 when there is none
   float  pad;
+};
+
+struct HazeSheetArgs {
+  uint   row;            // of its constants: camera (4) with its origin (1), place (3), CBufRefractStatic (12), bones
+  uint   flags;          // HAZE_SHEET_*
+  uint   indexStride;
+  uint   vertexStride;
+  uint   positionOffset;
+  uint   texcoordOffset;
+  uint   colorOffset;
+  uint   weightOffset;
+  uint   boneOffset;
+  uint   firstIndex;
+  float2 invTargetSize;
+  float2 refractScale;   // from the game's target to the picture in it
 };
 
 struct PostFxHeatHazeArgs {

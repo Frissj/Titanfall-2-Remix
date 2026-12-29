@@ -25,7 +25,11 @@
 #include <cstdint>
 #include <mutex>
 
+#include <vector>
+
+#include "../dxvk_buffer.h"
 #include "../dxvk_image.h"
+#include "rtx/pass/post_fx/post_fx.h"
 
 // NV-DXVK [engine-post forward]: shared producer/consumer state for forwarding
 // the host game's final post-process composite (Titanfall2/Source "CBufEnginePost"
@@ -101,14 +105,27 @@ namespace dxvk {
     Rc<DxvkImageView>  m_ccVolume;
   };
 
+  // One sheet of the game's heat haze (its shaders with a RefractTexture), as the game set it up.
+  struct HazeDraw {
+    DxvkBufferSlice   vertices, indices;
+    Rc<DxvkImageView> normal[2], opacity;
+    HazeSheetArgs     args {};           // the rows of its constants are filled in when it is drawn
+    std::vector<float> constants;        // rows of four, as post_fx_haze_sheet reads them
+    uint32_t          count = 0u;
+    VkCullModeFlags   cull  = VK_CULL_MODE_NONE;
+    VkFrontFace       front = VK_FRONT_FACE_CLOCKWISE;
+    float             minDepth = 0.0f, maxDepth = 1.0f;
+    float             zNear = 0.0f, viewportMaxZ = 0.0f;   // of its camera
+  };
+
   // The game's heat haze. Written by D3D11Rtx::captureHeatHaze, read by
   // DxvkPostFx::dispatchHeatHaze. CS thread only, on both sides.
   struct HeatHaze {
-    Rc<DxvkImageView> uv, tint, depth;   // what the game's haze draws produced, screen sized
-    Rc<DxvkImageView> ramp, white;       // what they sample in place of the picture
+    std::vector<HazeDraw> draws;         // this frame's, far to near as the game sorts them
+    Rc<DxvkImageView> uv, tint, depth;   // what they do to the picture, screen sized
+    Rc<DxvkBuffer>    constants;         // theirs
     float zNear        = 0.0f;           // c_zNear
     float viewportMaxZ = 0.0f;           // c_viewportMaxZ
-    bool  pending      = false;          // drawn since the last time it was applied
 
     static HeatHaze& get();              // rtx_postFx.cpp
   };

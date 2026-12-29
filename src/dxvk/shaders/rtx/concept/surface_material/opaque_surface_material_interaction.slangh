@@ -2688,13 +2688,39 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     screenInteraction.textureCoordinates = vec2(dot(place, moveX), dot(place, moveY) + float(surface.tFactor >> 24) / 256.0f);
     screenInteraction.textureGradientX = vec2(moveX.x, moveY.x) * pixel;
     screenInteraction.textureGradientY = vec2(moveX.y, moveY.y) * pixel;
+    // TwoTextureMode, see rtx_uv_distortion.h. With a fresnel this field is its sharpness.
+    const bool hasFresnel = float(glow2.volumetricAnisotropy) != 0.0f || float(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate.y) != 0.0f;
+    const uint mode = hasFresnel ? 0u : uint(max(float(glow1.maxSampleRadius), 0.0f) + 0.5f);
+    const bool covers = (mode & 4u) != 0u;
+    const bool solid = (mode & 8u) != 0u;
+    if ((mode & 1u) != 0u)
+    {
+      // The first texture has moved from the mesh's own coordinates: go back to those.
+      const mat4x2 moved = surface.textureTransform;
+      const vec2 rowX = moved[0].xy;
+      const vec2 rowY = moved[1].xy;
+      const float area = rowX.x * rowY.y - rowX.y * rowY.x;
+      const float inverseArea = abs(area) > 1e-6f ? 1.0f / area : 0.0f;
+      const vec2 backX = vec2(rowY.y, -rowX.y) * inverseArea;
+      const vec2 backY = vec2(-rowY.x, rowX.x) * inverseArea;
+      const vec2 offset = surfaceInteraction.textureCoordinates - vec2(moved[0].z + moved[0].w, moved[1].z + moved[1].w);
+      const vec2 at = vec2(dot(offset, backX), dot(offset, backY));
+      const vec2 atX = vec2(dot(surfaceInteraction.textureGradientX, backX), dot(surfaceInteraction.textureGradientX, backY));
+      const vec2 atY = vec2(dot(surfaceInteraction.textureGradientY, backX), dot(surfaceInteraction.textureGradientY, backY));
+      const float phase = covers ? 0.0f : float(surface.tFactor >> 24) / 256.0f;
+      const vec2 direction = (mode & 16u) == 0u ? vec2(0.0f, 1.0f) : vec2(1.0f, (mode & 32u) != 0u ? 1.0f : (mode & 64u) != 0u ? -1.0f : 0.0f);
+      screenInteraction.textureCoordinates = vec2(dot(at, moveX), dot(at, moveY)) + direction * phase;
+      screenInteraction.textureGradientX = vec2(dot(atX, moveX), dot(atX, moveY));
+      screenInteraction.textureGradientY = vec2(dot(atY, moveX), dot(atY, moveY));
+    }
     vec4 second = vec4(0.0f);
     surfaceMaterialInteractionTextureReadHelper(glow2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, screenInteraction, second);
 
     const vec4 first = albedoOpacityLoaded ? vec4(albedoOpacitySample) : vec4(0.0f);
-    const vec3 sum = (first.rgb * first.a * vec3(glow1.volumetricAttenuationCoefficient) * fresnel1 * fresnel1
-                    + second.rgb * second.a * vec3(glow1.singleScatteringAlbedo) * fresnel2 * fresnel2) * twoTextureColor(surface.tFactor);
-    vec3 light = min(sum * max(sum.r, max(sum.g, sum.b)), vec3(5.0f));
+    const vec3 layer1 = first.rgb * (solid ? 1.0f : first.a) * vec3(glow1.volumetricAttenuationCoefficient);
+    const vec3 layer2 = second.rgb * (solid ? 1.0f : second.a) * vec3(glow1.singleScatteringAlbedo);
+    const vec3 sum = ((mode & 2u) != 0u ? layer1 * layer2 : layer1 * fresnel1 * fresnel1 + layer2 * fresnel2 * fresnel2) * twoTextureColor(surface.tFactor);
+    vec3 light = min(covers || solid ? sum : sum * max(sum.r, max(sum.g, sum.b)), vec3(5.0f));
     light = fireLight(max(light, vec3(0.0f)));
 #ifndef RAY_TRACING_PRIMARY_RAY
     light *= float(glow2.singleScatteringAlbedo.x) > 0.0f ? kShieldLightGain : 1.0f;   // only a shield has an edge
@@ -2702,7 +2728,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
     opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
     opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
-    opaqueSurfaceMaterialInteraction.opacity = 0.0f;
+    opaqueSurfaceMaterialInteraction.opacity = solid ? 1.0f
+      : covers ? saturate(first.a * second.a * float(opaqueSurfaceMaterial.screenSpaceEmissiveTranslate.x) * float(surface.tFactor >> 24) / 255.0f) : 0.0f;
     return opaqueSurfaceMaterialInteraction;
   }
 

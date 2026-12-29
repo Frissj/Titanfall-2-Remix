@@ -36,8 +36,6 @@ namespace dxvk {
       return &m_desc;
     }
     
-    void BindToContext(
-      const Rc<DxvkContext>&  ctx);
     static D3D11_RASTERIZER_DESC2 PromoteDesc(
       const D3D11_RASTERIZER_DESC*  pDesc);
     

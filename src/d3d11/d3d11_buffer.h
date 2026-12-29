@@ -7,6 +7,7 @@
 
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
+#include "d3d11_native.h"
 #include "d3d11_resource.h"
 
 namespace dxvk {
@@ -44,6 +45,8 @@ namespace dxvk {
             D3D11Device*                pDevice,
       const D3D11_BUFFER_DESC*          pDesc);
     ~D3D11Buffer();
+
+    NativeBuffer native;
     
     HRESULT STDMETHODCALLTYPE QueryInterface(
             REFIID  riid,

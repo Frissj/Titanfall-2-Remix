@@ -28,6 +28,7 @@
 #define SKY_MESH_TRANSFORM_BUFFER 2
 #define SKY_MESH_ALBEDO_TEXTURE 3
 #define SKY_MESH_EMISSIVE_TEXTURE 4
+#define SKY_MESH_FOG_BUFFER 5
 
 struct SkyMeshArgs {
   float4 albedoOpacity;
@@ -35,4 +36,11 @@ struct SkyMeshArgs {
   uint4 drawParameters;
   uint4 vertexParameters;
   uint4 colorOffsetAndFlags;
+  // Of the game's 3D skybox, zero for all else: the row of 16 bytes where the game's fog starts. After an object's
+  // transform come the one to where it is seen from the camera, then 8 rows for the fragment shader (SkyModel):
+  // tint, mask's coordinates, its move and the fog's colour share, distance fade, edge fade.
+  uint fogRow;
+  uint vertexFlags;   // 1: positions as the engine packs them, 21, 21 and 22 bits. 2: colours are RGBA
+  float2 uvMove;
+  float4 uvTurn;
 };

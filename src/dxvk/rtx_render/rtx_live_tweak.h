@@ -86,6 +86,8 @@ namespace dxvk {
       "Write a '<configPath>.status' file after each reload, reporting requested against resolved values.");
     RTX_OPTION("rtx.liveTweak", int, screenshot, 0,
       "Takes a screenshot into '<exe-dir>/Screenshots' each time this value changes, so one can be requested from the live tweak config.");
+    RTX_OPTION("rtx.liveTweak", std::string, consoleCommand, "",
+      "Each time this value changes, the game runs it as a console command, such as 'map sp_tday'. Results: [ConsoleCommand] in remix-dxvk.log.");
     RTX_OPTION("rtx.liveTweak", int, recycleState, 0,
       "Each time this value changes, drains every thread and the GPU after the next present, then destroys the reloadable per-draw state so the next frame rebuilds it. This is the step a live C++ patch that changes data layouts has to run around; see D3D11SwapChain::RecycleReloadableState. Results: [StateRecycle] in remix-dxvk.log.");
     RTX_OPTION("rtx.liveTweak", int, patchCode, 0,

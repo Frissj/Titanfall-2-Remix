@@ -21,7 +21,8 @@ namespace dxvk {
     }
 
     static EngineFog& get();   // rtx_postFx.cpp
-    // The 3D skybox's, with its heights relative to the camera. Written by captureSkyFog.
+    // The 3D skybox's, with its heights relative to the camera. Written by captureSkyFog. Its last number, which the
+    // fog does not use, is c_maxLightingValue: the most a colour of the sky may have. 0: unknown.
     static EngineFog& sky();
 
   private:

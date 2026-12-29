@@ -93,6 +93,33 @@ namespace dxvk {
     
     ClearState();
 
+    // Where Remix's own passes start from.
+    EmitCs([] (DxvkContext* ctx) {
+      DxvkInputAssemblyState iaState;
+      InitDefaultPrimitiveTopology(&iaState);
+      DxvkDepthStencilState dsState;
+      InitDefaultDepthStencilState(&dsState);
+      DxvkRasterizerState rsState;
+      InitDefaultRasterizerState(&rsState);
+      DxvkBlendMode cbState;
+      DxvkLogicOpState loState;
+      DxvkMultisampleState msState;
+      InitDefaultBlendState(&cbState, &loState, &msState, D3D11_DEFAULT_SAMPLE_MASK);
+
+      ctx->setInputAssemblyState(iaState);
+      ctx->setDepthStencilState(dsState);
+      ctx->setRasterizerState(rsState);
+      ctx->setLogicOpState(loState);
+      ctx->setMultisampleState(msState);
+      for (uint32_t i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+        ctx->setBlendMode(i, cbState);
+      ctx->setBlendConstants(DxvkBlendConstants { 1.0f, 1.0f, 1.0f, 1.0f });
+      ctx->setStencilReference(D3D11_DEFAULT_STENCIL_REFERENCE);
+      const VkViewport viewport = { };
+      const VkRect2D scissor = { };
+      ctx->setViewports(1, &viewport, &scissor);
+    });
+
     m_rtx.Initialize();
   }
   
@@ -1019,7 +1046,7 @@ namespace dxvk {
       query->NotifyEnd();
       // NV-DXVK [Perf.SpinAge]: which Present interval this event closes, and
       // whether that interval's RT is already ahead of it. See GetData.
-      query->NotifyEndFrame(m_presentSeq, m_rtx.EarlyInjectFiredThisFrame());
+      query->NotifyEndFrame(m_presentSeq, false);
 
       // NV-DXVK [Perf.QEvent]: which branch an EVENT-query End actually takes.
       //
@@ -1247,9 +1274,7 @@ namespace dxvk {
     uint64_t csSeqNum = commandList->EmitToCsThread(&m_csThread);
     m_csSeqNum = std::max(m_csSeqNum, csSeqNum);
 
-    if (RestoreContextState)
-      RestoreState();
-    else
+    if (!RestoreContextState)
       ClearState();
 
     // Mark CS thread as busy so that subsequent
@@ -1718,6 +1743,8 @@ namespace dxvk {
       // we need to copy its contents into the image
       VkImageAspectFlags aspectMask = imageFormatInfo(pResource->GetPackedFormat())->aspectMask;
       VkImageSubresource subresource = pResource->GetSubresourceFromIndex(aspectMask, Subresource);
+      if (D3D11Native* const native = D3D11Native::get())
+        native->updateTexture(pResource, Subresource, nullptr, nullptr, 0, 0);
 
       UpdateImage(pResource, &subresource, VkOffset3D { 0, 0, 0 },
         pResource->MipLevelExtent(subresource.mipLevel),
@@ -1779,8 +1806,6 @@ namespace dxvk {
 
     oldState->SetState(m_state);
     newState->GetState(m_state);
-
-    RestoreState();
   }
 
 

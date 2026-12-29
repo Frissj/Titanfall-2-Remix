@@ -29,6 +29,8 @@
 #include "../../util/util_matrix.h"
 
 #include "rtx_common_object.h"
+#include "rtx_engine_fog.h"
+#include "rtx_types.h"
 
 namespace dxvk {
 
@@ -37,6 +39,28 @@ struct DomeLight;
 struct ExternalDrawState;
 struct MaterialData;
 struct RtxSkyCompositorTestAccess;
+
+// One solid of the game's 3D skybox that has its light painted in, such as the dome. Drawn into the sky probe, which lights
+// the rays that never reach it: the path tracer shows it as geometry.
+struct SkyModel {
+  RasterBuffer positions, texcoords, colors, indices;   // colors: optional
+  uint32_t indexCount = 0;
+  Matrix4 objectToWorld, textureTransform;
+  Rc<DxvkImageView> texture;
+  // What the game's unlit shaders do besides; uvs in the texture's own coordinates, distances in the skybox's units:
+  //   colour  = fog(texture * tint * vertex colour)
+  //   opacity = texture.a * tint.a * vertex alpha * mask * saturate(distance * fade[0] + fade[1])
+  //           * max(0, lerp(edge[1], edge[2], (1 - |N.V|)^edge[0]))
+  Rc<DxvkImageView> mask;            // optional
+  Vector4 tint { 1.f, 1.f, 1.f, 1.f };
+  float maskUv[4] = { 1.f, 0.f, 0.f, 1.f }, maskMove[2] = {};   // the move is per second, as textureTransform's is
+  float fade[2] = { 0.f, 1.f }, edge[3] = { 1.f, 1.f, 1.f };
+  float fogColour = 1.f;             // how much of the fog's colour shows; none on what only adds light
+  DxvkBlendMode blendMode;
+  bool alphaTestEnabled = false;
+  VkCompareOp alphaTestCompareOp = VK_COMPARE_OP_ALWAYS;
+  uint8_t alphaTestReferenceValue = 0;
+};
 
 struct SkyMeshDraw {
   Matrix4 objectToWorld;
@@ -54,6 +78,7 @@ struct SkyMeshDraw {
   const DxvkBufferSlice* vertexBuffer = nullptr;
   const DxvkBufferSlice* indexBuffer = nullptr;
   const MaterialData* material = nullptr;
+  const SkyModel* model = nullptr;   // in place of the material
   const std::vector<Matrix4>* instancesToObject = nullptr;
   uint32_t vertexCount = 0;
   uint32_t vertexStride = 0;
@@ -84,6 +109,14 @@ public:
   void rasterizeDome(
     RtxContext* ctx,
     const DomeLight& dome);
+  // Into the six faces, as seen from cameraPosition and through the game's fog.
+  void rasterizeSkyModels(
+    RtxContext* ctx,
+    const std::vector<SkyModel>& models,
+    const std::array<Rc<DxvkImageView>, 6>& targets,
+    const Vector3& cameraPosition,
+    const EngineFog::Params& fog,
+    float gameTime);
 
 private:
   friend struct RtxSkyCompositorTestAccess;
@@ -97,7 +130,8 @@ private:
     const SkyMeshDraw* skyDraws,
     size_t skyDrawCount,
     const Rc<DxvkImageView>& projectedTarget = nullptr,
-    const Matrix4* worldToProjection = nullptr);
+    const Matrix4* worldToProjection = nullptr,
+    const EngineFog::Params* fog = nullptr);
   void rasterizeSkyProbeSkyMesh(
     RtxContext* ctx,
     const ExternalDrawState& skyDraw,
@@ -115,6 +149,7 @@ private:
     const Vector3& cameraPosition);
 
   Rc<DxvkBuffer> m_transformBuffer;
+  float m_gameTime = 0.f;
 };
 
 }

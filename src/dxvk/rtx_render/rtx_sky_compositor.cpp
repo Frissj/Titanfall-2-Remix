@@ -76,9 +76,10 @@ class SkyMeshFragmentShader : public ManagedShader {
   BEGIN_PARAMETER()
     SAMPLER2D(SKY_MESH_ALBEDO_TEXTURE)
     SAMPLER2D(SKY_MESH_EMISSIVE_TEXTURE)
+    STRUCTURED_BUFFER(SKY_MESH_FOG_BUFFER)
   END_PARAMETER()
 
-  INTERFACE_INPUT_SLOTS(2);
+  INTERFACE_INPUT_SLOTS(3);
   INTERFACE_OUTPUT_SLOTS(1);
 };
 
@@ -93,7 +94,7 @@ class SkyMeshProjectedVertexShader : public ManagedShader {
     STRUCTURED_BUFFER(SKY_MESH_TRANSFORM_BUFFER)
   END_PARAMETER()
 
-  INTERFACE_OUTPUT_SLOTS(2);
+  INTERFACE_OUTPUT_SLOTS(3);
 };
 
 PREWARM_SHADER_PIPELINE(SkyDomeRasterVertexShader);
@@ -298,7 +299,8 @@ void RtxSkyCompositor::createTransformBuffer(
     info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     info.stages =
       VK_PIPELINE_STAGE_TRANSFER_BIT |
-      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
     m_transformBuffer = m_device->createBuffer(
       info,
@@ -313,7 +315,7 @@ void RtxSkyCompositor::createTransformBuffer(
       0,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
       VK_ACCESS_SHADER_READ_BIT);
   }
 }
@@ -418,12 +420,61 @@ void RtxSkyCompositor::rasterizeSkyProbeSkyMeshes(
   }
 }
 
+void RtxSkyCompositor::rasterizeSkyModels(
+    RtxContext* ctx,
+    const std::vector<SkyModel>& models,
+    const std::array<Rc<DxvkImageView>, 6>& targets,
+    const Vector3& cameraPosition,
+    const EngineFog::Params& fog,
+    float gameTime) {
+  m_gameTime = gameTime;
+  std::vector<SkyMeshDraw> draws;
+  draws.reserve(models.size());
+  for (const SkyModel& model : models) {
+    SkyMeshDraw& draw = draws.emplace_back();
+    draw.model = &model;
+    draw.vertexBuffer = &model.positions;
+    draw.indexBuffer = &model.indices;
+    draw.objectToWorld = model.objectToWorld;
+    draw.objectToWorld[3] -= Vector4(cameraPosition.x, cameraPosition.y, cameraPosition.z, 0.f);
+    draw.blendMode = model.blendMode;
+    draw.vertexCount = model.indexCount;
+    draw.vertexStride = model.positions.stride();
+    draw.indexStride = model.indices.stride();
+    draw.positionOffset = model.positions.offsetFromSlice();
+    draw.texcoordOffset = model.texcoords.offsetFromSlice();
+    draw.alphaTestCompareOp = model.alphaTestCompareOp;
+    draw.alphaTestReferenceValue = model.alphaTestReferenceValue;
+    draw.indexed = true;
+    draw.alphaTestEnabled = model.alphaTestEnabled;
+  }
+
+  // A quarter turn wide, and no depth: far things are drawn first, as the game does.
+  const Matrix4 projection(
+    Vector4(1.f, 0.f, 0.f, 0.f),
+    Vector4(0.f, 1.f, 0.f, 0.f),
+    Vector4(0.f, 0.f, 1.f, 1.f),
+    Vector4(0.f, 0.f, 0.f, 0.f));
+  for (uint32_t face = 0; face < targets.size(); face++) {
+    const Matrix4 worldToProjection =
+      projection * makeViewMatrixForCubePlane(face, Vector3(0.f, 0.f, 0.f));
+    rasterizeSkyMeshesToTarget(
+      ctx,
+      draws.data(),
+      draws.size(),
+      targets[face],
+      &worldToProjection,
+      &fog);
+  }
+}
+
 void RtxSkyCompositor::rasterizeSkyMeshesToTarget(
     RtxContext* ctx,
     const SkyMeshDraw* skyDraws,
     size_t skyDrawCount,
     const Rc<DxvkImageView>& projectedTarget,
-    const Matrix4* projectedWorldToProjection) {
+    const Matrix4* projectedWorldToProjection,
+    const EngineFog::Params* fog) {
   if (skyDrawCount == 0) {
     return;
   }
@@ -455,7 +506,21 @@ void RtxSkyCompositor::rasterizeSkyMeshesToTarget(
     } else {
       transformCounts.push_back(1);
       transforms.push_back(worldToProjection * draw.objectToWorld);
+      if (fog != nullptr) {
+        transforms.push_back(draw.objectToWorld);
+        const SkyModel& m = *draw.model;   // two more, as rows for the fragment shader
+        const float perUnit = 1.f / std::max(RtxOptions::skyReprojectScale(), 1e-3f);
+        transforms.push_back(Matrix4(m.tint, Vector4(m.maskUv[0], m.maskUv[1], m.maskUv[2], m.maskUv[3]),
+          Vector4(m.maskMove[0] * m_gameTime, m.maskMove[1] * m_gameTime, m.fogColour, 0.f),
+          Vector4(m.fade[0] * perUnit, m.fade[1], 0.f, 0.f)));
+        transforms.push_back(Matrix4(Vector4(m.edge[0], m.edge[1], m.edge[2], 0.f), Vector4(0.f), Vector4(0.f), Vector4(0.f)));
+      }
     }
+  }
+  const uint32_t fogRow = fog != nullptr ? static_cast<uint32_t>(transforms.size() * 4) : 0;
+  if (fog != nullptr) {
+    transforms.resize(transforms.size() + 2);
+    std::memcpy(&transforms[transforms.size() - 2], fog, sizeof(*fog));
   }
   createTransformBuffer(ctx, transforms);
 
@@ -476,6 +541,7 @@ void RtxSkyCompositor::rasterizeSkyMeshesToTarget(
   ctx->bindShader(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr);
   ctx->bindShader(VK_SHADER_STAGE_GEOMETRY_BIT, nullptr);
   ctx->bindResourceBuffer(SKY_MESH_TRANSFORM_BUFFER, DxvkBufferSlice(m_transformBuffer));
+  ctx->bindResourceBuffer(SKY_MESH_FOG_BUFFER, DxvkBufferSlice(m_transformBuffer));
   ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
   Resources& resources = ctx->getResourceManager();
@@ -522,6 +588,14 @@ void RtxSkyCompositor::rasterizeSkyMeshesToTarget(
           emissiveView = opaque.getEmissiveColorTexture().getImageView();
           emissiveColorAndIntensity.xyz() = Vector3(1.f);
         }
+      }
+    }
+    if (draw.model != nullptr) {
+      if (draw.model->texture != nullptr) {
+        albedoView = draw.model->texture;
+      }
+      if (draw.model->mask != nullptr) {
+        emissiveView = draw.model->mask;   // these have no emissive texture
       }
     }
     Rc<DxvkSampler> materialSampler = resources.getSampler(
@@ -576,6 +650,14 @@ void RtxSkyCompositor::rasterizeSkyMeshesToTarget(
       premultiplyColorByAlpha ? 1u : 0u,
       draw.indexStride,
       0u);
+    if (draw.model != nullptr) {
+      const Matrix4& uv = draw.model->textureTransform;
+      args.colorOffsetAndFlags.x = draw.model->colors.defined() ? draw.model->colors.offsetFromSlice() : 0xffffffffu;
+      args.fogRow = fogRow;
+      args.vertexFlags = (draw.model->positions.vertexFormat() == VK_FORMAT_R32G32_UINT ? 1u : 0u) | 2u;
+      args.uvTurn = float4(uv[0][0], uv[1][0], uv[0][1], uv[1][1]);
+      args.uvMove = float2(uv[3][0] * m_gameTime, uv[3][1] * m_gameTime);
+    }
 
     ctx->pushConstants(0, sizeof(args), &args);
     ctx->draw(draw.vertexCount, transformCounts[drawIndex], 0, 0);

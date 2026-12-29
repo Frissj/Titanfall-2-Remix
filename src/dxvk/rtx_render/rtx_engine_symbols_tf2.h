@@ -224,6 +224,13 @@ namespace dxvk {
     inline constexpr uint32_t kChargeStartScript     = 0x3D;  // call
     inline constexpr uint32_t kChargeStartState      = 0x6F;  // in the weapon: 5 = charging
 
+    // Cbuf_AddText(player, text, source): appends to a player's console commands, under the buffers' lock.
+    inline const SymbolDesc kCbufAddText {
+      "engine.Cbuf_AddText", "engine.dll",
+      "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 63 D9 48 8D 0D ?? ?? ?? ?? 41 8B F8 48 8B F2 FF 15 ?? ?? ?? ??"
+      " 48 8D 05 ?? ?? ?? ?? 48 8B CB 44 8B C7 48 8B D6 48 69 C9",
+      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
+
     // What a weapon does for each command of its player (0x59D1E0). The first 20 bytes are whole instructions.
     inline const SymbolDesc kWeaponPostFrame {
       "client.Weapon.PostFrame", "client.dll",

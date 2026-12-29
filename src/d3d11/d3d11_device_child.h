@@ -17,6 +17,9 @@ namespace dxvk {
     : m_parent(pDevice) {
 
     }
+
+    // The same object of Windows' own D3D11, once the interface was drawn with it (D3D11Native).
+    Com<IUnknown> native;
     
     HRESULT STDMETHODCALLTYPE GetPrivateData(
             REFGUID guid,

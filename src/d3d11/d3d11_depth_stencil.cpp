@@ -46,11 +46,6 @@ namespace dxvk {
   }
   
   
-  void D3D11DepthStencilState::BindToContext(const Rc<DxvkContext>& ctx) {
-    ctx->setDepthStencilState(m_state);
-  }
-  
-  
   HRESULT D3D11DepthStencilState::NormalizeDesc(D3D11_DEPTH_STENCIL_DESC* pDesc) {
     if (pDesc->DepthEnable) {
       pDesc->DepthEnable = TRUE;

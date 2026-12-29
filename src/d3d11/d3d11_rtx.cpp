@@ -32,8 +32,6 @@
 // most publish() calls live here too.
 #include "../dxvk/rtx_render/rtx_perf_report.h"
 #include "../dxvk/rtx_render/rtx_live_state.h"
-#include "../dxbc/dxbc_util.h"
-#include "../dxbc/dxbc_common.h"
 // NV-DXVK [SubViewSkyTexDump]: AssetExporter::dumpImageToFile is called
 // from DumpSubViewSkyTextures, so the complete type is needed here â€”
 // dxvk_objects.h only forward-uses it through Lazy<AssetExporter>.
@@ -136,7 +134,7 @@ namespace {
   }
 }
 
-static void memcpyFromWC(void* dst, const void* src, size_t len) {
+void memcpyFromWC(void* dst, const void* src, size_t len) {
   wcNote(_ReturnAddress(), len);
 
   uint8_t* d = static_cast<uint8_t*>(dst);
@@ -304,7 +302,7 @@ namespace {
 }
 
 // Forward decl â€” memcpyFromWC is defined above this block's first use.
-static void memcpyFromWC(void* dst, const void* src, size_t len);
+void memcpyFromWC(void* dst, const void* src, size_t len);
 
 // Returns a cached-memory copy of `buffer`'s current mapped slice (and its
 // length via lenOut), or nullptr when the buffer is unmapped / oversized â€”
@@ -804,6 +802,7 @@ namespace dxvk { namespace tf2 {
 #include "../dxvk/rtx_render/rtx_engine_post_state.h"
 #include "../dxvk/rtx_render/rtx_game_particles.h"
 #include "../dxvk/rtx_render/rtx_engine_fog.h"
+#include "../dxvk/rtx_render/rtx_sky_compositor.h"
 #include "../dxvk/rtx_render/rtx_engine_bloom.h"
 #include "../dxvk/rtx_render/rtx_uv_distortion.h"
 #include "../dxvk/rtx_render/rtx_matrix_helpers.h"
@@ -3753,180 +3752,7 @@ namespace dxvk {
     RtxOptions::showUIObject().setDeferred(UIType::Advanced, defaults);
   }
 
-  // NV-DXVK: return-value helper. True = skip D3D11 native rasterization
-  // (RT already owns the output), false = emit native raster via EmitCs.
-  // Once Remix is active we normally suppress ALL subsequent raster to avoid
-  // the "shared RT target" write hazards documented on m_remixActiveThisFrame,
-  // BUT UI/HUD draws must rasterize natively or they never appear â€” the RT
-  // composite doesn't include them. So: if THIS draw was RT-captured, or
-  // the frame already had RT activity AND this draw was NOT UI-classified,
-  // return true. If this draw was filtered as UI, always return false so
-  // the native raster path runs (and the HUD shows up).
-  // NOTE: RT's final blit in rtx_context.cpp:725 currently copies the RT
-  // output OVER the backbuffer, which can still clobber the UI pixels that
-  // native raster just wrote. Full fix requires either deferring UI emits
-  // past injectRTX or a masked composite; this change is the necessary-
-  // but-not-sufficient first step.
-  // NV-DXVK: D3D11SwapChain::PresentImage calls this every frame with its
-  // m_swapImage so MaybeEarlyInjectForUITexture has a target to hand to
-  // injectRTX. The DxvkImage under m_swapImage is stable until the chain
-  // is recreated on resize; cheap-to-invoke every present, only logs on
-  // actual change.
-  // Forward decl â€” definition is further down (alongside the cache parser)
-  // because it depends on findRtxConfPath / parseHashListInto helpers that
-  // live with the cache struct definition.
-  static void ensureD3D11UiHashCacheLoaded();
-
-  void D3D11Rtx::SetSwapchainBackbuffer(const Rc<DxvkImage>& backbuffer) {
-    // Lazy-load the d3d11-local UI-hash cache here â€” this is the first
-    // point in the DLL's lifetime where both (a) the exe path is stable
-    // and (b) we're definitely off the DllMain / static-init thread.
-    // std::call_once inside guarantees the parse runs exactly once per
-    // process even though PresentImage fires every frame.
-    ensureD3D11UiHashCacheLoaded();
-
-    const DxvkImage* oldRaw = m_cachedBackbuffer.ptr();
-    const DxvkImage* newRaw = backbuffer.ptr();
-    if (oldRaw == newRaw)
-      return;
-    m_cachedBackbuffer = backbuffer;
-    Logger::info(str::format(
-      "[D3D11Rtx.UITex] swap-image cached: img=0x",
-      std::hex, reinterpret_cast<uintptr_t>(newRaw), std::dec,
-      " extent=", newRaw ? newRaw->info().extent.width  : 0u, "x",
-                  newRaw ? newRaw->info().extent.height : 0u));
-  }
-
-  // NV-DXVK: d3d11.dll-local cache for the three UI-texture option sets.
-  //
-  // Historical context: the original problem was that d3d11.dll's per-DLL
-  // inline-static RtxOption<fast_unordered_set> copies were never populated
-  // because RtxOptions::Create() fired every onChange callback against a
-  // half-built state, collapsing main-menu FPS to ~3.
-  //
-  // That root cause is now fixed: d3d11_main.cpp calls
-  // RtxOptions::Create(invokeCallbacks=false), which parses conf and resolves
-  // m_resolvedValue for every option in d3d11.dll's address space without
-  // firing any callbacks. So RtxOptions::uiTextures() etc. would now return
-  // the user's conf values directly inside d3d11.dll.
-  //
-  // This local cache is left in place as a defensive fallback (and because
-  // existing callers reference it). Switching MaybeEarlyInjectForUITexture
-  // and LogPsHashesForHudFilter back to RtxOptions::xxx() is a safe follow-up
-  // cleanup once we've confirmed Create(false) holds in production.
-  struct D3D11UiHashCache {
-    fast_unordered_set uiTextures;
-    fast_unordered_set uiVertexShaderHashes;
-    fast_unordered_set uiPixelShaderHashes;
-    bool initialized = false;
-  };
-  static D3D11UiHashCache g_d3d11UiHashCache;
-
-  // Search candidate paths match resolveConfigPaths in rtx_option_layer.cpp
-  // (see that function for the rationale on <gameRoot>/rtx-remix/...).
-  static std::filesystem::path findRtxConfPath() {
-    std::error_code ec;
-    const std::filesystem::path exeDir =
-        std::filesystem::path(env::getExePath()).parent_path();
-    const std::array<std::filesystem::path, 6> candidates = {
-      std::filesystem::path("rtx.conf"),
-      std::filesystem::path("rtx-remix") / "rtx.conf",
-      exeDir / "rtx.conf",
-      exeDir / "rtx-remix" / "rtx.conf",
-      exeDir.parent_path() / "rtx.conf",
-      exeDir.parent_path() / "rtx-remix" / "rtx.conf",
-    };
-    for (const auto& p : candidates) {
-      if (!p.empty() && std::filesystem::exists(p, ec))
-        return p;
-    }
-    return std::filesystem::path();
-  }
-
-  // Parse a comma-separated "0xHEX,0xHEX,..." value into the target set.
-  // Malformed entries silently skip (matches HashSetLayer::parseFromStrings).
-  static void parseHashListInto(const std::string& value, fast_unordered_set& outSet) {
-    std::stringstream ss(value);
-    std::string s;
-    while (std::getline(ss, s, ',')) {
-      size_t start = s.find_first_not_of(" \t\r\n");
-      size_t end   = s.find_last_not_of(" \t\r\n");
-      if (start == std::string::npos)
-        continue;
-      const std::string trimmed = s.substr(start, end - start + 1);
-      try {
-        const XXH64_hash_t h = std::stoull(
-          trimmed[0] == '-' ? trimmed.substr(1) : trimmed, nullptr, 16);
-        if (trimmed[0] != '-')
-          outSet.insert(h);
-      } catch (const std::exception&) {
-        // malformed â€” skip silently
-      }
-    }
-  }
-
-  // Lazy one-time population of g_d3d11UiHashCache from whatever rtx.conf
-  // the candidate-search finds. Called from SetSwapchainBackbuffer (first
-  // primary present) so the search runs only after the exe path is stable
-  // and the filesystem is accessible. Safe to call from multiple threads
-  // â€” std::call_once guards the parse.
-  static void ensureD3D11UiHashCacheLoaded() {
-    static std::once_flag sOnce;
-    std::call_once(sOnce, []() {
-      const auto path = findRtxConfPath();
-      if (path.empty()) {
-        Logger::info("[D3D11Rtx.UITex] d3d11-local cache: no rtx.conf found on any candidate path");
-        g_d3d11UiHashCache.initialized = true;
-        return;
-      }
-      Logger::info(str::format(
-        "[D3D11Rtx.UITex] d3d11-local cache: parsing ",
-        path.generic_string()));
-      const Config cfg = Config::getOptionLayerConfig(path.string());
-      const auto& opts = cfg.getOptions();
-      auto take = [&](const char* key, fast_unordered_set& dst) {
-        auto it = opts.find(key);
-        if (it == opts.end()) return;
-        parseHashListInto(it->second, dst);
-      };
-      take("rtx.uiTextures",            g_d3d11UiHashCache.uiTextures);
-      take("rtx.uiVertexShaderHashes",  g_d3d11UiHashCache.uiVertexShaderHashes);
-      take("rtx.uiPixelShaderHashes",   g_d3d11UiHashCache.uiPixelShaderHashes);
-      g_d3d11UiHashCache.initialized = true;
-      Logger::info(str::format(
-        "[D3D11Rtx.UITex] d3d11-local cache loaded:"
-        " uiTextures=",           g_d3d11UiHashCache.uiTextures.size(),
-        " uiVertexShaderHashes=", g_d3d11UiHashCache.uiVertexShaderHashes.size(),
-        " uiPixelShaderHashes=",  g_d3d11UiHashCache.uiPixelShaderHashes.size()));
-    });
-  }
-
-  // NV-DXVK: "Standard Remix way" UI handling (was missing from this
-  // port). Called from SubmitDraw before the filter cascade so it runs on
-  // EVERY draw including ones that will later get filtered. Scans the
-  // bound PS SRVs; if any image hash appears in the d3d11-local
-  // uiTextures cache, emits injectRTX into the main CS chunk. Once per
-  // frame only â€” the idempotency guard in rtx_context.cpp:491 would turn
-  // later calls into no-ops anyway, but skipping them avoids redundant
-  // lambda emission.
-  //
-  // The subsequent native-raster EmitCs the caller will do for this (and
-  // every following HUD) draw lands AFTER the injectRTX lambda in the
-  // main CS chunk, so on the CS thread the order becomes:
-  //   [pre-HUD captures] â†’ [injectRTX + RT blit] â†’ [HUD native draws]
-  // and the HUD composites on top of the RT scene. Because this gates on
-  // a user-declared hash set, post-process passes (tone-map, bloom, etc.)
-  // are NOT pulled into the deferred region â€” they keep running before
-  // injectRTX in the main chunk as they always did.
-  // NV-DXVK: Reconstruct the first 16 hex chars of a shader's SHA1 as a
-  // 64-bit value. That's the form the [D3D11Rtx.UITex] HUD-filter log
-  // prints (e.g. 0xd69c3951f050e757) â€” so a hash the user grabs from the
-  // log and drops into rtx.uiVertexShaderHashes / rtx.uiPixelShaderHashes
-  // hits here as the same bitpattern.
-  //
-  // Sha1Hash::dword(i) reads the SHA1 bytes little-endian, but
-  // Sha1Hash::toString() prints them big-endian. We bswap to match
-  // toString's ordering.
+  // The first 16 digits of a shader's SHA1 as a number, in the order they are written in.
   static XXH64_hash_t sha1HashPrefix64(const Sha1Hash& sha1) {
     auto bswap32 = [](uint32_t x) {
       return ((x >> 24) & 0x000000FFu)
@@ -3937,223 +3763,6 @@ namespace dxvk {
     const uint64_t high = bswap32(sha1.dword(0));
     const uint64_t low  = bswap32(sha1.dword(1));
     return (high << 32) | low;
-  }
-
-  void D3D11Rtx::GetCurrentVsPsHashes(XXH64_hash_t& outVs, XXH64_hash_t& outPs) const {
-    // NV-DXVK [perf]: memoized on the bound shader POINTERS. This is called from
-    // ~38 sites â€” several per draw â€” and every call re-derived both hashes
-    // through getShaderKey() struct copies + sha1 prefix reads. The hash is a
-    // pure function of the shader object, and draws batch by shader, so two
-    // pointer compares serve almost every call. Single-entry thread_local, same
-    // pattern (and same accepted pointer-reuse caveat) as memoModelInstSlot.
-    static thread_local const void* sVsMemoPtr = reinterpret_cast<const void*>(uintptr_t(-1));
-    static thread_local const void* sPsMemoPtr = reinterpret_cast<const void*>(uintptr_t(-1));
-    static thread_local XXH64_hash_t sVsMemoHash = 0;
-    static thread_local XXH64_hash_t sPsMemoHash = 0;
-    const auto* vsPtr = m_context->m_state.vs.shader.ptr();
-    if (static_cast<const void*>(vsPtr) != sVsMemoPtr) {
-      sVsMemoPtr = vsPtr;
-      sVsMemoHash = 0;
-      if (vsPtr != nullptr) {
-        if (const auto* cs = vsPtr->GetCommonShader()) {
-          const auto& sh = cs->GetShader();
-          if (sh != nullptr)
-            sVsMemoHash = sha1HashPrefix64(sh->getShaderKey().sha1());
-        }
-      }
-    }
-    const auto* psPtr = m_context->m_state.ps.shader.ptr();
-    if (static_cast<const void*>(psPtr) != sPsMemoPtr) {
-      sPsMemoPtr = psPtr;
-      sPsMemoHash = 0;
-      if (psPtr != nullptr) {
-        if (const auto* cs = psPtr->GetCommonShader()) {
-          const auto& sh = cs->GetShader();
-          if (sh != nullptr)
-            sPsMemoHash = sha1HashPrefix64(sh->getShaderKey().sha1());
-        }
-      }
-    }
-    outVs = sVsMemoHash;
-    outPs = sPsMemoHash;
-  }
-
-  void D3D11Rtx::MaybeEarlyInjectForUITexture() {
-    if (m_earlyInjectFiredThisFrame)
-      return;
-    if (m_cachedBackbuffer.ptr() == nullptr)
-      return;
-
-    // NV-DXVK: Critical gate â€” only fire early-inject AFTER at least one
-    // gameplay draw has been captured into the RT scene this frame. Source
-    // engine does HUD-shader-prep / pre-frame UI work very early in a
-    // frame (log shows rawSoFar=2 drawsSoFar=0 matches on first HUD draw)
-    // â€” if we inject at that point the CS-thread injectRTX lambda runs
-    // before any commitGeometryToRT has populated the scene manager, and
-    // injectRTX's camera-validity check fails. That alone would be a
-    // harmless no-op, BUT injectRTX calls commitGraphicsState +
-    // texture-manager work + various setup BEFORE its camera-invalid
-    // early-return (rtx_context.cpp:458+), and those side effects
-    // poison subsequent commitGeometryToRT calls so the camera never
-    // latches valid even once gameplay draws arrive. Net result: scene
-    // black, only HUD visible.
-    //
-    // Requiring m_remixActiveThisFrame means we only fire on HUD draws
-    // that Source emits AFTER the gameplay pass (the VGUI batches at
-    // end-of-frame which are the ones the user actually wants to land on
-    // top of the RT image).  Frames where no gameplay was captured (menu,
-    // loading) never fire early-inject at all â€” same behaviour as the
-    // original code before this fix.
-    if (!m_remixActiveThisFrame.load(std::memory_order_acquire)) {
-      static uint64_t sSkipCount = 0;
-      if ((sSkipCount++ & 0xFF) == 0) {
-        Logger::info(str::format(
-          "[D3D11Rtx.UITex] skipping early-inject: no captures yet this"
-          " frame (rawSoFar=", m_rawDrawCount, " drawsSoFar=", m_drawCallID, ")"));
-      }
-      return;
-    }
-
-    // d3d11-local cache, populated from rtx.conf at first PresentImage.
-    // NOT RtxOptions::xxx() â€” see D3D11UiHashCache comment for why we
-    // can't use the normal option accessors from this DLL without
-    // triggering the menu-slowdown.
-    const auto& uiTexHashes = g_d3d11UiHashCache.uiTextures;
-    const auto& uiVsHashes  = g_d3d11UiHashCache.uiVertexShaderHashes;
-    const auto& uiPsHashes  = g_d3d11UiHashCache.uiPixelShaderHashes;
-
-    // NV-DXVK: One-shot size probe â€” confirms the d3d11-local cache has
-    // the user's rtx.conf entries by the time the first HUD-class draw
-    // reaches us.  Pre-cache-load (race between D3D11CoreCreateDevice and
-    // first HUD draw) shows zeros; after the first PresentImage call
-    // lazy-loads the cache (see ensureD3D11UiHashCacheLoaded) subsequent
-    // draws see the populated sets.
-    {
-      static bool sLoggedSizes = false;
-      if (!sLoggedSizes) {
-        sLoggedSizes = true;
-        Logger::info(str::format(
-          "[D3D11Rtx.UITex] probe (first MaybeEarlyInject, d3d11-local cache):"
-          " cacheInit=",      (g_d3d11UiHashCache.initialized ? 1 : 0),
-          " uiTex=",          uiTexHashes.size(),
-          " uiVs=",           uiVsHashes.size(),
-          " uiPs=",           uiPsHashes.size()));
-        // Sample up to 3 hashes from the VS set if any exist, so we can
-        // confirm content reached us (vs just seeing size=0).
-        uint32_t n = 0;
-        std::string sample;
-        for (auto it = uiVsHashes.begin(); it != uiVsHashes.end() && n < 3; ++it, ++n) {
-          char buf[24]; std::snprintf(buf, sizeof(buf), "0x%016llx",
-                                       static_cast<unsigned long long>(*it));
-          if (n > 0) sample += ",";
-          sample += buf;
-        }
-        Logger::info(str::format(
-          "[D3D11Rtx.UITex] uiVsHashes sample=[", sample, "]"));
-      }
-    }
-
-    if (uiTexHashes.empty() && uiVsHashes.empty() && uiPsHashes.empty())
-      return;
-
-    // Record which classifier caused the match so the log is actionable.
-    enum class Trigger { None, Texture, VertexShader, PixelShader };
-    Trigger      triggerKind = Trigger::None;
-    XXH64_hash_t triggerHash = 0;
-    uint32_t     triggerSlot = UINT32_MAX;
-
-    // Texture-hash classifier (standard Remix path).
-    if (!uiTexHashes.empty()) {
-      const auto& srvs = m_context->m_state.ps.shaderResources.views;
-      for (uint32_t i = 0; i < srvs.size(); ++i) {
-        const auto* srv = srvs[i].ptr();
-        if (srv == nullptr)
-          continue;
-        const Rc<DxvkImageView> view = srv->GetImageView();
-        if (view == nullptr || view->image() == nullptr)
-          continue;
-        const XXH64_hash_t h = view->image()->getHash();
-        if (h != 0 && lookupHash(uiTexHashes, h)) {
-          triggerKind = Trigger::Texture;
-          triggerHash = h;
-          triggerSlot = i;
-          break;
-        }
-      }
-    }
-
-    // Shader-hash classifiers (our extension, for games whose HUD has no
-    // hashable textures â€” TF2 VGUI is the motivating case).
-    if (triggerKind == Trigger::None
-        && (!uiVsHashes.empty() || !uiPsHashes.empty())) {
-      XXH64_hash_t vsHash = 0, psHash = 0;
-      GetCurrentVsPsHashes(vsHash, psHash);
-      if (vsHash != 0 && lookupHash(uiVsHashes, vsHash)) {
-        triggerKind = Trigger::VertexShader;
-        triggerHash = vsHash;
-      } else if (psHash != 0 && lookupHash(uiPsHashes, psHash)) {
-        triggerKind = Trigger::PixelShader;
-        triggerHash = psHash;
-      }
-    }
-
-    if (triggerKind == Trigger::None)
-      return;
-
-    m_earlyInjectFiredThisFrame = true;
-
-    const char* kindStr = "?";
-    switch (triggerKind) {
-      case Trigger::Texture:      kindStr = "tex"; break;
-      case Trigger::VertexShader: kindStr = "vs";  break;
-      case Trigger::PixelShader:  kindStr = "ps";  break;
-      default: break;
-    }
-
-    const uint32_t drawsAtInject = m_drawCallID;
-    const uint32_t rawAtInject   = m_rawDrawCount;
-    const Rc<DxvkImage> bb = m_cachedBackbuffer;
-
-    // First fire of the process â†’ loud. Thereafter throttle to once per
-    // 256 fires so steady-state gameplay logs a heartbeat without flooding.
-    {
-      static bool sLoggedFirst = false;
-      static uint64_t sFireCount = 0;
-      if (!sLoggedFirst) {
-        Logger::info(str::format(
-          "[D3D11Rtx.UITex] FIRST injectRTX scheduled this process:"
-          " kind=",     kindStr,
-          " hash=0x",   std::hex, triggerHash, std::dec,
-          " psSrvSlot=", (triggerSlot == UINT32_MAX ? std::string("-") : std::to_string(triggerSlot)),
-          " drawsSoFar=", drawsAtInject,
-          " rawSoFar=",   rawAtInject));
-        sLoggedFirst = true;
-      } else if ((sFireCount & 0xFF) == 0) {
-        Logger::info(str::format(
-          "[D3D11Rtx.UITex] injectRTX scheduled:"
-          " kind=",     kindStr,
-          " hash=0x",   std::hex, triggerHash, std::dec,
-          " drawsSoFar=", drawsAtInject));
-      }
-      ++sFireCount;
-    }
-
-    // Capture the raw pointer + hash for the CS-thread log. Don't capture
-    // `this` â€” D3D11Rtx lives on the main thread and the CS lambda should
-    // depend only on its own arguments.
-    const std::string kindStrCopy(kindStr);
-    m_context->FlushDrawState();
-    m_context->EmitCs([triggerHash, drawsAtInject, kindStrCopy](DxvkContext* ctx) {
-      RtxContext* rtx = static_cast<RtxContext*>(ctx);
-      const uint32_t fid = rtx->getDevice()->getCurrentFrameId();
-      const bool camValid = rtx->getSceneManager().getCamera().isValid(fid);
-      Logger::info(str::format(
-        "[D3D11Rtx.UITex] CS injectRTX: frameId=", fid,
-        " kind=",          kindStrCopy,
-        " hash=0x",        std::hex, triggerHash, std::dec,
-        " drawsAtInject=", drawsAtInject,
-        " camValid=",      camValid ? 1 : 0));
-    });
   }
 
   // USE THIS, NOT `static thread_local`, INSIDE A LAMBDA. MSVC names a lambda by
@@ -4247,24 +3856,6 @@ namespace dxvk {
       return false;
     agreeing = agrees ? frames : agreeing - 1u;
     return agreeing != 0u;
-  }
-
-  // Whether this draw paints the sky, read from the live state at the draw itself.
-  // The same test SetSkyCategoryFromCb2 tags with: no depth write, a cube texture,
-  // and no per-model transform. (Instanced models never come through DrawIndexed.)
-  // An array of cubes is the level's reflection probes, which every lit decal reads.
-  static bool paintsSky(const D3D11ContextState& st, const D3D11CommonShader* vs) {
-    if (vs == nullptr || st.om.dsState == nullptr || st.om.dsState->Desc()->DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO
-        || vs->ReadsCBField("CBufModelInstance", "c_modelInst"))
-      return false;
-    for (const auto& view : st.ps.shaderResources.views) {
-      D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
-      if (view != nullptr)
-        view->GetDesc(&desc);
-      if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE)
-        return true;
-    }
-    return false;
   }
 
   // The game draws the gun, the hands and the gun's screen from the player's own camera but with a
@@ -4395,19 +3986,21 @@ namespace dxvk {
   // Whether this draw is the 3D skybox's dome. The main camera draws with the same shaders, so the draw's camera must be
   // the skybox's own.
   static bool psPerCameraFloats(const D3D11ContextState& st, const char* field, float* v, size_t count);
+  static bool psPerCameraFloat(const D3D11ContextState& st, const char* field, float& v);
   static bool isSkyDome(const D3D11ContextState& st) {
     if ((g_vanishDiagCapturedA3 & 0x10u) == 0u)
       return false;
     float origin[3];
-    if (g_engineSkyCamOriginValid != 0u && st.ps.shader != nullptr && psPerCameraFloats(st, "c_cameraOrigin", origin, 3) && !isSkyCamera(origin))
+    // Without a camera it is a pass over the whole picture (blur, bloom). Those come after the sky and have the same traits:
+    // taken for it, they put out its fog and were painted into the light it gives (2026-12-29).
+    if (g_engineSkyCamOriginValid == 0u || st.ps.shader == nullptr || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !isSkyCamera(origin))
       return false;
     return drawsPainted(st);
   }
 
   static void captureEngineFog(const D3D11ContextState& st, uint32_t frame, const Vector3& main);
   static void captureSkyFog(const D3D11ContextState& st);
-  static std::vector<std::pair<std::string, Rc<DxvkImage>>> nativePostInputs(const D3D11ContextState& st, bool native);
-  static std::function<void(DxvkContext*)> gameHighlightDraw(const D3D11ContextState& st, UINT count, UINT instances, UINT start, UINT startInstance);
+  static bool isOutlineLayer(const D3D11ContextState& st);
   static bool psIsSpriteCard(const D3D11PixelShader* ps);
   static bool psOnlyBendsBackground(const D3D11PixelShader* ps);
   static void noteHeldShield(const D3D11ContextState& st, D3D11BlendState* blend, uint32_t frame);
@@ -4433,45 +4026,17 @@ namespace dxvk {
   static UINT s_drawStartInstance = 0u;   // of the draw being looked at, if it is of a group
   static bool drawsInstance(const D3D11ContextState& st, float (&instance)[28], Vector3& where, UINT startInstance = 0u);
 
-  // The sky background is drawn at the draw's own place, with the game's sky shader and textures bound: see
-  // RtxContext::tryHandleSky.
-  void D3D11Rtx::drawSky(const GameDraw& d) {
-    const D3D11ContextState& st = m_context->m_state;
+  // The 3D skybox's fog is only in the constants its dome is drawn with. The sky itself is drawn by RtxContext::drawSkyModels.
+  static void noteSkyFog(const D3D11ContextState& st) {
     if (st.vs.shader == nullptr)
       return;
-    const D3D11CommonShader* const vsc = st.vs.shader->GetCommonShader();
-    const bool sky = RtxOptions::tagTF2SkyShaders() && !RtxOptions::disableSkyTagging() && paintsSky(st, vsc);
-    const bool dome = isSkyDome(st);
-    if (!sky && !dome)
+    if (!isSkyDome(st))
       return;
-    // The sky goes into the HDR scene. The game reuses the dome's shaders' traits for HUD text and masks, which it draws
-    // into 8-bit targets: those were painted into the sky that lights the scene (25 of 77 draws, 2026-12-29).
+    // The dome goes into the HDR scene. HUD text and masks, drawn into 8-bit targets, have the same traits.
     const auto& target = st.om.renderTargetViews[0];
     const VkFormat format = target != nullptr && target->GetImageView() != nullptr ? target->GetImageView()->info().format : VK_FORMAT_UNDEFINED;
-    if (format != VK_FORMAT_R16G16B16A16_SFLOAT && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-      return;
-    if (dome)
+    if (format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       captureSkyFog(st);
-    const XXH64_hash_t vsHash = vsc->GetShader() != nullptr ? XXH64_hash_t(vsc->GetShader()->getHash()) : 0;
-    if (lookupHash(RtxOptions::hideVertexShaders(), vsHash))
-      return;
-    DrawCallState skyDraw;
-    skyDraw.cameraType = sky ? CameraType::Sky : CameraType::Unknown;
-    skyDraw.usesVertexShader = true;
-    skyDraw.transformData.vertexShaderHash = vsHash;
-    skyDraw.transformData.isSubViewSkybox = !sky;
-    if (!CaptureSkyProbeCubeFromCb(skyDraw))
-      return;
-    DrawParameters params;
-    params.instanceCount = 1;
-    params.vertexCount = 0;
-    params.indexCount = d.count;
-    params.firstIndex = d.start;
-    params.vertexOffset = uint32_t(std::max(d.base, 0));
-    m_context->FlushDrawState();
-    m_context->EmitCs([params, skyDraw = std::move(skyDraw)](DxvkContext* ctx) mutable {
-      static_cast<RtxContext*>(ctx)->commitGeometryToRT(params, skyDraw);
-    });
   }
 
   // Remix's picture replaces the game's own at the end of its post-processing, below the HUD.
@@ -4479,6 +4044,8 @@ namespace dxvk {
     const D3D11ContextState& st = m_context->m_state;
     // The last draw was the game's final pass: put our picture over its output, ahead of this draw of the HUD.
     if (m_compositeOutputPending != nullptr) {
+      if (D3D11Native* const native = D3D11Native::get())
+        native->giveBack(m_context);
       m_context->EmitCs([dst = std::exchange(m_compositeOutputPending, nullptr)](DxvkContext* ctx) {
         auto* rtx = static_cast<RtxContext*>(ctx);
         rtx->blitPostTonemapScratchToCompositeOut(dst);
@@ -4499,7 +4066,6 @@ namespace dxvk {
           m_compositeOutputPending = m_compositeOutputThisFrame = view->image();
       }
     }
-    MaybeEarlyInjectForUITexture();
   }
 
   // Whether a draw that no pass of the scene or the picture claims belongs to the HUD or a menu: its shader places
@@ -4583,19 +4149,46 @@ namespace dxvk {
     if (d.count <= 6u && HarvestEnginePostAndForward())
       return DrawUse::Unused;
     const D3D11_DEPTH_STENCIL_DESC* const depth = st.om.dsState != nullptr ? st.om.dsState->Desc() : nullptr;
+    // The game's ambient occlusion is made in layers of one picture. Nothing of the HUD is.
+    const auto& target = st.om.renderTargetViews[0];
+    if (target != nullptr && target->GetImageView() != nullptr && target->GetImageView()->imageInfo().numLayers > 1u)
+      return DrawUse::Unused;
     const bool overAll = depth != nullptr && !depth->DepthEnable && depth->DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO && d.count <= 6u;
     const bool overPicture = m_compositeOutputThisFrame != nullptr && m_compositeOutputPending == nullptr && drawsInto(st, m_compositeOutputThisFrame);
     return overAll || overPicture || drawsHud(d) ? DrawUse::Screen : DrawUse::Unused;
   }
 
-  bool D3D11Rtx::takeDraw(const GameDraw& d) {
+  // The game's own depth is never drawn while the scene is traced. What needs it gets Remix's: the outlines, and the panels
+  // that hang in the level (nameplates, screens), which walls have to hide.
+  static bool testsDepth(const D3D11ContextState& st) {
+    const D3D11DepthStencilState* const ds = st.om.dsState;
+    return st.om.depthStencilView != nullptr && (ds == nullptr || (ds->Desc()->DepthEnable && ds->Desc()->DepthFunc != D3D11_COMPARISON_ALWAYS));
+  }
+
+  void D3D11Rtx::takeDraw(const GameDraw& d) {
     ++m_rawDrawCount;
-    if (s_presentBlocked.load(std::memory_order_relaxed)) {
-      for (const auto& input : nativePostInputs(m_context->m_state, true))
-        m_context->EmitCs([input](DxvkContext* ctx) {
-          ctx->getCommonObjects()->metaExporter().dumpImageToFile(ctx, "./Screenshots/", input.first, input.second);
-        });
-      return false;
+    if (s_presentBlocked.load(std::memory_order_relaxed))
+      return;
+    D3D11Native* const native = m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? D3D11Native::get() : nullptr;
+    D3D11Native::Draw drawn { d.indexed, d.count, d.copies, d.start, d.base, d.startInstance };
+    // The game's outlines: each such object is drawn into a picture of numbers, and passes over the screen, which read that
+    // as idBuffer, make the lines (isOutlineLayer). Nothing outlined, nothing to do.
+    const D3D11CommonShader* const psc = m_context->m_state.ps.shader != nullptr ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
+    if (psc != nullptr && (m_remixActiveLastFrame || m_remixActiveThisFrame.load(std::memory_order_acquire))) {
+      const bool object = psc->FindCBuffer("CBufHighlightGeometryDynamic") != nullptr;
+      if (object) {
+        modelNeedsDraws();
+        if (!outlined())
+          Logger::info(str::format("[Outlines] an object is outlined, f=", gameFrame()));
+        m_outlinesFrame = gameFrame();
+      }
+      if (object || (d.count <= 6u && psc->FindResourceSlot("idBuffer") != UINT32_MAX)) {
+        drawn.outlines = true;
+        drawn.depthSlot = object ? UINT32_MAX : psc->FindResourceSlot("primaryDepthBuffer");
+        if (native != nullptr && outlined() && (drawn.depthSlot == UINT32_MAX || m_sceneMaxZ > 0.0f))
+          native->draw(m_context, drawn, { m_screenExtent.width, m_screenExtent.height, m_sceneNear, m_sceneMaxZ });
+        return;
+      }
     }
     s_drawStartInstance = d.startInstance;
     const DrawUse use = classifyDraw(d);
@@ -4608,6 +4201,15 @@ namespace dxvk {
       if (RtxOptions::useEngineSun())
         CaptureEngineSunFromCb();
       SubmitEngineLights();
+      // How the game's depth is made, for prepareDepth: the main camera's, not the gun's or the 3D sky's.
+      float at[3], zNear = 0.0f, maxZ = 0.0f;
+      if (psc != nullptr && m_sceneDepthFrame != gameFrame() && m_context->m_state.rs.viewports[0].MaxDepth > 0.99f
+          && psPerCameraFloats(m_context->m_state, "c_cameraOrigin", at, 3) && !isSkyCamera(at)
+          && psPerCameraFloat(m_context->m_state, "c_zNear", zNear) && psPerCameraFloat(m_context->m_state, "c_viewportMaxZ", maxZ)) {
+        m_sceneDepthFrame = gameFrame();
+        m_sceneNear = zNear;
+        m_sceneMaxZ = maxZ;
+      }
     }
     // The pilot's eye, from what is drawn in the hand. Riding a Titan, the frame's camera is not where the pilot looks from.
     float eye[3];
@@ -4617,38 +4219,52 @@ namespace dxvk {
       tf2::g_pilotEyeZ.store(eye[2], std::memory_order_relaxed);
       tf2::g_pilotEyeValid.store(true, std::memory_order_relaxed);
     }
-    // Before the first object of a frame it may still turn out to be one that is not traced, such as a menu.
-    return use != DrawUse::Screen && m_remixActiveThisFrame.load(std::memory_order_acquire);
+    // Before the first object of a frame, the frame before says whether this one is traced or is a menu. Shadow maps, the
+    // game's depth pass and its ambient occlusion come there. The last is made of quads that look like the HUD's.
+    const bool active = m_remixActiveThisFrame.load(std::memory_order_acquire);
+    const bool early = !active && m_remixActiveLastFrame;
+    const D3D11DepthStencilState* const depthState = m_context->m_state.om.dsState;
+    const bool pass = use == DrawUse::Screen && early && d.count <= 6u && depthState != nullptr && !depthState->Desc()->DepthEnable;
+    if (native == nullptr || pass || (use != DrawUse::Screen && (active || early)))
+      return;
+    D3D11Native::Depth sceneDepth;
+    if (use == DrawUse::Screen && active && m_sceneMaxZ > 0.0f && testsDepth(m_context->m_state)) {
+      const auto& target = m_context->m_state.om.renderTargetViews[0];
+      const VkExtent3D size = target != nullptr && target->GetImageView() != nullptr ? target->GetImageView()->imageInfo().extent : VkExtent3D {};
+      if (size.width == m_screenExtent.width && size.height == m_screenExtent.height)
+        sceneDepth = { size.width, size.height, m_sceneNear, m_sceneMaxZ };
+    }
+    drawn.traced = active || early;
+    native->draw(m_context, drawn, sceneDepth);
   }
 
-  bool D3D11Rtx::OnDraw(UINT vertexCount, UINT startVertex) {
-    return takeDraw(GameDraw { false, vertexCount, startVertex });
+  void D3D11Rtx::OnDraw(UINT vertexCount, UINT startVertex) {
+    takeDraw(GameDraw { false, vertexCount, startVertex });
   }
 
-  bool D3D11Rtx::OnDrawIndexed(UINT indexCount, UINT startIndex, INT baseVertex) {
-    const GameDraw d { true, indexCount, startIndex, baseVertex };
+  void D3D11Rtx::OnDrawIndexed(UINT indexCount, UINT startIndex, INT baseVertex) {
     if (!s_presentBlocked.load(std::memory_order_relaxed)) {
       captureEngineFog(m_context->m_state, gameFrame(), m_lastFanoutCamOrigin);
-      drawSky(d);
+      noteSkyFog(m_context->m_state);
     }
-    return takeDraw(d);
+    takeDraw(GameDraw { true, indexCount, startIndex, baseVertex });
   }
 
-  bool D3D11Rtx::OnDrawInstanced(UINT vertexCountPerInstance, UINT instanceCount, UINT startVertex, UINT startInstance) {
-    if (!s_presentBlocked.load(std::memory_order_relaxed)) {
-      if (const auto draw = gameHighlightDraw(m_context->m_state, vertexCountPerInstance, instanceCount, startVertex, startInstance)) {
-        m_context->FlushDrawState();
-        m_context->EmitCs([draw](DxvkContext* ctx) { draw(ctx); });
-        m_context->BindFramebuffer();
-        m_context->ApplyBlendState();
-        m_context->ApplyViewportState();
-      }
+  void D3D11Rtx::OnDrawInstanced(UINT vertexCountPerInstance, UINT instanceCount, UINT startVertex, UINT startInstance) {
+    if ((m_remixActiveLastFrame || m_remixActiveThisFrame.load(std::memory_order_acquire)) && !s_presentBlocked.load(std::memory_order_relaxed)
+        && isOutlineLayer(m_context->m_state)) {
+      D3D11Native* const native = m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? D3D11Native::get() : nullptr;
+      D3D11Native::Draw d { false, vertexCountPerInstance, instanceCount, startVertex, 0, startInstance };
+      d.overScene = true;
+      if (native != nullptr && outlined())   // else what it lays over the picture was not made
+        native->draw(m_context, d, {});
+      return;
     }
-    return takeDraw(GameDraw { false, vertexCountPerInstance, startVertex, 0, instanceCount, startInstance });
+    takeDraw(GameDraw { false, vertexCountPerInstance, startVertex, 0, instanceCount, startInstance });
   }
 
-  bool D3D11Rtx::OnDrawIndexedInstanced(UINT indexCountPerInstance, UINT instanceCount, UINT startIndex, INT baseVertex, UINT startInstance) {
-    return takeDraw(GameDraw { true, indexCountPerInstance, startIndex, baseVertex, instanceCount, startInstance });
+  void D3D11Rtx::OnDrawIndexedInstanced(UINT indexCountPerInstance, UINT instanceCount, UINT startIndex, INT baseVertex, UINT startInstance) {
+    takeDraw(GameDraw { true, indexCountPerInstance, startIndex, baseVertex, instanceCount, startInstance });
   }
 
   // [ViewModelFx]: the Titan's shield is an effect on the first-person weapon model. The game removes all
@@ -4986,7 +4602,7 @@ namespace dxvk {
     chargeStartInstallHook();
     if (s_presentBlocked.exchange(blocked, std::memory_order_relaxed) != blocked) {
       Logger::info(str::format("[NoPresentGate] ", blocked
-        ? "no swap chain to present to: RT capture paused, draws raster natively"
+        ? "no swap chain to present to: the game's draws are left out"
         : "presenting again: RT capture resumed"));
     }
   }
@@ -5269,12 +4885,13 @@ namespace dxvk {
     uint32_t weightsAt() const { return packed() ? 8u : 12u; }
     uint32_t normalAt() const { return weightsAt() + (skinned() ? 8u : 0u); }
     // Unlit see-through ones (glows, clouds) have no normal.
-    bool normals() const { return (vertexFormat & 0x204ull) != 0ull; }
+    bool normals() const { return (vertexFormat & 0x200ull) != 0ull; }
     uint32_t colourAt() const { return normalAt() + (normals() ? 4u : 0u); }
     uint32_t uvAt() const { return colourAt() + (coloured() ? 4u : 0u); }
     // 0x2 adds nothing to the vertex: the shields' third layers have it (fx/xo_shield_wall_01, 24 bytes with a colour).
+    // Nor does 0x4 without 0x200 (fx/xo_emp_field_inner_only, 20 bytes with a colour).
     bool known() const { return (vertexFormat & ~0x4043ull) == (skinned() ? 0x240030224ull : 0x240000224ull) && stride == uvAt() + 8u; }
-    bool bare() const { return (vertexFormat & ~0x4041ull) == (skinned() ? 0x240030022ull : 0x240000020ull) && stride == uvAt() + 8u; }
+    bool bare() const { return (vertexFormat & ~0x4047ull) == (skinned() ? 0x240030020ull : 0x240000020ull) && stride == uvAt() + 8u; }
   };
   struct NativeMeshEntry { void* material; void* lightmap; const NativeMeshRec* mesh; void* index; };
   struct NativeModelMeshes {
@@ -5341,8 +4958,8 @@ namespace dxvk {
   // [NativeFeed.mat]: what one prop shader reads and how the engine set up its draw. Read only.
   static void nativeMaterialProbe(const D3D11ContextState& st) {
     const auto line = [&](const char* stage, const D3D11CommonShader* sc, const auto& cbs, const auto& views) {
-      if (sc == nullptr || sc->GetShader() == nullptr) return;
-      const std::string name = sc->GetShader()->getShaderKeyStr();
+      if (sc == nullptr) return;
+      const std::string name = sc->GetName();
       std::string o = str::format("[NativeFeed.mat] ", stage, "=", name, " tex{");
       for (const auto& r : sc->GetResourceNamesAndSlots()) {
         if (r.second >= views.size() || r.first.find("ampler") != std::string::npos) continue;
@@ -5378,12 +4995,6 @@ namespace dxvk {
         o += "; ";
       }
       Logger::warn(o + "}");
-      static std::set<std::string> s_dumped;
-      const char* dir = std::getenv("DXVK_LOG_PATH");
-      if (dir != nullptr && s_dumped.insert(name).second) {
-        std::ofstream f(str::format(dir, "\\prop_", name, ".spv"), std::ios::binary);
-        sc->GetShader()->dump(f);
-      }
     };
     line("ps", st.ps.shader->GetCommonShader(), st.ps.constantBuffers, st.ps.shaderResources.views);
     if (st.vs.shader != nullptr)
@@ -5682,45 +5293,6 @@ namespace dxvk {
     return true;
   }
 
-  // [NativePicture]: while the game rasters by itself, the pictures its final post pass
-  // reads (scene, glows, exposure), every two seconds, to be
-  // saved as Screenshots/nativePost_t<slot>_<w>x<h>.dds. Empty for every other draw.
-  static std::vector<std::pair<std::string, Rc<DxvkImage>>> nativePostInputs(const D3D11ContextState& st, bool native) {
-    std::vector<std::pair<std::string, Rc<DxvkImage>>> out;
-    if (!native || st.ps.shader == nullptr)
-      return out;
-    // The passes that make its glow draw into small targets. Each once, with its values.
-    if (const auto* rtv = st.om.renderTargetViews[0].ptr(); rtv != nullptr && rtv->GetImageView() != nullptr && rtv->GetImageView()->imageInfo().extent.width <= 800u) {
-      static std::set<const void*> s_glowSeen;
-      if (s_glowSeen.size() < 64 && s_glowSeen.insert(st.ps.shader.ptr()).second)
-        nativeMaterialProbe(st);
-    }
-    static std::chrono::steady_clock::time_point s_last;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - s_last < std::chrono::seconds(2))
-      return out;
-    const D3D11CommonShader* psc = st.ps.shader->GetCommonShader();
-    if (psc == nullptr || psc->FindResourceSlot("CBufEnginePost") == UINT32_MAX)
-      return out;
-    s_last = now;
-    std::string all;
-    for (const auto& r : psc->GetResourceNamesAndSlots()) {
-      if (r.second >= st.ps.shaderResources.views.size() || r.first.find("ampler") != std::string::npos)
-        continue;
-      D3D11ShaderResourceView* srv = st.ps.shaderResources.views[r.second].ptr();
-      const Rc<DxvkImageView> view = srv != nullptr ? srv->GetImageView() : nullptr;
-      if (view == nullptr)
-        continue;
-      const auto& info = view->image()->info();
-      all += str::format(" ", r.first, "=t", r.second, ":", info.extent.width, "x", info.extent.height, "/", uint32_t(info.format));
-      if (info.type == VK_IMAGE_TYPE_2D)
-        out.emplace_back(str::format("nativePost_t", r.second, "_", info.extent.width, "x", info.extent.height, ".dds"), view->image());
-    }
-    Logger::info(str::format("[NativePicture] ps=", psc->GetShader()->getShaderKeyStr(), all));
-    nativeMaterialProbe(st);
-    return out;
-  }
-
   // True: the scene has every prop of this draw from its record (nativePropsSubmit), so the draw adds nothing.
   static bool nativePropsSkipDraw(NativeFeed& nf, const NativeFeed::Part& part, const std::vector<Matrix4>& tforms, const D3D11ContextState& st) {
     float origin[3];
@@ -5797,12 +5369,23 @@ namespace dxvk {
   //   light = sum * max(sum), and at most 5
   // and the shield's adds colour.rgb * colour.a * c_edgeConstants.rgb * .w * (1 - saturate(gap / reach))^power, where gap
   // is how far behind the shield the next solid thing is.
+  // The game has 89 of these shaders, made of a few switches (2026-12-29):
+  // - no fresnel; the second texture at coordinates of the mesh (c_base2* in the vertex shader) instead of the screen's
+  // - layer_1 * layer_2 instead of the sum, then without the 2
+  // - over what is behind it (ONE + INV_SRC_ALPHA) or solid: then light = sum, not sum * max(sum)
+  // Not done: those that erode their edges (c_alphaErosionHardness), and a product with fresnel, which is taken for a sum.
+  // "Basic" (PS 7e045d4e, a pane in the Titan's cockpit) is one texture times a colour. Solid, it goes in as a sum of one.
+  // The texture factor has room for one number that says how far the second texture has moved. Down is where it goes unless
+  // the mode says sideways too, by the same way or against it.
+  enum TwoTextureMode : uint32_t { kSecondOnMesh = 1u, kProduct = 2u, kCovers = 4u, kSolid = 8u, kSideways = 16u, kDownToo = 32u, kUpToo = 64u };
   struct TwoTextureLook {
     struct Values {
       float layer1[4], layer2[4];
       float bias1, scale1, sharp1, bias2, scale2, sharp2;
       float moveX[2], moveY[2], move[2];
       float edge[4], reach, power;
+      uint32_t mode;
+      float first[6];      // c_base1TexCoordTransform: rotate and scale by rows, then where it has moved to
     };
     Values v {};
     Com<ID3D11PixelShader> ps;
@@ -5824,8 +5407,24 @@ namespace dxvk {
   static const TwoTextureLook* twoTextureOf(const NativeMaterial& m) {
     return m.shaderName == kTwoTextureName ? static_cast<const NativeTwoTexture&>(m).bound : nullptr;
   }
+  // Which of them add their layers, by what their code does: the rest multiply them.
+  static bool twoTextureAdds(const D3D11CommonShader* psc) {
+    static const char* const s_adds[] = { "1ca1f1e8", "7202f2c0", "26b1854d", "276943f7", "ad1729c6", "68297464", "b6436dfb", "a4506ada", "cbf5c709", "e270a2ff" };
+    const std::string key = psc->GetName();
+    return std::any_of(std::begin(s_adds), std::end(s_adds), [&](const char* id) { return key.compare(3, 8, id) == 0; });
+  }
+  static bool drawsTwoTexture(const D3D11CommonShader* psc, bool seeThrough) {
+    return psc->FindCBuffer("CBufUnlitTwoTexture") != nullptr || (!seeThrough && psc->FindCBuffer("CBufBasicStatic") != nullptr);
+  }
   static void twoTextureNote(const D3D11ContextState& st, const void* material) {
     const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    const bool basic = psc->FindCBuffer("CBufUnlitTwoTexture") == nullptr;
+    if (st.om.cbState == nullptr || psc->ReadsCBField("CBufUnlitTwoTexture", "c_alphaErosionHardness"))
+      return;
+    const auto& blend = st.om.cbState->Desc()->RenderTarget[0];
+    const bool covers = blend.BlendEnable && blend.DestBlend == D3D11_BLEND_INV_SRC_ALPHA;
+    if (blend.BlendEnable && (blend.SrcBlend != D3D11_BLEND_ONE || (!covers && blend.DestBlend != D3D11_BLEND_ONE)))
+      return;
     const auto read = [&](const char* field, float* to, size_t count, size_t after = 0u) {
       const auto loc = psc->FindCBField("CBufUnlitTwoTexture", field);
       if (!loc || loc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
@@ -5842,7 +5441,10 @@ namespace dxvk {
       return std::all_of(to, to + count, [](float f) { return std::isfinite(f); });
     };
     TwoTextureLook::Values v {};
-    if (!read("c_layerColor1", v.layer1, 4) || !read("c_layerColor2", v.layer2, 4)
+    v.moveX[0] = v.moveY[1] = 1.0f;
+    if (basic)
+      v.layer1[0] = v.layer1[1] = v.layer1[2] = v.layer1[3] = 1.0f;
+    else if (!read("c_layerColor1", v.layer1, 4) || !read("c_layerColor2", v.layer2, 4)
         || !read("c_fresnelBias1", &v.bias1, 1) || !read("c_fresnelScale1", &v.scale1, 1) || !read("c_fresnelCurveSharpness1", &v.sharp1, 1)
         || !read("c_fresnelBias2", &v.bias2, 1) || !read("c_fresnelScale2", &v.scale2, 1) || !read("c_fresnelCurveSharpness2", &v.sharp2, 1)
         || !read("c_base2TexCoordTransformRotateX", v.moveX, 2) || !read("c_base2TexCoordTransformRotateY", v.moveY, 2)
@@ -5853,24 +5455,59 @@ namespace dxvk {
       v.reach *= 4.0f;
     else
       v.edge[3] = v.reach = v.power = 0.0f;
-    const uint32_t slots[2] = { psc->FindResourceSlot("BaseTexture"), psc->FindResourceSlot("BaseTexture2") };
-    if (slots[0] >= 8u || slots[1] >= 8u || st.om.cbState == nullptr)
+    const uint32_t slots[2] = { psc->FindResourceSlot("BaseTexture"), psc->FindResourceSlot(basic ? "BaseTexture" : "BaseTexture2") };
+    if (slots[0] >= 8u || slots[1] >= 8u)
       return;
-    const auto& blend = st.om.cbState->Desc()->RenderTarget[0];
-    if (!blend.BlendEnable || blend.SrcBlend != D3D11_BLEND_ONE || blend.DestBlend != D3D11_BLEND_ONE)
+    if (!psc->ReadsCBField("CBufUnlitTwoTexture", "c_fresnelBias1")) {
+      v.bias1 = v.bias2 = 1.0f;
+      v.scale1 = v.scale2 = v.sharp1 = v.sharp2 = 0.0f;
+      const bool product = !basic && !twoTextureAdds(psc);
+      if (covers && !product)
+        return;
+      v.mode = (basic || !psc->ReadsCBField("CBufUnlitTwoTexture", "c_base2TexCoordTransformRotateX") ? kSecondOnMesh : 0u)
+             | (product ? kProduct : 0u) | (covers ? kCovers : 0u) | (!blend.BlendEnable ? kSolid : 0u);
+      if (covers)
+        v.bias2 = v.layer1[3] * v.layer2[3];   // what the opacity is times the two textures' and the colour's
+      if (!blend.BlendEnable)
+        v.layer1[3] = v.layer2[3] = 1.0f;
+      if (product || basic)
+        for (int i = 0; i < 3; ++i) v.layer1[i] *= 0.5f;   // twoTextureFactor has the sum's 2 in it
+    } else if (blend.BlendEnable && !covers) {
+      if (v.scale1 == 0.0f && v.scale2 == 0.0f) v.sharp1 = v.sharp2 = 0.0f;   // without a scale it says nothing, and the second says the mode
+    } else {
       return;
+    }
     auto* const ps = static_cast<ID3D11PixelShader*>(st.ps.shader.ptr());
     auto* const vs = static_cast<ID3D11VertexShader*>(st.vs.shader.ptr());
     TwoTextureLook& look = twoTextureLooks()[{ material, ps, vs }];
+    if (basic || !read("c_base1TexCoordTransformRotateX", v.first, 6) || std::abs(v.first[0] * v.first[3] - v.first[1] * v.first[2]) < 1e-6f) {
+      const float asIs[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+      std::copy_n(asIs, 6, v.first);
+    }
+    for (int i = 4; i < 6; ++i) v.first[i] -= std::floor(v.first[i]);
+    // Which way the second one moves. ponytail: two directions at two speeds would need a second number; it then only goes down.
+    if ((v.mode & kSecondOnMesh) != 0u && look.ps != nullptr) {
+      const auto gone = [&](int i) { const float d = v.move[i] - look.v.move[i]; return d - std::round(d); };
+      const float x = gone(0), y = gone(1);
+      const auto near0 = [](float f) { f -= std::round(f); return std::abs(f) < 1e-3f; };
+      v.mode |= look.v.mode & (kSideways | kDownToo | kUpToo);
+      if (std::abs(x) > 1e-5f && std::abs(x) < 0.4f) {
+        v.mode &= ~(kSideways | kDownToo | kUpToo);
+        if (std::abs(y) < 1e-5f) v.mode |= kSideways;
+        else if (near0(v.move[0] - v.move[1])) v.mode |= kSideways | kDownToo;
+        else if (near0(v.move[0] + v.move[1])) v.mode |= kSideways | kUpToo;
+      }
+    }
     if (look.ps == nullptr)
-      Logger::warn(str::format("[TwoTexture] ps=", psc->GetShader()->getShaderKeyStr(), " edge=", v.edge[0], ",", v.edge[1], ",", v.edge[2], ",", v.edge[3],
+      Logger::warn(str::format("[TwoTexture] ps=", psc->GetName().substr(0, 11), " mode=", v.mode, " layers=", v.layer1[0], ",", v.layer1[1], ",", v.layer1[2], ",", v.layer1[3],
+        "|", v.layer2[0], ",", v.layer2[1], ",", v.layer2[2], ",", v.layer2[3], " second at ", v.moveX[0], ",", v.moveX[1], "|", v.moveY[0], ",", v.moveY[1], "+", v.move[0], ",", v.move[1], " first at ", v.first[0], ",", v.first[1], "|", v.first[2], ",", v.first[3], "+", v.first[4], ",", v.first[5], " edge=", v.edge[0], ",", v.edge[1], ",", v.edge[2], ",", v.edge[3],
         " reach=", v.reach, " power=", v.power));
     look.v = v;
     look.ps = ps;
     look.vs = vs;
     look.pixelShaders[0] = ps;
     look.vertexShaders[0] = vs;
-    look.state[0] = 0xF0138086u;
+    look.state[0] = !blend.BlendEnable ? 0xF0138004u : covers ? 0xF0138286u : 0xF0138086u;
     look.state[5] = st.rs.state != nullptr && st.rs.state->Desc()->CullMode == D3D11_CULL_BACK ? 0x00040000u : 0u;
     for (int i = 0; i < 2; ++i) {
       look.slots[i] = slots[i];
@@ -5923,6 +5560,8 @@ namespace dxvk {
   static std::string nativeMeshWhy(const NativeMeshEntry& e) {
     if (e.mesh == nullptr) return " mesh not found";
     const std::shared_ptr<NativeMaterial> m = nativeMaterial(e.material);
+    if (!e.mesh->known() && !e.mesh->bare())
+      return str::format(" vertex layout not known: format=0x", std::hex, e.mesh->vertexFormat, " stride=", std::dec, e.mesh->stride);
     return str::format(" | format=0x", std::hex, e.mesh->vertexFormat, " stride=", std::dec, e.mesh->stride, " vertices=", e.mesh->vertexCount,
       " indices=", e.mesh->ib != nullptr, m == nullptr ? " material not readable: " + nativeMaterialWhy(e.material)
         : str::format(" material=", m->name, " shader=", m->shaderName, " colour pass=", m->colourPass != nullptr, " blend=0x", std::hex, m->state[0],
@@ -5950,7 +5589,7 @@ namespace dxvk {
       h = XXH64(m.colour.data(), sizeof(m.colour), h);
     if (const TwoTextureLook* const two = twoTextureOf(m)) {
       TwoTextureLook::Values v = two->v;
-      if (m.colour[3] <= 0.0f) v.move[0] = v.move[1] = 0.0f;   // it moves all the time, seen or not
+      if (m.colour[3] <= 0.0f) v.move[0] = v.move[1] = v.first[4] = v.first[5] = 0.0f;   // it moves all the time, seen or not
       h = XXH64(&v, sizeof(v), h);
     }
     for (const auto* view : m.textures) {
@@ -6260,6 +5899,11 @@ namespace dxvk {
     uint32_t effects = 0u;       // how many numbers were given to models without an entity
     uint32_t groupSkipped = 0u, groupKept = 0u, groupLost = 0u;   // draws of groups: not needed; of a mesh that needs its draw; with a copy not found
     std::string lostWhat;   // one such copy
+    struct Sky { SkyModel model; uint64_t key = 0ull; uint32_t order = 0u, pass = 0u; bool listed = false; };
+    std::map<uint64_t, Sky> skyParts;   // by residentKey: what of the 3D skybox lights the rays that never reach it, also while out of view
+    std::vector<SkyModel> sky;       // the same for the render thread, in the order it is drawn,
+    uint64_t skyKey = 0ull;          // hash of it
+    bool skyChanged = false;         // the render thread does not have it yet
   };
   static NativeMeshEntry nativeModelMesh(const NativeModelCall& c, const ID3D11Buffer* vb);
   static NativeModelFeed& nativeModelFeed() {
@@ -6464,7 +6108,7 @@ namespace dxvk {
       const auto& target = st->om.renderTargetViews[0]->GetImageView()->imageInfo();
       into = str::format(" into ", target.extent.width, "x", target.extent.height, "/", uint32_t(target.format));
     }
-    modelRun().spoil(str::format("not known: ps ", ps != nullptr ? ps->GetCommonShader()->GetShader()->getShaderKeyStr().substr(0, 11) : std::string("none"), into).c_str());
+    modelRun().spoil(str::format("not known: ps ", ps != nullptr ? ps->GetCommonShader()->GetName().substr(0, 11) : std::string("none"), into).c_str());
   }
   static void setDrawState(const D3D11ContextState& st) {
     modelRun().state = &st;
@@ -6524,7 +6168,7 @@ namespace dxvk {
     const NativeModelCall& first = mc.ring[call % mc.ring.size()];
     if (first.number != call)
       return false;
-    const bool twoTexture = seeThrough && psc->FindCBuffer("CBufUnlitTwoTexture") != nullptr;
+    const bool twoTexture = drawsTwoTexture(psc, seeThrough);
     const bool tinted = !seeThrough && psc->ReadsCBField("CBufModelInstance", "c_modelInst") && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX;
     const auto objectOf = [&](const NativeModelCall& c) -> NativeModelFeed::Object& {
       const uint32_t number = c.entity != 0ull ? c.entityNumber : effectNumber(mf, c, vb, ps);
@@ -6548,9 +6192,12 @@ namespace dxvk {
         o.owner = XXH64(owner, sizeof(owner), 0ull);
         if (!o.usable) {
           static std::set<std::pair<const void*, uint32_t>> s_said;   // nativeModelCalls().mu is held
-          if (s_said.insert({ c.header, c.skin }).second)
+          // Of a group, several models can stand in one place, and this one's mesh be another's.
+          if ((o.mesh.mesh != nullptr || first.group == 0u) && s_said.insert({ c.header, c.skin }).second)
             Logger::warn(str::format("[NativeModel] not in the scene: ", reinterpret_cast<const char*>(c.header) + 16, nativeMeshWhy(o.mesh),
-              " ps=", psc->GetShader()->getShaderKeyStr().substr(0, 11), " blend drawn=", seeThrough));
+              " a listed prop's=", nativeFeed().parts.count(vb), " drawn: bytes=", vb != nullptr ? static_cast<D3D11Buffer*>(vb)->Desc()->ByteWidth : 0u, " stride=", st.ia.vertexBuffers[0].stride,
+              " usage=", vb != nullptr ? uint32_t(static_cast<D3D11Buffer*>(vb)->Desc()->Usage) : 0u, " levels=", *reinterpret_cast<const int32_t*>(c.meshes), "..", *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(c.meshes) + 4),
+              " ps=", psc->GetName().substr(0, 11), " blend drawn=", seeThrough));
         }
       }
       o.call = c.number;
@@ -6931,7 +6578,7 @@ namespace dxvk {
     nf.begin(frame);
     modelNeedsDraws();   // a mark is known by its draw alone
     NativeMarkFeed& mf = nativeMarkFeed();
-    const auto leave = [&](const char* why) { ++mf.left[str::format(why, " ps=", psc->GetShader()->getShaderKeyStr().substr(0, 11), " stride=", vb.stride)]; return false; };
+    const auto leave = [&](const char* why) { ++mf.left[str::format(why, " ps=", psc->GetName().substr(0, 11), " stride=", vb.stride)]; return false; };
     float origin[3], instance[28];
     Vector3 where;
     if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3) || !drawsInstance(st, instance, where, 0u)) return leave("no place");
@@ -7206,13 +6853,16 @@ namespace dxvk {
     const int variant = m.pixelVariant();
     const D3D11CommonShader* const psc = static_cast<D3D11PixelShader*>(m.pixelShaders[2 * variant])->GetCommonShader();
     DrawCallTransforms& td = r.dcs.modifyTransformData();
-    td.pixelShaderHash = XXH64_hash_t(psc->GetShader()->getHash());
+    td.pixelShaderHash = XXH64_hash_t(psc->GetHash());
     const int vertexVariant = m.vertexDrawn >= 0 ? m.vertexDrawn : variant == 2 ? 20 : 28;   // as seen on every draw: pixel variant 0 goes with 16, 2 with 20, 10 with 28
     if (!m.world && m.vertexShaders[vertexVariant] != nullptr)
-      td.vertexShaderHash = XXH64_hash_t(static_cast<D3D11VertexShader*>(m.vertexShaders[vertexVariant])->GetCommonShader()->GetShader()->getHash());
+      td.vertexShaderHash = XXH64_hash_t(static_cast<D3D11VertexShader*>(m.vertexShaders[vertexVariant])->GetCommonShader()->GetHash());
     r.dcs.modifyGeometryData().cullMode = (m.state[5] & 0x00040000u) != 0u ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     // The far mountains (uberUnlitCutUV21Samp2) repeat their texture twice in height. Their draws never told: they showed half of it, stretched.
-    if (m.world || m.sky || m.blended()) td.textureTransform = nativeTextureTransform(m, psc);
+    if (const TwoTextureLook* const two = twoTextureOf(m)) {
+      const float* const f = two->v.first;
+      td.textureTransform = Matrix4(Vector4(f[0], f[2], 0.0f, 0.0f), Vector4(f[1], f[3], 0.0f, 0.0f), Vector4(0.0f, 0.0f, 1.0f, 0.0f), Vector4(f[4], f[5], 0.0f, 1.0f));
+    } else if (m.world || m.sky || m.blended()) td.textureTransform = nativeTextureTransform(m, psc);
     return true;
   }
 
@@ -7302,7 +6952,7 @@ namespace dxvk {
     std::copy_n(v.moveX, 2, d.uv2X);
     std::copy_n(v.moveY, 2, d.uv2Y);
     d.uv2T[0] = v.bias1; d.uv2T[1] = v.scale1; d.uv3X[0] = v.sharp1;
-    d.uv3X[1] = v.bias2; d.uv3Y[0] = v.scale2; d.uv3Y[1] = v.sharp2;
+    d.uv3X[1] = v.bias2; d.uv3Y[0] = v.scale2; d.uv3Y[1] = v.mode != 0u ? float(v.mode) : v.sharp2;
     d.uv3T[0] = v.edge[0] * v.edge[3]; d.uv3T[1] = v.edge[1] * v.edge[3]; d.intensity[0] = v.edge[2] * v.edge[3];
     d.intensity[1] = v.reach;
     d.intensity2[0] = v.power;
@@ -7318,11 +6968,12 @@ namespace dxvk {
   }
   // What changes all the time goes in the texture factor: the table has no room for every step.
   // rgb = sqrt(colour * 2 * opacity / 50), each at most 5 in the game. a = how far the second texture has moved in height.
-  // ponytail: it does not move sideways; neither of the two seen does.
   static uint32_t twoTextureFactor(const TwoTextureLook& look, const std::array<float, 4>& colour) {
     const auto pack = [](float f) { return uint32_t(std::lround(std::clamp(std::isfinite(f) ? f : 0.0f, 0.0f, 1.0f) * 255.0f)); };
     const auto light = [&](int i) { return pack(std::sqrt(std::clamp(colour[i], 0.0f, 5.0f) * std::clamp(colour[3], 0.0f, 5.0f) * 2.0f / 50.0f)); };
-    const uint32_t moved = colour[3] > 0.0f ? uint32_t((look.v.move[1] - std::floor(look.v.move[1])) * 256.0f) & 0xFFu : 0u;
+    const float phase = look.v.move[(look.v.mode & kSideways) != 0u ? 0 : 1];
+    // One that covers has its opacity there. ponytail: its second texture stands still.
+    const uint32_t moved = (look.v.mode & kCovers) != 0u ? pack(colour[3]) : colour[3] > 0.0f ? uint32_t((phase - std::floor(phase)) * 256.0f) & 0xFFu : 0u;
     return (moved << 24) | (light(0) << 16) | (light(1) << 8) | light(2);
   }
 
@@ -7416,7 +7067,7 @@ namespace dxvk {
     snap.sceneManager =&device->getCommon()->getSceneManager();
     snap.defaultSampler = defaultSampler;
     snap.frameId = D3D11Rtx::gameFrame();
-    snap.psHash = sha1HashPrefix64(psc->GetShader()->getShaderKey().sha1());
+    snap.psHash = sha1HashPrefix64(psc->GetKey().sha1());
     snap.twoTexture = twoTextureOf(m);
     snap.colour = m.colour;
     snap.glowTinted = std::strstr(m.shaderName, "ntcolme") != nullptr;   // "..EmitEntcolme.."
@@ -7652,6 +7303,94 @@ namespace dxvk {
 
   // N5: the models the engine drew by themselves in this frame. Compared with ~35 real draws a frame on 2026-12-27: the same
   // geometry, material and place each, and the same bones where a vertex uses them.
+  // The painted part of the 3D skybox, for the sky probe. Kept until it changes.
+  // What the shader of a painted part of the 3D skybox does with its material's constants (SkyModel). What a shader does not
+  // read keeps the value that changes nothing.
+  static void nativeSkyLook(const NativeMaterial& m, SkyModel& o) {
+    const float none[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    o.mask = nullptr;
+    o.tint = Vector4(1.0f);
+    std::memcpy(o.maskUv, none, sizeof(o.maskUv));
+    o.maskMove[0] = o.maskMove[1] = o.fade[0] = 0.0f;
+    o.fade[1] = o.edge[0] = o.edge[1] = o.edge[2] = o.fogColour = 1.0f;
+    ID3D11PixelShader* const shader = m.pixelShaders[2 * m.pixelVariant()];
+    const D3D11CommonShader* const psc = shader != nullptr ? static_cast<D3D11PixelShader*>(shader)->GetCommonShader() : nullptr;
+    auto* const constants = static_cast<D3D11Buffer*>(m.constants);
+    if (psc == nullptr || constants == nullptr || psc->FindCBuffer("CBufUberStatic") == nullptr) return;
+    const auto* const base = reinterpret_cast<const uint8_t*>(constants->GetMappedSlice().mapPtr);
+    const auto get = [&](const char* field, float* to, size_t count) {
+      const auto loc = psc->FindCBField("CBufUberStatic", field);
+      if (!loc || !loc->used || base == nullptr || loc->offset + count * sizeof(float) > constants->Desc()->ByteWidth) return false;
+      float v[4] = {};
+      std::memcpy(v, base + loc->offset, count * sizeof(float));
+      if (!std::all_of(v, v + count, [](float f) { return std::isfinite(f); })) return false;
+      std::memcpy(to, v, count * sizeof(float));
+      return true;
+    };
+    get("c_albedoTint", &o.tint[0], 3);
+    get("c_opacity", &o.tint[3], 1);
+    o.tint[3] *= m.colour[3];
+    if (!get("c_fogColorFactor", &o.fogColour, 1)) o.fogColour = 0.0f;
+    if (get("c_alphaDistanceFadeScale", &o.fade[0], 1)) get("c_alphaDistanceFadeBias", &o.fade[1], 1);
+    if (get("c_alphaEdgeFadeExponent", &o.edge[0], 1)) { get("c_alphaEdgeFadeInner", &o.edge[1], 1); get("c_alphaEdgeFadeOuter", &o.edge[2], 1); }
+    const uint32_t slot = psc->FindResourceSlot("opacityMultiplyTexture");
+    if (slot >= m.textures.size() || m.textures[slot] == nullptr || *m.textures[slot] == nullptr) return;
+    o.mask = static_cast<D3D11ShaderResourceView*>(*m.textures[slot])->GetImageView();
+    for (const char* const set : { "2", "1" }) {   // coordinates of its own, or else those that turn and move
+      const std::string name = str::format("c_uv", set);
+      if (get((name + "RotScaleX").c_str(), &o.maskUv[0], 2) && get((name + "RotScaleY").c_str(), &o.maskUv[2], 2)) {
+        get((name + "Translate").c_str(), o.maskMove, 2);
+        break;
+      }
+    }
+  }
+
+  static void nativeSkyNote(NativeModelFeed& mf, const std::vector<std::pair<NativeModelFeed::Object*, const NativeModelCall*>>& show) {
+    const uint32_t pass = nativeFeed().pass;
+    uint32_t order = 0u;
+    for (const auto& s : show) {
+      if (!s.first->sky || !s.first->painted || s.first->record.kept == nullptr) continue;
+      const DrawCallState& d = s.first->record.kept->dcs;
+      const RasterGeometry& g = d.getGeometryData();
+      const LegacyMaterialData& m = d.getMaterialData();
+      NativeModelFeed::Sky& part = mf.skyParts[s.first->record.dcs.residentKey];
+      part.order = order++;
+      part.pass = pass;
+      part.listed = s.first->own != nullptr;
+      SkyModel& o = part.model;
+      o.positions = g.positionBuffer;
+      o.texcoords = g.texcoordBuffer;
+      o.colors = g.color0Buffer;
+      o.indices = g.indexBuffer;
+      o.indexCount = g.indexCount;
+      o.objectToWorld = d.getTransformData().objectToWorld;
+      if (g.boneIndexBuffer.defined()) {
+        // ponytail: drawn as one piece, by its first bone. One that moves its parts lights the scene from where they started.
+        const float* const b = s.second->palette.data();
+        o.objectToWorld = o.objectToWorld * Matrix4(Vector4(b[0], b[4], b[8], 0.0f), Vector4(b[1], b[5], b[9], 0.0f), Vector4(b[2], b[6], b[10], 0.0f), Vector4(b[3], b[7], b[11], 1.0f));      }
+      o.textureTransform = d.getTransformData().textureTransform;
+      o.texture = m.getColorTexture().getImageView();
+      nativeSkyLook(*s.first->record.material, o);
+      o.blendMode = m.blendMode;
+      o.alphaTestEnabled = m.alphaTestEnabled;
+      o.alphaTestCompareOp = m.alphaTestCompareOp;
+      o.alphaTestReferenceValue = m.alphaTestReferenceValue;
+      const uint64_t of[4] = { s.first->record.vb, reinterpret_cast<uint64_t>(o.texture.ptr()), m.tFactor, s.first->record.look };
+      part.key = XXH3_64bits_withSeed(&o.textureTransform, sizeof(Matrix4), XXH3_64bits_withSeed(&o.objectToWorld, sizeof(Matrix4), XXH3_64bits(of, sizeof(of))));
+    }
+    for (auto p = mf.skyParts.begin(); p != mf.skyParts.end();)   // a listed prop stays until the level goes
+      p = !p->second.listed && pass - p->second.pass > 256u ? mf.skyParts.erase(p) : std::next(p);
+    std::vector<const NativeModelFeed::Sky*> parts;
+    for (const auto& p : mf.skyParts) parts.push_back(&p.second);
+    std::stable_sort(parts.begin(), parts.end(), [](const auto* a, const auto* b) { return a->order < b->order; });
+    uint64_t key = 0ull;
+    for (const auto* p : parts) key = XXH3_64bits_withSeed(&p->key, sizeof(p->key), key);
+    if (std::exchange(mf.skyKey, key) == key) return;
+    mf.sky.clear();
+    for (const auto* p : parts) mf.sky.push_back(p->model);
+    mf.skyChanged = true;
+  }
+
   template<typename SetView>
   static void nativeModelsSubmit(uint32_t& id, bool log, const SetView& setView, const NativeMaterialBuilder& buildMaterial, void (*keepUnseen)(DrawCallState&), ID3D11DeviceContext* ctx, std::vector<NativeFeed::Record*>& native) {
     NativeModelFeed& mf = nativeModelFeed();
@@ -7722,8 +7461,13 @@ namespace dxvk {
       show.clear();
     // The 3D skybox is a small copy of the far world. It is shown at its full size, about its anchor.
     const float skyScale = RtxOptions::skyReprojectScale();
+    // The game works its anchor out anew each frame, and the last bits differ. At full size that moved every model there by
+    // up to a thousandth of a unit, so all of them were sent again in each frame (2026-12-29).
+    static float s_skyAt[3] = {};
+    if (std::any_of(s_skyAt, s_skyAt + 3, [&](const float& f) { return !(std::abs(f + skyScale * g_engineSkyMainAnchor[&f - s_skyAt]) < 0.0625f); }))
+      for (int i = 0; i < 3; ++i) s_skyAt[i] = -skyScale * g_engineSkyMainAnchor[i];
     const Matrix4 fullSize(Vector4(skyScale, 0.0f, 0.0f, 0.0f), Vector4(0.0f, skyScale, 0.0f, 0.0f), Vector4(0.0f, 0.0f, skyScale, 0.0f),
-                           Vector4(-skyScale * g_engineSkyMainAnchor[0], -skyScale * g_engineSkyMainAnchor[1], -skyScale * g_engineSkyMainAnchor[2], 1.0f));
+                           Vector4(s_skyAt[0], s_skyAt[1], s_skyAt[2], 1.0f));
     std::vector<size_t> places(show.size());   // of its bones among all
     size_t end = 0u;
     for (size_t i = 0; i < show.size(); ++i) {
@@ -7778,6 +7522,7 @@ namespace dxvk {
       }
     }, packed);
     jobs::flush(packed);
+    nativeSkyNote(mf, show);
     for (const auto& s : show)
       native.push_back(&s.first->record);
     if (log)
@@ -8110,6 +7855,7 @@ namespace dxvk {
       ++nf.level;   // packets still on their way name records that are gone or start over
       nativeModelFeed().seen.clear();
       nativeModelFeed().objects.clear();
+      nativeModelFeed().skyParts.clear();
       modelRun().memos.clear();
       packet.releaseAll = true;
       nf.work.clear(); nf.byKey.clear(); nf.looks.clear();
@@ -8406,6 +8152,8 @@ namespace dxvk {
                 m_context->m_device.ptr(), getDefaultSampler(), std::placeholders::_1, std::placeholders::_2),
       [](DrawCallState& d) { d.setCategory(InstanceCategories::IgnoreAntiCulling, true); }, m_context, *packet);
     packet->listUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (std::exchange(nativeModelFeed().skyChanged, false))
+      m_context->EmitCs([sky = std::move(nativeModelFeed().sky)](DxvkContext* ctx) mutable { static_cast<RtxContext*>(ctx)->setSkyModels(std::move(sky)); });
     packet->cards = std::move(m_cardDraws);
     m_cardDraws.clear();
     // Not a job for each when it is drawn: waking a worker took this thread longer than the draw did.
@@ -10449,9 +10197,8 @@ namespace dxvk {
     } else {
       fog = {};
     }
+    if (!psPerCameraFloat(st, "c_maxLightingValue", fog.k[4][3])) fog.k[4][3] = 0.0f;
     EngineFog::sky().set(fog);
-
-    static std::atomic<float> s_loggedColor { -1.0f };
   }
 
   // Keeps the main camera's distance fog for EngineFog, once per frame. The 3D skybox has a
@@ -10497,130 +10244,19 @@ namespace dxvk {
     }
   }
 
-  // The game may draw its scene into a corner of the target (c_rcpViewportScale) and enlarge it
-  // later. A layer over Remix's picture has to cover all of it. The game's own depth range stays.
-  static void setFullViewport(DxvkContext* ctx, VkExtent3D extent, float minDepth, float maxDepth) {
-    const VkViewport viewport = { 0.0f, float(extent.height), float(extent.width), -float(extent.height), minDepth, maxDepth };
-    const VkRect2D scissor = { { 0, 0 }, { extent.width, extent.height } };
-    ctx->setViewports(1, &viewport, &scissor);
-  }
-
-  // The game sends its particles as points that its geometry shader turns into cards. Run that
-  // same draw into GameParticles' layer, against Remix's depth in place of the game's, which is
-  // empty while Remix draws the world. DxvkPostFx puts the layer over Remix's picture.
-  // Returns the draw, for the CS thread, or nothing if it cannot be shown.
-  static std::function<void(DxvkContext*)> gameParticleDraw(
-      const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base, const GunEffectDraw& gunEffect) {
-    D3D11RenderTargetView* rtv = st.om.renderTargetViews[0].ptr();
-    if ((st.gs.shader == nullptr && st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) || st.ps.shader == nullptr
-        || rtv == nullptr || rtv->GetImageView() == nullptr || rtv->GetImageView()->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT
-        || bs == nullptr || !bs->Desc()->RenderTarget[0].BlendEnable)
-      return nullptr;
-
-    // The layer keeps the light added and how much of the scene is left, so it can stand in
-    // for the scene only while a blend needs no more than that.
-    const auto& rt = bs->Desc()->RenderTarget[0];
-    if ((rt.SrcBlend != D3D11_BLEND_ONE && rt.SrcBlend != D3D11_BLEND_SRC_ALPHA)
-        || (rt.DestBlend != D3D11_BLEND_ONE && rt.DestBlend != D3D11_BLEND_INV_SRC_ALPHA) || rt.BlendOp != D3D11_BLEND_OP_ADD) {
-      ONCE(Logger::warn(str::format("[GameParticles] blend not shown: src=", uint32_t(rt.SrcBlend), " dst=", uint32_t(rt.DestBlend), " op=", uint32_t(rt.BlendOp))));
-      return nullptr;
-    }
-
-    float zNear = 0.0f, viewportMaxZ = 0.0f;
-    if (!psPerCameraFloat(st, "c_zNear", zNear) || !psPerCameraFloat(st, "c_viewportMaxZ", viewportMaxZ)) {
-      ONCE(Logger::warn("[GameParticles] camera depth constants not found, particles not shown"));
-      return nullptr;
-    }
-    const uint32_t depthSlot = st.ps.shader->GetCommonShader()->FindResourceSlot("DepthTexture");
-    const bool readsDepth = depthSlot < st.ps.shaderResources.views.size();
-    ONCE(Logger::info(str::format("[GameParticles] capturing: zNear=", zNear, " viewportMaxZ=", viewportMaxZ)));
-
-    return [
-      cDepthBinding = readsDepth ? computeSrvBinding(DxbcProgramType::PixelShader, depthSlot) : 0u,
-      cExtent = rtv->GetImageView()->mipLevelExtent(0),
-      cSrc = rt.SrcBlend  == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
-      cDst = rt.DestBlend == D3D11_BLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-      cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
-      readsDepth, zNear, viewportMaxZ, indexed, count, start, base, gunEffect
-    ] (DxvkContext* ctx) {
-      GameParticles& particles = GameParticles::get();
-      particles.prepare(ctx, cExtent);
-      // The scene depth is in the world camera's terms. The gun's effects are drawn last, by a camera whose
-      // depth ends at 0.1: with its values every flame in the room counted as behind a wall (2026-12-25).
-      if (viewportMaxZ >= particles.viewportMaxZ) {
-        particles.zNear        = zNear;
-        particles.viewportMaxZ = viewportMaxZ;
-      } else {
-        GameParticles::gunZNear        = zNear;
-        GameParticles::gunViewportMaxZ = viewportMaxZ;
-      }
-
-      DxvkBlendMode blend = {};
-      blend.enableBlending = VK_TRUE;
-      blend.colorSrcFactor = cSrc;
-      blend.colorDstFactor = cDst;
-      blend.colorBlendOp   = VK_BLEND_OP_ADD;
-      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
-      blend.alphaDstFactor = cDst;
-      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
-      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-      ctx->setBlendMode(0, blend);
-
-      DxvkRenderTargets targets;
-      if (gunEffect.distance > 0.0f) {
-        // No depth: the gun hides them later.
-        GunEffectLayer& flash = GunEffectLayer::flash();
-        GunEffectLayer& smoke = GunEffectLayer::smoke();
-        const bool isFlash = flash.begin(ctx, gunEffect);
-        if (!isFlash) smoke.begin(ctx, gunEffect);
-        targets.color[0] = { isFlash ? flash.layer : smoke.layer, VK_IMAGE_LAYOUT_GENERAL };
-      } else {
-        targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
-        targets.depth    = { particles.depthTarget, VK_IMAGE_LAYOUT_GENERAL };
-      }
-      ctx->bindRenderTargets(targets);
-      setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
-      if (readsDepth)
-        ctx->bindResourceView(cDepthBinding, particles.sceneDepth, nullptr);
-      if (indexed)
-        ctx->drawIndexed(count, 1, start, base, 0);
-      else
-        ctx->draw(count, 1, start, 0);
-    };
-  }
-
   // The outlines the game puts around objects it wants noticed, such as weapons to pick up. It draws them into pictures of
   // their own and lays those over the scene at the end (PS 4ef336e5, one card per tile of the screen). Remix's picture
   // replaces that scene, so they go into the layer over Remix's picture, as particles do.
-  static std::function<void(DxvkContext*)> gameHighlightDraw(const D3D11ContextState& st, UINT count, UINT instances, UINT start, UINT startInstance) {
+  static bool isOutlineLayer(const D3D11ContextState& st) {
     const D3D11CommonShader* const psc = st.ps.shader != nullptr ? st.ps.shader->GetCommonShader() : nullptr;
     D3D11RenderTargetView* const rtv = st.om.renderTargetViews[0].ptr();
     if (psc == nullptr || psc->FindCBuffer("CBufHighlightPostProcessStatic") == nullptr || psc->FindResourceSlot("colorBuffer") == UINT32_MAX
         || rtv == nullptr || rtv->GetImageView() == nullptr
         || st.om.cbState == nullptr || !st.om.cbState->Desc()->RenderTarget[0].BlendEnable)
-      return nullptr;
+      return false;
     ONCE(Logger::warn(str::format("[GameHighlight] outlines are laid over the picture, the game's blend=", uint32_t(st.om.cbState->Desc()->RenderTarget[0].SrcBlend),
       ",", uint32_t(st.om.cbState->Desc()->RenderTarget[0].DestBlend))));
-    return [cExtent = rtv->GetImageView()->mipLevelExtent(0), cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
-            count, instances, start, startInstance] (DxvkContext* ctx) {
-      GameParticles& particles = GameParticles::get();
-      particles.prepare(ctx, cExtent);
-      DxvkBlendMode blend = {};   // the layer's alpha is how much of the scene is left
-      blend.enableBlending = VK_TRUE;
-      blend.colorSrcFactor = VK_BLEND_FACTOR_ONE;
-      blend.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      blend.colorBlendOp   = VK_BLEND_OP_ADD;
-      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
-      blend.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
-      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-      ctx->setBlendMode(0, blend);
-      DxvkRenderTargets targets;   // no depth: what is hidden was left out when the outlines were drawn
-      targets.color[0] = { particles.layer, VK_IMAGE_LAYOUT_GENERAL };
-      ctx->bindRenderTargets(targets);
-      setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
-      ctx->draw(count, instances, start, startInstance);
-    };
+    return true;
   }
 
   // While a shield is held, what glows in the hand is the shield's: it runs for seconds, and as a muzzle flash it lit
@@ -10685,7 +10321,8 @@ namespace dxvk {
                                                const Matrix4d& worldProjection, bool shieldHeld) {
     const bool points = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
     const bool strip = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-    cardsRefused() = "state";
+    cardsRefused() = st.vs.shader == nullptr || st.ps.shader == nullptr ? "no shader" : bs == nullptr ? "no blend state"
+      : st.ia.inputLayout == nullptr ? "no input layout" : st.om.depthStencilView == nullptr ? "no depth view" : "topology or count";
     if (st.vs.shader == nullptr || st.ps.shader == nullptr || bs == nullptr || st.ia.inputLayout == nullptr || st.om.depthStencilView == nullptr
         || points == indexed || (!points && !strip && st.ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) || count == 0 || count > 65536u)
       return nullptr;
@@ -11007,9 +10644,6 @@ namespace dxvk {
       light.vertices.clear();
   }
 
-  // What HeatHaze::ramp was made for. CS thread only.
-  static float g_hazeRampScaleX = 0.0f, g_hazeRampScaleY = 0.0f;
-
   // The colour a particle's ColorRamp glows in: its brighter parts count for more. Nothing for the few frames
   // that the copy takes to come back from video memory. CS thread only.
   static std::optional<Vector3> rampColour(DxvkContext* ctx, const Rc<DxvkImageView>& ramp) {
@@ -11101,8 +10735,8 @@ namespace dxvk {
       ++s_lost;
       D3D11BlendState* const bs = st.om.cbState;
       const auto* const target = bs != nullptr ? &bs->Desc()->RenderTarget[0] : nullptr;
-      ++s_lostBy[str::format("why=", cardsRefused(), " vs=", st.vs.shader != nullptr ? st.vs.shader->GetCommonShader()->GetShader()->debugName() : "none",
-        " ps=", st.ps.shader != nullptr ? st.ps.shader->GetCommonShader()->GetShader()->debugName() : "none", " topology=", uint32_t(st.ia.primitiveTopology),
+      ++s_lostBy[str::format("why=", cardsRefused(), " vs=", st.vs.shader != nullptr ? st.vs.shader->GetCommonShader()->GetName() : "none",
+        " ps=", st.ps.shader != nullptr ? st.ps.shader->GetCommonShader()->GetName() : "none", " topology=", uint32_t(st.ia.primitiveTopology),
         " blend=", target != nullptr && target->BlendEnable ? str::format(uint32_t(target->SrcBlend), ",", uint32_t(target->DestBlend), ",", uint32_t(target->BlendOp)) : "off")];
     }
     const auto now = std::chrono::steady_clock::now();
@@ -11312,14 +10946,128 @@ namespace dxvk {
     draw.shown = true;
   }
 
-  // The game's haze shader outputs picture(bentUv) * tint, alpha-blended. Run that same draw
-  // twice with the picture (RefractTexture) swapped: for a texture holding its own coordinates,
-  // which records where each pixel looks, then for white, which records tint and coverage.
-  // DxvkPostFx::dispatchHeatHaze bends Remix's picture with the result.
+  // What HazeDraw needs of a draw of the game's heat haze. Its shaders and their constants were read on 2026-12-29: see
+  // post_fx_haze_sheet_vertex and _fragment.
+  static bool readHaze(const D3D11ContextState& st, const std::vector<uint8_t>& boneList, bool indexed, UINT count, UINT start, INT base, HazeDraw& haze) {
+    const D3D11CommonShader* const vsc = st.vs.shader->GetCommonShader();
+    const D3D11CommonShader* const psc = st.ps.shader->GetCommonShader();
+    if (!indexed || st.ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || st.ia.inputLayout == nullptr || st.ia.indexBuffer.buffer == nullptr || base < 0)
+      return false;
+    const auto constants = [&haze](const auto& stage, const D3D11CommonShader* cs, const char* name, size_t at, size_t rows) {
+      const D3D11CbufferInfo* const info = cs->FindCBuffer(name);
+      if (info == nullptr || info->bindSlot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return false;
+      const auto& cb = stage.constantBuffers[info->bindSlot];
+      if (cb.buffer == nullptr) return false;
+      const std::vector<uint8_t>& kept = cb.buffer->GetImmutableData();
+      const uint8_t* const from = kept.empty() ? reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr) : kept.data();
+      const size_t size = kept.empty() ? size_t(cb.buffer->Desc()->ByteWidth) : kept.size();
+      at += size_t(cb.constantOffset) * 16u;
+      if (from == nullptr || at + rows * 16u > size) return false;
+      const size_t to = haze.constants.size();
+      haze.constants.resize(to + rows * 4u);
+      memcpyFromWC(haze.constants.data() + to, from + at, rows * 16u);
+      return true;
+    };
+
+    haze.args.vertexStride = st.ia.vertexBuffers[0].stride;
+    uint32_t found = 0u;
+    for (const D3D11RtxSemantic& s : st.ia.inputLayout->GetRtxSemantics()) {
+      if (s.inputSlot != 0u || s.perInstance || s.index != 0u) continue;
+      const auto take = [&](const char* name, uint32_t& offset, uint32_t bit, VkFormat plain, VkFormat packed, uint32_t flag) {
+        if (std::strcmp(s.name, name) != 0 || (s.format != plain && s.format != packed)) return;
+        offset = s.byteOffset;
+        found |= bit;
+        if (s.format == packed) haze.args.flags |= flag;
+      };
+      take("POSITION",     haze.args.positionOffset, 1u,  VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32_UINT,   HAZE_SHEET_PACKED_POSITIONS);
+      take("TEXCOORD",     haze.args.texcoordOffset, 2u,  VK_FORMAT_R32G32_SFLOAT,    VK_FORMAT_R32G32_UINT,   HAZE_SHEET_PACKED_TEXCOORDS);
+      take("COLOR",        haze.args.colorOffset,    4u,  VK_FORMAT_R8G8B8A8_UNORM,   VK_FORMAT_UNDEFINED,     0u);
+      take("BLENDWEIGHT",  haze.args.weightOffset,   8u,  VK_FORMAT_R32G32_SFLOAT,    VK_FORMAT_R16G16_SINT,   HAZE_SHEET_PACKED_WEIGHTS);
+      take("BLENDINDICES", haze.args.boneOffset,     16u, VK_FORMAT_R8G8B8A8_UINT,    VK_FORMAT_UNDEFINED,     0u);
+    }
+    const uint32_t boneSlot = vsc->FindResourceSlot("g_boneMatrix");
+    const bool bones = boneSlot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    if ((found & 7u) != 7u || (bones && found != 31u) || st.ia.vertexBuffers[0].buffer == nullptr)
+      return false;
+
+    // Rows 0 to 3, 4, 5 to 7 and 8 to 19 (HazeSheetArgs::row).
+    if (!constants(st.vs, vsc, "CBufCommonPerCamera", 16u, 4u))
+      return false;
+    float origin[4] = {};
+    if (!psPerCameraFloats(st, "c_cameraOrigin", origin, 3))
+      return false;
+    haze.constants.insert(haze.constants.end(), origin, origin + 4);
+    if (bones)
+      haze.constants.resize(haze.constants.size() + 12u);
+    else if (!constants(st.vs, vsc, "CBufModelInstance", 0u, 3u))
+      return false;
+    if (!constants(st.ps, psc, "CBufRefractStatic", 0u, 12u))
+      return false;
+    if (bones) {
+      const auto* const view = static_cast<const D3D11ShaderResourceView*>(static_cast<ID3D11ShaderResourceView*>(st.vs.shaderResources.views[boneSlot].ptr()));
+      if (view == nullptr || view->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return false;
+      const size_t at = size_t(view->Desc().Buffer.FirstElement) * 48u;
+      if (at + 48u > boneList.size())
+        return false;
+      const size_t bytes = std::min<size_t>(boneList.size() - at, 256u * 48u) / 48u * 48u;
+      const size_t to = haze.constants.size();
+      haze.constants.resize(to + bytes / sizeof(float));
+      std::memcpy(haze.constants.data() + to, boneList.data() + at, bytes);
+      haze.args.flags |= HAZE_SHEET_BONES;
+    }
+    if (vsc->SquaresColor())
+      haze.args.flags |= HAZE_SHEET_SQUARED_COLORS;
+
+    const auto picture = [&](const char* name) {
+      const uint32_t s = psc->FindResourceSlot(name);
+      auto* const srv = s < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? st.ps.shaderResources.views[s].ptr() : nullptr;
+      return srv != nullptr && srv->GetResourceType() == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? srv->GetImageView() : Rc<DxvkImageView>();
+    };
+    haze.normal[0] = picture("NormalTexture0");
+    haze.normal[1] = picture("NormalTexture1");
+    haze.opacity = picture("OpacityTexture");
+    if (haze.normal[0] == nullptr)
+      return false;
+    if (haze.normal[1] != nullptr) haze.args.flags |= HAZE_SHEET_SECOND_NORMAL;
+    if (haze.opacity != nullptr) haze.args.flags |= HAZE_SHEET_OPACITY;
+
+    const auto& ib = st.ia.indexBuffer;
+    const auto& vb = st.ia.vertexBuffers[0];
+    haze.args.indexStride = ib.format == DXGI_FORMAT_R32_UINT ? 4u : 2u;
+    const VkDeviceSize firstIndex = VkDeviceSize(ib.offset) + VkDeviceSize(start) * haze.args.indexStride;
+    const VkDeviceSize firstVertex = VkDeviceSize(vb.offset) + VkDeviceSize(base) * vb.stride;
+    if (firstIndex + VkDeviceSize(count) * haze.args.indexStride > ib.buffer->Desc()->ByteWidth || firstVertex >= vb.buffer->Desc()->ByteWidth)
+      return false;
+    // A storage buffer starts at a multiple of 16 bytes at least; what is left goes into the offsets.
+    const VkDeviceSize vertexRest = firstVertex & 255u, indexRest = firstIndex & 255u;
+    haze.vertices = vb.buffer->GetBufferSlice(firstVertex - vertexRest);
+    haze.indices = ib.buffer->GetBufferSlice(firstIndex - indexRest);
+    haze.args.firstIndex = uint32_t(indexRest / haze.args.indexStride);
+    for (uint32_t* const offset : { &haze.args.positionOffset, &haze.args.texcoordOffset, &haze.args.colorOffset, &haze.args.weightOffset, &haze.args.boneOffset })
+      *offset += uint32_t(vertexRest);
+    haze.count = count;
+    if (st.rs.state != nullptr) {
+      const auto* const raster = st.rs.state->Desc();
+      haze.cull = raster->CullMode == D3D11_CULL_BACK ? VK_CULL_MODE_BACK_BIT : raster->CullMode == D3D11_CULL_FRONT ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+      haze.front = raster->FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    } else {
+      haze.cull = VK_CULL_MODE_BACK_BIT;
+    }
+    haze.minDepth = st.rs.viewports[0].MinDepth;
+    haze.maxDepth = st.rs.viewports[0].MaxDepth;
+    return true;
+  }
+
+  // The game's haze shader outputs picture(bentUv) * tint, alpha-blended. Remix does that to its own picture
+  // (DxvkPostFx::dispatchHeatHaze).
   // Particles come through here as well. They go into the traced scene as cards: what glows is light there, and
   // the rest is lit by the froxels (evaluateOpaqueApproximations in resolve.slangh).
   void D3D11Rtx::captureHeatHaze(bool indexed, UINT count, UINT start, INT base) {
     const auto& st = m_context->m_state;
+    // Counts how much of a glare's middle is seen, into a picture of its own (PS 5f459319). Nothing of it shows.
+    if (st.om.depthStencilView == nullptr && st.ps.shader->GetCommonShader()->FindResourceSlot("depthTexture") != UINT32_MAX)
+      return;
     if (st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST || psIsSpriteCard(st.ps.shader.ptr())) {
       // The game's zoom of the main camera, for cards drawn with the gun's.
       Matrix4d zoom;
@@ -11353,139 +11101,23 @@ namespace dxvk {
       ONCE(Logger::warn("[HeatHaze] camera depth constants not found, haze not shown"));
       return;
     }
-    ONCE(Logger::info(str::format("[HeatHaze] capturing: slot=", slot, " zNear=", zNear, " viewportMaxZ=", viewportMaxZ, " indexed=", indexed ? 1 : 0)));
-
-    m_context->FlushDrawState();
-    m_context->EmitCs([
-      cBinding = computeSrvBinding(DxbcProgramType::PixelShader, slot),
-      cExtent  = rtv->GetImageView()->mipLevelExtent(0),
-      cScaleX  = float(rtv->GetImageView()->mipLevelExtent(0).width)  / std::max(st.rs.viewports[0].Width,  1.0f),
-      cScaleY  = float(rtv->GetImageView()->mipLevelExtent(0).height) / std::max(st.rs.viewports[0].Height, 1.0f),
-      cMinDepth = st.rs.viewports[0].MinDepth, cMaxDepth = st.rs.viewports[0].MaxDepth,
-      zNear, viewportMaxZ, indexed, count, start, base
-    ] (DxvkContext* ctx) {
-      HeatHaze& haze = HeatHaze::get();
-
-      const auto makeView = [ctx](VkFormat format, VkExtent3D extent, VkImageUsageFlags usage, VkImageAspectFlags aspect, const char* name) {
-        const bool target = (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0;
-        DxvkImageCreateInfo info;
-        info.type        = VK_IMAGE_TYPE_2D;
-        info.format      = format;
-        info.flags       = 0;
-        info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-        info.extent      = extent;
-        info.numLayers   = 1;
-        info.mipLevels   = 1;
-        info.usage       = usage | VK_IMAGE_USAGE_SAMPLED_BIT;
-        info.tiling      = VK_IMAGE_TILING_OPTIMAL;
-        info.layout      = VK_IMAGE_LAYOUT_GENERAL;
-        if (!target) {
-          info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-          info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
-          info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-          info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        } else {
-          info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-          info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        }
-        DxvkImageViewCreateInfo view;
-        view.type      = VK_IMAGE_VIEW_TYPE_2D;
-        view.format    = format;
-        view.usage     = VK_IMAGE_USAGE_SAMPLED_BIT | (target ? usage : 0u);
-        view.aspect    = aspect;
-        view.minLevel  = 0;
-        view.numLevels = 1;
-        view.minLayer  = 0;
-        view.numLayers = 1;
-        const Rc<DxvkImage> image = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
-        return ctx->getDevice()->createImageView(image, view);
-      };
-
-      // The shader's coordinates span the target, of which the game's picture may fill only a
-      // corner. The ramp turns them into coordinates of the picture itself.
-      if (haze.ramp == nullptr || g_hazeRampScaleX != cScaleX || g_hazeRampScaleY != cScaleY) {
-        g_hazeRampScaleX = cScaleX;
-        g_hazeRampScaleY = cScaleY;
-        constexpr uint32_t kRamp = 512u;
-        const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        std::vector<float> texels(size_t(kRamp) * kRamp * 2);
-        for (uint32_t y = 0; y < kRamp; ++y)
-          for (uint32_t x = 0; x < kRamp; ++x) {
-            texels[(size_t(y) * kRamp + x) * 2 + 0] = (float(x) + 0.5f) / kRamp * cScaleX;
-            texels[(size_t(y) * kRamp + x) * 2 + 1] = (float(y) + 0.5f) / kRamp * cScaleY;
-          }
-        haze.ramp = makeView(VK_FORMAT_R32G32_SFLOAT, { kRamp, kRamp, 1 }, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze coordinates");
-        ctx->uploadImage(haze.ramp->image(), layers, texels.data(), kRamp * 8, kRamp * kRamp * 8);
-        const uint32_t white = 0xFFFFFFFFu;
-        haze.white = makeView(VK_FORMAT_R8G8B8A8_UNORM, { 1, 1, 1 }, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze white");
-        ctx->uploadImage(haze.white->image(), layers, &white, 4, 4);
-      }
-
-      if (haze.uv == nullptr || haze.uv->imageInfo().extent.width != cExtent.width || haze.uv->imageInfo().extent.height != cExtent.height) {
-        const VkExtent3D extent = { cExtent.width, cExtent.height, 1 };
-        haze.uv      = makeView(VK_FORMAT_R32G32_SFLOAT,       extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze uv");
-        haze.tint    = makeView(VK_FORMAT_R16G16B16A16_SFLOAT, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze tint");
-        haze.depth   = makeView(VK_FORMAT_D32_SFLOAT,          extent, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "heat haze depth");
-        haze.pending = false;
-      }
-
-      if (!haze.pending) {
-        // The base class's clear: RtxContext's own takes every colour clear for the sky's.
-        VkClearValue clear = {};
-        ctx->DxvkContext::clearRenderTarget(haze.uv, VK_IMAGE_ASPECT_COLOR_BIT, clear);
-        clear.color.float32[3] = 1.0f;
-        ctx->DxvkContext::clearRenderTarget(haze.tint, VK_IMAGE_ASPECT_COLOR_BIT, clear);
-        clear = {};
-        clear.depthStencil.depth = 1.0f;
-        ctx->DxvkContext::clearRenderTarget(haze.depth, VK_IMAGE_ASPECT_DEPTH_BIT, clear);
-      }
-      haze.pending      = true;
-      // The world camera's, not the gun's: see gameParticleDraw.
-      if (viewportMaxZ >= haze.viewportMaxZ) {
-        haze.zNear        = zNear;
-        haze.viewportMaxZ = viewportMaxZ;
-      }
-
-      // The game's own colour blend; alpha keeps how much of the background is left.
-      DxvkBlendMode blend = {};
-      blend.enableBlending = VK_TRUE;
-      blend.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-      blend.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      blend.colorBlendOp   = VK_BLEND_OP_ADD;
-      blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
-      blend.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      blend.alphaBlendOp   = VK_BLEND_OP_ADD;
-      blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-      ctx->setBlendMode(0, blend);
-
-      // ponytail: one depth per pixel, the last card drawn (the game sorts far to near).
-      DxvkDepthStencilState depth = {};
-      depth.enableDepthTest  = VK_TRUE;
-      depth.enableDepthWrite = VK_TRUE;
-      depth.depthCompareOp   = VK_COMPARE_OP_ALWAYS;
-      ctx->setDepthStencilState(depth);
-
-      for (uint32_t pass = 0; pass < 2; ++pass) {
-        DxvkRenderTargets targets;
-        targets.color[0] = { pass == 0 ? haze.uv : haze.tint, VK_IMAGE_LAYOUT_GENERAL };
-        targets.depth    = { haze.depth, VK_IMAGE_LAYOUT_GENERAL };
-        ctx->bindRenderTargets(targets);
-        setFullViewport(ctx, cExtent, cMinDepth, cMaxDepth);
-        ctx->bindResourceView(cBinding, pass == 0 ? haze.ramp : haze.white, nullptr);
-        if (indexed)
-          ctx->drawIndexed(count, 1, start, base, 0);
-        else
-          ctx->draw(count, 1, start, 0);
-      }
+    HazeDraw haze;
+    haze.zNear = zNear;
+    haze.viewportMaxZ = viewportMaxZ;
+    if (!readHaze(st, m_fullBoneCache, indexed, count, start, base, haze)) {
+      static std::set<std::pair<const void*, const void*>> s_said;
+      if (s_said.insert({ st.vs.shader.ptr(), st.ps.shader.ptr() }).second)
+        Logger::warn(str::format("[HeatHaze] not shown: vs=", st.vs.shader->GetCommonShader()->GetName().substr(0, 11), " ps=", psc->GetName().substr(0, 11),
+          " indexed=", indexed, " topology=", uint32_t(st.ia.primitiveTopology)));
+      return;
+    }
+    const auto size = rtv->GetImageView()->mipLevelExtent(0);
+    haze.args.refractScale = { float(size.width) / std::max(st.rs.viewports[0].Width, 1.0f), float(size.height) / std::max(st.rs.viewports[0].Height, 1.0f) };
+    m_context->EmitCs([haze = std::move(haze)] (DxvkContext*) mutable {
+      auto& draws = HeatHaze::get().draws;
+      if (draws.size() < 1024u)   // nobody takes them while no scene is traced
+        draws.push_back(std::move(haze));
     });
-
-    // Put the game's own state back.
-    m_context->BindFramebuffer();
-    m_context->ApplyBlendState();
-    m_context->ApplyViewportState();
-    m_context->ApplyDepthStencilState();
-    m_context->BindShaderResource(DxbcProgramType::PixelShader, slot);
   }
 
   // NV-DXVK [engine-post forward]: detect the host game's final post-process
@@ -12316,109 +11948,6 @@ namespace dxvk {
     return true;
   }
 
-  bool D3D11Rtx::CaptureSkyProbeCubeFromCb(DrawCallState& dcs) {
-    auto& cap = dcs.skyProbeCubeCapture;
-    cap.valid = false;
-
-    const auto& vsComPtr = m_context->m_state.vs.shader;
-    auto* vsCommon = (vsComPtr != nullptr) ? vsComPtr->GetCommonShader() : nullptr;
-    if (vsCommon == nullptr) return false;
-
-    // NV-DXVK [CbFieldMemo]: these were raw FindCBField calls on a per-draw
-    // path - the same defect fixed in the EngineSunCapture helpers. Each raw
-    // call heap-allocates a temp std::string and hashes two maps (see the
-    // C++20 TODO on D3D11CommonShader), and this runs for every sky and
-    // sub-view draw. Locations only; the cbuffer values below are still read
-    // fresh every call.
-    auto matLoc = memoCBFieldLoc(vsCommon, "CBufCommonPerCamera",
-                                 "c_cameraRelativeToClip");
-    if (!matLoc.has_value() || matLoc->size < 64
-        || matLoc->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
-      return false;
-    }
-    auto orgLoc = memoCBFieldLoc(vsCommon, "CBufCommonPerCamera",
-                                 "c_cameraOrigin");
-    if (!orgLoc.has_value() || orgLoc->size < 12
-        || orgLoc->slot != matLoc->slot) {
-      return false;
-    }
-
-    const auto& cb = m_context->m_state.vs.constantBuffers[matLoc->slot];
-    if (cb.buffer == nullptr) return false;
-    const uint8_t* const p     = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
-    const size_t byteWidth     = cb.buffer->Desc()->ByteWidth;
-    const uint32_t constantOffset = cb.constantOffset;
-    if (p == nullptr) return false;
-
-    const size_t base       = static_cast<size_t>(constantOffset) * 16;
-    const size_t totalBytes = byteWidth;
-    const size_t snapBytes = std::min<size_t>(totalBytes,
-        DrawCallState::SkyProbeCubeCapture::kSnapshotMax);
-    if (base + snapBytes > byteWidth) return false;
-    if (base + matLoc->offset + 64 > byteWidth) return false;
-    if (base + orgLoc->offset + 12 > byteWidth) return false;
-
-    // Snapshot full cb2 contents â€” used by RtxContext when it
-    // discard-allocates fresh cb2 slices for each cube face.
-    //
-    // NV-DXVK [perf]: memcpyFromWC, not std::memcpy. `p` is the MAPPED cbuffer
-    // slice, which is write-combined - plain memcpy reads it with ordinary
-    // loads at ~300 MB/s effective, one uncached transaction per load (see
-    // memcpyFromWC at the top of this file). Up to kSnapshotMax = 1 KB per sky
-    // or sub-view draw. Same bytes either way.
-    memcpyFromWC(cap.cb2Snapshot, p + base, snapBytes);
-
-    // Decode the matrix and origin for direct CPU use -- OUT OF THE SNAPSHOT.
-    //
-    // NV-DXVK [perf/SkyProbeDecode] 2026-09-13: this used to decode straight
-    // from `p`, the mapped slice, right after copying the same bytes out of it:
-    // the isfinite loop, the transpose and the origin read are ~38 scalar loads
-    // of uncached memory, each its own bus transaction. [Perf.SubmitDraw.acc]
-    // skyProbe_ns read 1.04 ms/frame on the frame thread against ~8 captures a
-    // frame ([SkyProbe.capture] n=), i.e. ~130 us per capture for a 576 B copy
-    // that should cost a few. The fallback keeps the old reach for a field the
-    // snapshot cap cut off, and takes it with one streaming copy instead.
-    // Verify: skyProbe_ns should fall to ~0.1 ms/frame or less.
-    float fpMat[16];
-    float fpOrg[3];
-    if (matLoc->offset + 64 <= snapBytes && orgLoc->offset + 12 <= snapBytes) {
-      std::memcpy(fpMat, cap.cb2Snapshot + matLoc->offset, sizeof(fpMat));
-      std::memcpy(fpOrg, cap.cb2Snapshot + orgLoc->offset, sizeof(fpOrg));
-    } else {
-      memcpyFromWC(fpMat, p + base + matLoc->offset, sizeof(fpMat));
-      memcpyFromWC(fpOrg, p + base + orgLoc->offset, sizeof(fpOrg));
-    }
-    for (int i = 0; i < 16; ++i) {
-      if (!std::isfinite(fpMat[i])) return false;
-    }
-    // c_cameraRelativeToClip is row-major in the engine. Matrix4 here
-    // is column-major; transpose to match.
-    Matrix4 m;
-    for (int row = 0; row < 4; ++row) {
-      for (int col = 0; col < 4; ++col) {
-        m[col][row] = fpMat[row * 4 + col];
-      }
-    }
-    cap.capturedViewProj = m;
-
-    if (!std::isfinite(fpOrg[0]) || !std::isfinite(fpOrg[1]) || !std::isfinite(fpOrg[2])) {
-      return false;
-    }
-    cap.capturedCameraOrigin = Vector3 { fpOrg[0], fpOrg[1], fpOrg[2] };
-
-    // Resolve the dxvk-side bind slot. computeConstantBufferBinding
-    // takes the d3d11 stage + hlsl cb register and returns the
-    // contiguous dxvk slot the d3d11 layer routes through.
-    cap.vsCb2DxvkSlot   = computeConstantBufferBinding(DxbcProgramType::VertexShader,
-                                                        matLoc->slot);
-    cap.cb2MatrixOffset = matLoc->offset;
-    cap.cb2OriginOffset = orgLoc->offset;
-    cap.cb2ByteSize     = static_cast<uint32_t>(snapBytes);
-    cap.valid           = true;
-
-    return true;
-  }
-
   // NV-DXVK [EngineLightsCapture]: Tier 2 commit. Walk the mirrored
   // s_globalLights buffer once per frame, convert each populated entry
   // to an RtxLegacyLight, and route through RtxContext::addLights ->
@@ -12668,6 +12197,9 @@ namespace dxvk {
     // (executes later on the CS thread), so we time only the main-thread synchronous portion
     // here. The OnDraw* accumulators (s_perfSubmitDraw*) cover the per-draw cost separately.
     const auto tEndFrameStart = std::chrono::steady_clock::now();
+
+    if (D3D11Native* const native = D3D11Native::get())
+      native->giveBack(m_context);
 
     // NV-DXVK [Perf.Report]: the report's frame clock and its emit trigger.
     // Placed at the very top of EndFrame on the frame thread, which is the one
@@ -14823,12 +14355,11 @@ namespace dxvk {
     }
     m_drawCallID = 0;
     m_rawDrawCount = 0;
-    m_remixActiveThisFrame.store(false, std::memory_order_release);
-    m_context->FlushDrawState();
+    m_screenExtent = backbuffer->info().extent;
+    m_remixActiveLastFrame = m_remixActiveThisFrame.exchange(false, std::memory_order_acq_rel);
     m_context->EmitCs([backbuffer](DxvkContext* ctx) {
       static_cast<RtxContext*>(ctx)->endFrame(0, backbuffer, true);
     });
-    m_earlyInjectFiredThisFrame = false;
     // v4: drop any composite-output target that didn't get consumed
     // (no post-composite draw happened this frame). Avoids dangling
     // ref across frames.

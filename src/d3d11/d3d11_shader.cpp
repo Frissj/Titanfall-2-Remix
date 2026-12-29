@@ -25,84 +25,27 @@ namespace dxvk {
   
   
   D3D11CommonShader::D3D11CommonShader(
-          D3D11Device*    pDevice,
     const DxvkShaderKey*  pShaderKey,
-    const DxbcModuleInfo* pDxbcModuleInfo,
     const void*           pShaderBytecode,
-          size_t          BytecodeLength) {
-    const std::string name = pShaderKey->toString();
-    Logger::debug(str::format("Compiling shader ", name));
-    
-    DxbcReader reader(
-      reinterpret_cast<const char*>(pShaderBytecode),
-      BytecodeLength);
-    
-    DxbcModule module(reader);
-    
-    // If requested by the user, dump both the raw DXBC
-    // shader and the compiled SPIR-V module to a file.
-    // NV-DXVK: also force-dump to a hardcoded fallback path when the
-    // env var is not set, so shaders that matter for debug work are
-    // always on disk for fxc /dumpbin even if the user forgot to set
-    // DXVK_SHADER_DUMP_PATH.
-    std::string dumpPath = env::getEnvVar("DXVK_SHADER_DUMP_PATH");
-    if (dumpPath.empty()) {
-      dumpPath = "shader_dumps";
-    }
-    reader.store(std::ofstream(str::tows(str::format(dumpPath, "/", name, ".dxbc").c_str()).c_str(),
-      std::ios_base::binary | std::ios_base::trunc));
-    
-    // Decide whether we need to create a pass-through
-    // geometry shader for vertex shader stream output
-    bool passthroughShader = pDxbcModuleInfo->xfb != nullptr
-      && (module.programInfo().type() == DxbcProgramType::VertexShader
-       || module.programInfo().type() == DxbcProgramType::DomainShader);
+          size_t          BytecodeLength)
+  : m_key(*pShaderKey), m_hash(pShaderKey->hash()), m_name(pShaderKey->toString()) {
+    if (BytecodeLength < 32 || std::memcmp(pShaderBytecode, "DXBC", 4) != 0)
+      throw DxvkError("Not a shader.");
 
-    if (module.programInfo().shaderStage() != pShaderKey->type() && !passthroughShader)
-      throw DxvkError("Mismatching shader type.");
-
-    m_shader = passthroughShader
-      ? module.compilePassthroughShader(*pDxbcModuleInfo, name)
-      : module.compile                 (*pDxbcModuleInfo, name);
-    m_shader->setShaderKey(*pShaderKey);
-    // NV-DXVK: log the (m_hash → SHA1-name) mapping so logs that reference
-    // shaders by getHash() (uint64 fold) can be correlated with the SHA1-named
-    // .dxbc files dumped by DXVK_SHADER_DUMP_PATH.
-    Logger::info(str::format("[ShaderHashMap] ", name, " getHash=0x", std::hex, m_shader->getHash(), std::dec));
-    
-    if (dumpPath.size() != 0) {
-      std::ofstream dumpStream(
-        str::tows(str::format(dumpPath, "/", name, ".spv").c_str()).c_str(),
-        std::ios_base::binary | std::ios_base::trunc);
-      
-      m_shader->dump(dumpStream);
-    }
-    
-    // Create shader constant buffer if necessary
-    if (m_shader->shaderConstants().data() != nullptr) {
-      DxvkBufferCreateInfo info;
-      info.size   = m_shader->shaderConstants().sizeInBytes();
-      info.usage  = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-      info.stages = util::pipelineStages(m_shader->stage());
-      info.access = VK_ACCESS_UNIFORM_READ_BIT;
-      
-      VkMemoryPropertyFlags memFlags
-        = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-        | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-      
-      m_buffer = pDevice->GetDXVKDevice()->createBuffer(info, memFlags, DxvkMemoryStats::Category::AppBuffer, "d3d11 shader constants");
-
-      std::memcpy(m_buffer->mapPtr(0),
-        m_shader->shaderConstants().data(),
-        m_shader->shaderConstants().sizeInBytes());
-    }
-
-    pDevice->GetDXVKDevice()->registerShader(m_shader);
+    // To look at with fxc /dumpbin.
+    static const std::string dumpPath = env::getEnvVar("DXVK_SHADER_DUMP_PATH");
+    if (!dumpPath.empty())
+      std::ofstream(str::tows(str::format(dumpPath, "/", m_name, ".dxbc").c_str()).c_str(), std::ios_base::binary | std::ios_base::trunc)
+        .write(static_cast<const char*>(pShaderBytecode), std::streamsize(BytecodeLength));
 
     // NV-DXVK: parse RDEF chunk so ExtractTransforms can look up cbuffer
     // bind slots + field offsets deterministically instead of guessing.
     parseRdef(pShaderBytecode, BytecodeLength);
+    const auto* const bytes = reinterpret_cast<const uint8_t*>(pShaderBytecode);
+    m_bytecode = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + BytecodeLength);
+    constexpr float kFours[3] = { 4.0f, 4.0f, 4.0f };
+    for (size_t at = 0; !m_squaresColor && at + sizeof(kFours) <= BytecodeLength; at += 4u)
+      m_squaresColor = std::memcmp(bytes + at, kFours, sizeof(kFours)) == 0;
     // NV-DXVK: stamp each cbuffer field's `used` flag using D3DReflect
     // (ground-truth via D3D_SVF_USED). Needed so we don't apply UV
     // transforms sourced from cbuffer fields the shader never touches
@@ -220,7 +163,7 @@ namespace dxvk {
         const uint32_t idx = sOsgnDiag.fetch_add(1);
         // Force-log known-target shaders regardless of cap so the
         // SV_Coverage hunt isn't gated on compile order.
-        const std::string dbgName = (m_shader != nullptr ? m_shader->debugName() : std::string{});
+        const std::string dbgName = m_name;
         const bool forceLog =
              dbgName.find("e508ad41") != std::string::npos
           || dbgName.find("95da0b01") != std::string::npos;
@@ -457,7 +400,7 @@ namespace dxvk {
       Logger::warn(str::format("[Reflect] D3DReflect failed hr=0x",
         std::hex, static_cast<uint32_t>(hr), std::dec,
         " shader=",
-        (m_shader != nullptr ? m_shader->debugName() : std::string{})));
+        m_name));
       return;
     }
 
@@ -490,7 +433,7 @@ namespace dxvk {
       std::string stored;
       for (const auto& kv : m_cbuffers) { stored += kv.first; stored += " "; }
       Logger::info(str::format("[Reflect.diag] shader=",
-        (m_shader != nullptr ? m_shader->debugName() : std::string{}),
+        m_name,
         " parseRdef-stored-cbs={", stored, "} reflect-reports ",
         sd.ConstantBuffers, " cbs"));
     }
@@ -569,7 +512,7 @@ namespace dxvk {
     // shader compounds to thousands across a TF2 session.
     if (reflIdx < kReflDiagCap) {
       Logger::info(str::format("[Reflect] ",
-        (m_shader != nullptr ? m_shader->debugName() : std::string{}),
+        m_name,
         " usedFields=", usedCount, "/", totalFields));
     }
   }
@@ -721,9 +664,7 @@ namespace dxvk {
   
   
   HRESULT D3D11ShaderModuleSet::GetShaderModule(
-          D3D11Device*        pDevice,
     const DxvkShaderKey*      pShaderKey,
-    const DxbcModuleInfo*     pDxbcModuleInfo,
     const void*               pShaderBytecode,
           size_t              BytecodeLength,
           D3D11CommonShader*  pShader) {
@@ -742,8 +683,7 @@ namespace dxvk {
     D3D11CommonShader module;
     
     try {
-      module = D3D11CommonShader(pDevice, pShaderKey,
-        pDxbcModuleInfo, pShaderBytecode, BytecodeLength);
+      module = D3D11CommonShader(pShaderKey, pShaderBytecode, BytecodeLength);
     } catch (const DxvkError& e) {
       Logger::err(e.message());
       return E_INVALIDARG;
@@ -786,8 +726,7 @@ namespace dxvk {
     static std::unordered_set<std::string> sDumpedHashes;
     static constexpr size_t                kMaxDumps = 16;
 
-    const std::string dbgName = (m_shader != nullptr)
-      ? m_shader->debugName() : std::string("unknown");
+    const std::string& dbgName = m_name;
     {
       std::lock_guard<std::mutex> lk(sDumpMutex);
       if (sDumpedHashes.size() >= kMaxDumps) return;

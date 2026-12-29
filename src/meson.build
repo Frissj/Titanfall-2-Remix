@@ -13,10 +13,6 @@ if get_option('enable_dxgi')
   subdir('dxgi')
 endif
 
-if get_option('enable_d3d11') or get_option('enable_tests')
-  subdir('dxbc')
-endif
-
 if get_option('enable_d3d11')
   subdir('d3d11')
 endif

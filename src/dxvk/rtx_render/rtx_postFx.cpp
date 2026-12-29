@@ -33,6 +33,8 @@
 #include "rtx_engine_fog.h"
 #include <rtx_shaders/post_fx_game_particles.h>
 #include <rtx_shaders/post_fx_heat_haze.h>
+#include <rtx_shaders/post_fx_haze_sheet_vertex.h>
+#include <rtx_shaders/post_fx_haze_sheet_fragment.h>
 #include <rtx_shaders/post_fx_highlight.h>
 #include <rtx_shaders/post_fx_motion_blur.h>
 #include <rtx_shaders/post_fx_motion_blur_prefilter.h>
@@ -77,6 +79,41 @@ namespace dxvk {
     };
 
     PREWARM_SHADER_PIPELINE(PostFxHeatHazeShader);
+
+    class HazeSheetVertexShader : public ManagedShader
+    {
+      SHADER_SOURCE(HazeSheetVertexShader, VK_SHADER_STAGE_VERTEX_BIT, post_fx_haze_sheet_vertex)
+
+      PUSH_CONSTANTS(HazeSheetArgs)
+
+      BEGIN_PARAMETER()
+        STRUCTURED_BUFFER(POST_FX_HAZE_SHEET_VERTICES)
+        STRUCTURED_BUFFER(POST_FX_HAZE_SHEET_INDICES)
+        STRUCTURED_BUFFER(POST_FX_HAZE_SHEET_CONSTANTS)
+      END_PARAMETER()
+
+      INTERFACE_OUTPUT_SLOTS(2);
+    };
+
+    class HazeSheetFragmentShader : public ManagedShader
+    {
+      SHADER_SOURCE(HazeSheetFragmentShader, VK_SHADER_STAGE_FRAGMENT_BIT, post_fx_haze_sheet_fragment)
+
+      PUSH_CONSTANTS(HazeSheetArgs)
+
+      BEGIN_PARAMETER()
+        STRUCTURED_BUFFER(POST_FX_HAZE_SHEET_CONSTANTS)
+        SAMPLER2D(POST_FX_HAZE_SHEET_NORMAL_0_INPUT)
+        SAMPLER2D(POST_FX_HAZE_SHEET_NORMAL_1_INPUT)
+        SAMPLER2D(POST_FX_HAZE_SHEET_OPACITY_INPUT)
+      END_PARAMETER()
+
+      INTERFACE_INPUT_SLOTS(2);
+      INTERFACE_OUTPUT_SLOTS(2);
+    };
+
+    PREWARM_SHADER_PIPELINE(HazeSheetVertexShader);
+    PREWARM_SHADER_PIPELINE(HazeSheetFragmentShader);
 
     class PostFxGameParticlesShader : public ManagedShader
     {
@@ -309,6 +346,34 @@ namespace dxvk {
     return s_haze;
   }
 
+  // One that is all of a picture, for drawing into and reading.
+  static Rc<DxvkImageView> makeScreenView(DxvkContext* ctx, VkExtent3D extent, VkFormat format, VkImageUsageFlags usage, VkImageUsageFlags viewUsage, VkImageAspectFlags aspect, const char* name) {
+    DxvkImageCreateInfo info;
+    info.type        = VK_IMAGE_TYPE_2D;
+    info.format      = format;
+    info.flags       = 0;
+    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    info.extent      = extent;
+    info.numLayers   = 1;
+    info.mipLevels   = 1;
+    info.usage       = usage;
+    info.stages      = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    info.access      = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+    info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+    DxvkImageViewCreateInfo view;
+    view.type      = VK_IMAGE_VIEW_TYPE_2D;
+    view.format    = format;
+    view.usage     = viewUsage;
+    view.aspect    = aspect;
+    view.minLevel  = 0;
+    view.numLevels = 1;
+    view.minLayer  = 0;
+    view.numLayers = 1;
+    const Rc<DxvkImage> image = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
+    return ctx->getDevice()->createImageView(image, view);
+  }
+
   float GameParticles::gunZNear = 0.0f;
   float GameParticles::gunViewportMaxZ = 0.0f;
 
@@ -318,40 +383,16 @@ namespace dxvk {
     return s_particles;
   }
 
-  void GameParticles::prepare(DxvkContext* ctx, VkExtent3D extent) {
+  void GameParticles::prepareDepth(DxvkContext* ctx, VkExtent3D extent) {
     extent.depth = 1;
 
     if (layer == nullptr || layer->imageInfo().extent.width != extent.width || layer->imageInfo().extent.height != extent.height) {
-      const auto makeView = [&](VkFormat format, VkImageUsageFlags usage, VkImageUsageFlags viewUsage, VkImageAspectFlags aspect, const char* name) {
-        DxvkImageCreateInfo info;
-        info.type        = VK_IMAGE_TYPE_2D;
-        info.format      = format;
-        info.flags       = 0;
-        info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-        info.extent      = extent;
-        info.numLayers   = 1;
-        info.mipLevels   = 1;
-        info.usage       = usage;
-        info.stages      = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        info.access      = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        info.tiling      = VK_IMAGE_TILING_OPTIMAL;
-        info.layout      = VK_IMAGE_LAYOUT_GENERAL;
-        DxvkImageViewCreateInfo view;
-        view.type      = VK_IMAGE_VIEW_TYPE_2D;
-        view.format    = format;
-        view.usage     = viewUsage;
-        view.aspect    = aspect;
-        view.minLevel  = 0;
-        view.numLevels = 1;
-        view.minLayer  = 0;
-        view.numLayers = 1;
-        const Rc<DxvkImage> image = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
-        return ctx->getDevice()->createImageView(image, view);
-      };
+      const auto makeView = [&](auto... what) { return makeScreenView(ctx, extent, what...); };
       const VkImageUsageFlags target  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-      layer       = makeView(VK_FORMAT_R16G16B16A16_SFLOAT, target, target, VK_IMAGE_ASPECT_COLOR_BIT, "game particles layer");
-      sceneDepth  = makeView(VK_FORMAT_R32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, storage, VK_IMAGE_ASPECT_COLOR_BIT, "game particles scene depth");
+      const auto fits = [&](const Rc<DxvkImageView>& v) { return v != nullptr && v->imageInfo().extent.width == extent.width && v->imageInfo().extent.height == extent.height; };
+      layer       = fits(givenLayer) ? givenLayer : makeView(VK_FORMAT_R16G16B16A16_SFLOAT, target, target, VK_IMAGE_ASPECT_COLOR_BIT, "game particles layer");
+      sceneDepth  = fits(given) ? given : makeView(VK_FORMAT_R32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, storage, VK_IMAGE_ASPECT_COLOR_BIT, "game particles scene depth");
       depthTarget = makeView(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "game particles depth");
 
@@ -366,9 +407,19 @@ namespace dxvk {
       VkClearColorValue farAway = {};
       farAway.float32[0] = 1.0f;
       ctx->clearColorImage(sceneDepth->image(), farAway, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
-      pending = false;
+      pending = depthReady = false;
     }
 
+    if (depthReady) {
+      return;
+    }
+    depthReady = true;
+    ctx->copyImageToBuffer(depthCopy, 0, 4u, 4u, sceneDepth->image(), { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent);
+    ctx->copyBufferToImage(depthTarget->image(), { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent, depthCopy, 0, 4u, 4u);
+  }
+
+  void GameParticles::prepare(DxvkContext* ctx, VkExtent3D extent) {
+    prepareDepth(ctx, extent);
     if (pending) {
       return;
     }
@@ -378,11 +429,6 @@ namespace dxvk {
     VkClearValue clear = {};
     clear.color.float32[3] = 1.0f;
     ctx->DxvkContext::clearRenderTarget(layer, VK_IMAGE_ASPECT_COLOR_BIT, clear);
-
-    // ponytail: last frame's depth, as this frame is traced after these draws. Edges trail by
-    // one frame while the camera moves; replaying the draws after the trace would cure that.
-    ctx->copyImageToBuffer(depthCopy, 0, 4u, 4u, sceneDepth->image(), { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent);
-    ctx->copyBufferToImage(depthTarget->image(), { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent, depthCopy, 0, 4u, 4u);
   }
 
   GunEffectLayer& GunEffectLayer::flash() {
@@ -406,8 +452,10 @@ namespace dxvk {
     const bool isNew = layer == nullptr || layer->imageInfo().extent.width != model->imageInfo().extent.width
                     || layer->imageInfo().extent.height != model->imageInfo().extent.height;
     if (isNew) {
+      DxvkImageCreateInfo own = model->imageInfo();
+      own.sharing = DxvkSharedHandleInfo();
       layer = ctx->getDevice()->createImageView(
-        ctx->getDevice()->createImage(model->imageInfo(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "gun flash layer"),
+        ctx->getDevice()->createImage(own, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "gun flash layer"),
         model->info());
     }
     if (isNew || age != 0) {
@@ -469,7 +517,7 @@ namespace dxvk {
     args.gunFlashDistance = flash.drawn.distance;
     args.gunFlashMiddle   = { flash.drawn.u, flash.drawn.v };
     args.gunSmokeDistance = smoke.show(false, smokeScale) > 0.0f ? smoke.drawn.distance : 0.0f;
-    particles.pending = false;
+    particles.pending = particles.depthReady = false;
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     ctx->pushConstants(0, sizeof(args), &args);
@@ -499,6 +547,121 @@ namespace dxvk {
     return s_fog;
   }
 
+  // Where the game's heat haze makes each pixel look, and with what tint (post_fx_haze_sheet_fragment).
+  static void drawHazeSheets(RtxContext* ctx, const Rc<DxvkSampler>& sampler, HeatHaze& haze, VkExtent3D extent) {
+    extent.depth = 1;
+    if (haze.uv == nullptr || haze.uv->imageInfo().extent != extent) {
+      const VkImageUsageFlags color = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      const VkImageUsageFlags depth = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      haze.uv    = makeScreenView(ctx, extent, VK_FORMAT_R32G32_SFLOAT,       color, color, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze uv");
+      haze.tint  = makeScreenView(ctx, extent, VK_FORMAT_R16G16B16A16_SFLOAT, color, color, VK_IMAGE_ASPECT_COLOR_BIT, "heat haze tint");
+      haze.depth = makeScreenView(ctx, extent, VK_FORMAT_D32_SFLOAT,          depth, depth, VK_IMAGE_ASPECT_DEPTH_BIT, "heat haze depth");
+    }
+
+    std::vector<float> constants;
+    haze.zNear = haze.viewportMaxZ = 0.0f;
+    for (HazeDraw& draw : haze.draws) {
+      draw.args.row = uint32_t(constants.size() / 4u);
+      constants.insert(constants.end(), draw.constants.begin(), draw.constants.end());
+      // The world camera's, not the gun's, which is squeezed into the front of the depth range.
+      if (draw.viewportMaxZ > haze.viewportMaxZ) {
+        haze.zNear        = draw.zNear;
+        haze.viewportMaxZ = draw.viewportMaxZ;
+      }
+    }
+    const VkDeviceSize size = constants.size() * sizeof(float);
+    if (haze.constants == nullptr || haze.constants->info().size < size) {
+      DxvkBufferCreateInfo info = {};
+      info.size   = size * 2u;
+      info.usage  = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+      haze.constants = ctx->getDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "heat haze constants");
+    }
+    ctx->writeToBuffer(haze.constants, 0, size, constants.data());
+    ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+    // The base class's clear: RtxContext's own takes every colour clear for the sky's.
+    VkClearValue clear = {};
+    ctx->DxvkContext::clearRenderTarget(haze.uv, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+    clear.color.float32[3] = 1.0f;
+    ctx->DxvkContext::clearRenderTarget(haze.tint, VK_IMAGE_ASPECT_COLOR_BIT, clear);
+    clear = {};
+    clear.depthStencil.depth = 1.0f;
+    ctx->DxvkContext::clearRenderTarget(haze.depth, VK_IMAGE_ASPECT_DEPTH_BIT, clear);
+
+    DxvkRenderTargets targets;
+    targets.color[0] = { haze.uv, VK_IMAGE_LAYOUT_GENERAL };
+    targets.color[1] = { haze.tint, VK_IMAGE_LAYOUT_GENERAL };
+    targets.depth    = { haze.depth, VK_IMAGE_LAYOUT_GENERAL };
+    ctx->bindRenderTargets(targets);
+
+    ctx->setInputAssemblyState({ VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE, 0 });
+    ctx->setInputLayout(0, nullptr, 0, nullptr);
+    DxvkMultisampleState multisample = {};
+    multisample.sampleMask = 0xffffffff;
+    ctx->setMultisampleState(multisample);
+    ctx->setLogicOpState({ VK_FALSE, VK_LOGIC_OP_NO_OP });
+
+    // The game's own colour blend; alpha keeps how much of the background is left.
+    DxvkBlendMode blend = {};
+    blend.enableBlending = VK_TRUE;
+    blend.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.colorBlendOp   = VK_BLEND_OP_ADD;
+    blend.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
+    blend.alphaDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.alphaBlendOp   = VK_BLEND_OP_ADD;
+    blend.writeMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    ctx->setBlendMode(0, blend);
+    ctx->setBlendMode(1, blend);
+
+    // ponytail: one depth per pixel, the last sheet drawn (the game sorts far to near).
+    DxvkDepthStencilState depth = {};
+    depth.enableDepthTest  = VK_TRUE;
+    depth.enableDepthWrite = VK_TRUE;
+    depth.depthCompareOp   = VK_COMPARE_OP_ALWAYS;
+    ctx->setDepthStencilState(depth);
+
+    ctx->bindShader(VK_SHADER_STAGE_VERTEX_BIT, HazeSheetVertexShader::getShader());
+    ctx->bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, HazeSheetFragmentShader::getShader());
+    ctx->bindShader(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_GEOMETRY_BIT, nullptr);
+    ctx->bindResourceBuffer(POST_FX_HAZE_SHEET_CONSTANTS, DxvkBufferSlice(haze.constants));
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+
+    const Rc<DxvkSampler> repeat = ctx->getResourceManager().getSampler(
+      VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    const Rc<DxvkImageView> white = ctx->getResourceManager().getWhiteTexture(ctx);
+    for (HazeDraw& draw : haze.draws) {
+      const VkViewport viewport = { 0.0f, float(extent.height), float(extent.width), -float(extent.height), draw.minDepth, draw.maxDepth };
+      const VkRect2D scissor = { { 0, 0 }, { extent.width, extent.height } };
+      ctx->setViewports(1, &viewport, &scissor);
+      DxvkRasterizerState raster = {};
+      raster.depthClipEnable  = VK_TRUE;
+      raster.polygonMode      = VK_POLYGON_MODE_FILL;
+      raster.cullMode         = draw.cull;
+      raster.frontFace        = draw.front;
+      raster.sampleCount      = VK_SAMPLE_COUNT_1_BIT;
+      raster.conservativeMode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      ctx->setRasterizerState(raster);
+
+      const Rc<DxvkImageView>* const pictures[3] = { &draw.normal[0], &draw.normal[1], &draw.opacity };
+      for (uint32_t i = 0; i < 3u; ++i) {
+        ctx->bindResourceView(POST_FX_HAZE_SHEET_NORMAL_0_INPUT + i, *pictures[i] != nullptr ? *pictures[i] : white, nullptr);
+        ctx->bindResourceSampler(POST_FX_HAZE_SHEET_NORMAL_0_INPUT + i, repeat);
+      }
+      ctx->bindResourceBuffer(POST_FX_HAZE_SHEET_VERTICES, draw.vertices);
+      ctx->bindResourceBuffer(POST_FX_HAZE_SHEET_INDICES, draw.indices);
+      draw.args.invTargetSize = { 1.0f / float(extent.width), 1.0f / float(extent.height) };
+      ctx->pushConstants(0, sizeof(draw.args), &draw.args);
+      ctx->draw(draw.count, 1, 0, 0);
+    }
+    ctx->bindRenderTargets(DxvkRenderTargets());
+  }
+
   void DxvkPostFx::dispatchHeatHaze(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
@@ -509,13 +672,14 @@ namespace dxvk {
     applyGameParticles(ctx, rtOutput);
 
     HeatHaze& haze = HeatHaze::get();
-    if (!haze.pending) {
+    if (haze.draws.empty()) {
       return;
     }
-    haze.pending = false;
 
     ScopedGpuProfileZone(ctx, "PostFx Heat Haze");
     ctx->setFramePassStage(RtxFramePassStage::PostFX);
+    drawHazeSheets(ctx.ptr(), linearSampler, haze, rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite).image->info().extent);
+    haze.draws.clear();
 
     const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;

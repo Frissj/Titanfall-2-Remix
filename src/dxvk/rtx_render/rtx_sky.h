@@ -87,12 +87,7 @@ namespace dxvk {
   // The sky is always drawn in HDR into images of its own. Following the format of whatever the game was drawing into
   // destroyed and remade both images several times per frame, 11 ms of the command thread (2026-12-29).
   constexpr VkFormat kSkyFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-  // The image the game draws its sky into, and the frame of the last sky draw.
-  // Only compared, never dereferenced; both belong to the CS thread.
-  static const DxvkImage* s_skyTarget = nullptr;
-  static uint32_t s_skyFrame = UINT32_MAX;
-}
+}
 
 dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawParameters* originalParams,
                                                                     DrawCallState* originalDrawCallState) {
@@ -103,50 +98,7 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     return TryHandleSkyResult::SkipSubmit;
   }
 
-  // A sky draw at its own place in the frame: the game's sky shader, textures,
-  // buffers and render target are bound right now. This is the only moment the
-  // sky can be drawn. Every draw's geometry is committed at the end of the frame,
-  // when whatever the game drew last (its HUD) is bound instead, and replaying
-  // the sky there drew it with the HUD's shader: a black sky.
-  if (originalParams && originalDrawCallState && originalDrawCallState->skyProbeCubeCapture.valid) {
-    const bool isSky = originalDrawCallState->cameraType == CameraType::Sky;
-    // With reprojection on, only sky quads are drawn; the rest is ray traced.
-    if (m_state.om.renderTargets.color[0].view == nullptr
-        || (isSky && RtxOptions::skyReprojectToMainCameraSpace() && std::max(originalParams->indexCount, originalParams->vertexCount) > 6)) {
-      return TryHandleSkyResult::SkipSubmit;
-    }
-
-    // Start each frame's sky empty, once. After that only a clear of the sky's own
-    // target empties it (clearRenderTarget): the game clears other targets between
-    // its sky draws, and those used to wipe the background drawn so far.
-    if (s_skyFrame != m_device->getCurrentFrameId()) {
-      s_skyFrame = m_device->getCurrentFrameId();
-      m_skyClearDirty = true;
-    }
-    s_skyTarget = m_state.om.renderTargets.color[0].view->image().ptr();
-
-    if (isSky || RtxOptions::subViewSkyboxProbeOnly()) {
-      rasterizeSky(*originalParams, *originalDrawCallState);
-      return TryHandleSkyResult::SkipSubmit;
-    }
-
-    // The 3D skybox dome is visible as ray traced geometry, so drawing it into
-    // the matte as well would show it twice. It only feeds the probe, which
-    // lights the rays that never reach the dome.
-    const DxvkRenderTargets curRts = m_state.om.renderTargets;
-    const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
-    const DxvkViewportState curVp = m_state.vp;
-    if (m_skyClearDirty) {   // nothing else empties the matte on a map whose sky is only the dome
-      DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, kSkyFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
-    }
-    rasterizeToSkyProbe(*originalParams, *originalDrawCallState);
-    m_skyClearDirty = false;
-    setViewports(curViewportCount, curVp.viewports.data(), curVp.scissorRects.data());
-    bindRenderTargets(curRts);
-    return TryHandleSkyResult::SkipSubmit;
-  }
-
-  // Probe-only: the dome is already in the matte and the probe, so keep its
+  // Probe-only: the dome is already in the probe, so keep its
   // far-away geometry out of the ray traced scene.
   if (originalDrawCallState && originalDrawCallState->transformData.isSubViewSkybox
       && originalDrawCallState->cameraType != CameraType::Sky
@@ -175,7 +127,7 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     };
 
     if (l_forceRaster()) {
-      return TryHandleSkyResult::Default;  // already drawn, at its own place in the frame
+      return TryHandleSkyResult::Default;  // drawn into the probe by drawSkyModels
     }
 
     // But for 3D skybox (i.e. the objects that are rendered in sky camera space),

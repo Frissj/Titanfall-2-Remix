@@ -107,14 +107,6 @@ namespace dxvk {
   }
 
   
-  void D3D11RasterizerState::BindToContext(const Rc<DxvkContext>& ctx) {
-    ctx->setRasterizerState(m_state);
-    
-    if (m_state.depthBiasEnable)
-      ctx->setDepthBias(m_depthBias);
-  }
-  
-  
   D3D11_RASTERIZER_DESC2 D3D11RasterizerState::PromoteDesc(
     const D3D11_RASTERIZER_DESC*  pSrcDesc) {
     D3D11_RASTERIZER_DESC2 dstDesc;

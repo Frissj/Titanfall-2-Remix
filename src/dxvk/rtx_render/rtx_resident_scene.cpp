@@ -128,8 +128,13 @@ namespace dxvk {
     }
 
     rec.srcGenHash = srcGenHash;
-    rec.srcVertexBuffer = srcVertexBuffer;
-    rec.srcIndexBuffer = srcIndexBuffer;
+    if (rec.srcVertexBuffer != srcVertexBuffer || rec.srcIndexBuffer != srcIndexBuffer) {
+      forgetSources(key, rec);
+      rec.srcVertexBuffer = srcVertexBuffer;
+      rec.srcIndexBuffer = srcIndexBuffer;
+      if (srcVertexBuffer != 0ull) m_sources[srcVertexBuffer].insert(key);
+      if (srcIndexBuffer != 0ull) m_sources[srcIndexBuffer].insert(key);
+    }
     rec.builtXformHash = xformHash;
     rec.frameLastSeen = frame;
     rec.frameLastBuilt = frame;
@@ -769,8 +774,18 @@ namespace dxvk {
     }
   }
 
+  void ResidentScene::forgetSources(uint64_t key, Record& record) {
+    for (uint64_t* const buffer : { &record.srcVertexBuffer, &record.srcIndexBuffer }) {
+      const auto built = m_sources.find(std::exchange(*buffer, 0ull));
+      if (built == m_sources.end()) continue;
+      built->second.erase(key);
+      if (built->second.empty()) m_sources.erase(built);
+    }
+  }
+
   void ResidentScene::detachRecord(uint64_t key, Record& record) {
     release(key);
+    forgetSources(key, record);
     for (RtInstance* inst : record.instances) {
       if (inst == nullptr) {
         continue;
@@ -805,29 +820,21 @@ namespace dxvk {
     // the object ceasing to exist, and it is the one part of an object's fate
     // DXVK observes directly.
     //
-    // A SET AND NO INDEX FROM BUFFER TO RECORDS. Pass 1 below already walks
-    // every record every frame, so the test rides along inside it: a pair of
-    // lookups per record on the frames where anything died, and one empty()
-    // check on every other frame. An index would be faster per death and would
-    // have to be kept in step through build, invalidate, age-eviction and wipe
-    // -- four places to keep consistent, to speed up a walk that is already
-    // being paid for.
-    //
-    // NV-DXVK I4: THAT WALK IS NO LONGER PAID FOR EVERY FRAME, so the premise
-    // above now holds only on the frames it runs. Pass 1 walks every record only
-    // when something died (srcDrained= reads ~2 per SESSION), and erases the
-    // queued invalid keys otherwise. The no-index trade is still the right one
-    // at that death rate.
+    // Some record's buffer dies in nearly every frame, so m_sources says whose it was.
     std::unordered_set<uint64_t> dead;
     {
       SourceBufferDeaths& deaths = sourceBufferDeaths();
       std::lock_guard<dxvk::mutex> lock(deaths.mutex);
       dead.swap(deaths.pending);
     }
-    // The three numbers that make srcDied readable, published together so they
-    // cannot be read from different windows: notices ever received, buffers
-    // drained this frame, and (below, as sourceDestroyed) records those buffers
-    // actually matched.
+    for (const uint64_t buffer : dead) {
+      const auto built = m_sources.find(buffer);
+      if (built == m_sources.end()) continue;
+      for (const uint64_t key : built->second) {   // erased below, which takes it out of m_sources
+        m_records.at(key).valid = false;
+        m_invalidKeys.push_back(key);
+      }
+    }
 
     // Every way a record leaves the store: detach its back-pointers, remember
     // that it was filed, and drop it from the handle set.
@@ -845,43 +852,20 @@ namespace dxvk {
     // records every frame to find the few that went invalid -- [Perf.GcInst]
     // rs=1275us of CS time inside prepScene, while the GPU sat idle ~9 ms/frame
     // waiting for it. Every valid -> false transition queues its key in
-    // m_invalidKeys, so the common frame erases exactly those. The full walk
-    // stays for the two cases that must see every record: a source buffer
-    // died (no buffer -> record index, see above), or the bisect-only
-    // keepFrames age bound is set. Stats::invalidLeft is the falsifier.
-    const bool fullSweep = !dead.empty() || keepFrames != 0u;
-    if (!fullSweep) {
-      for (const uint64_t key : m_invalidKeys) {
-        const auto it = m_records.find(key);
-        // Gone already (a duplicate queue entry), or rebuilt valid since.
-        if (it != m_records.end() && !it->second.valid) {
-          eraseRecord(it);
-        }
+    // m_invalidKeys, so the frame erases exactly those. The full walk stays for
+    // the bisect-only keepFrames age bound.
+    for (const uint64_t key : m_invalidKeys) {
+      const auto it = m_records.find(key);
+      // Gone already (a duplicate queue entry), or rebuilt valid since.
+      if (it != m_records.end() && !it->second.valid) {
+        eraseRecord(it);
       }
-    } else {
     }
     m_invalidKeys.clear();
 
-    for (auto it = m_records.begin(); fullSweep && it != m_records.end(); ) {
-      // The death signal, folded in. Invalidate rather than erase directly, so
-      // that the back-pointer clearing below runs exactly once for every way a
-      // record can leave -- a record erased without it leaves instances naming a
-      // key that no longer exists, and that stale key collides with whatever
-      // later hashes into the same slot.
-      if (it->second.valid && !dead.empty()) {
-        const Record& rec = it->second;
-        const bool vbDead = rec.srcVertexBuffer != 0ull && dead.count(rec.srcVertexBuffer) != 0;
-        const bool ibDead = rec.srcIndexBuffer != 0ull && dead.count(rec.srcIndexBuffer) != 0;
-        if (vbDead || ibDead) {
-          it->second.valid = false;
-        }
-      }
+    for (auto it = m_records.begin(); keepFrames != 0u && it != m_records.end(); ) {
+      bool erase = false;
 
-      bool erase = !it->second.valid;
-
-      // keepFrames is 0 = UNBOUNDED by design; residency ends lifetime-by-age
-      // rather than lengthening it. Non-zero exists only to bisect a residency
-      // bug against the old behaviour, so the age test is guarded on it.
       // keepFrames is 0 = UNBOUNDED by design; residency ends lifetime-by-age
       // rather than lengthening it. Non-zero exists only to bisect a residency
       // bug against the old behaviour, so the age test is guarded on it.
@@ -896,8 +880,7 @@ namespace dxvk {
       // is demand-driven, evicts least-recently-seen first, and stops the moment
       // it is under the cap, so a cohort drains gradually instead of falling off
       // a cliff.
-      if (!erase && keepFrames != 0u
-          && it->second.frameLastSeen != kInvalidFrameIndex
+      if (it->second.frameLastSeen != kInvalidFrameIndex
           && frame > it->second.frameLastSeen
           && (frame - it->second.frameLastSeen) > keepFrames) {
         erase = true;

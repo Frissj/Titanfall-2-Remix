@@ -7,6 +7,7 @@
 
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
+#include "d3d11_native.h"
 #include "d3d11_resource.h"
 
 namespace dxvk {
@@ -81,6 +82,8 @@ namespace dxvk {
             VkImage                     vkImage);
     
     ~D3D11CommonTexture();
+
+    NativeTexture native;
     
     /**
      * \brief Retrieves resource interface

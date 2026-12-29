@@ -279,6 +279,49 @@ namespace dxvk {
   }
 
 
+  static std::vector<VkImageMemoryBarrier> sharedImageBarriers(const std::vector<Rc<DxvkImage>>& images, uint32_t from, uint32_t to) {
+    std::vector<VkImageMemoryBarrier> barriers;
+    for (const Rc<DxvkImage>& image : images) {
+      VkImageMemoryBarrier& b = barriers.emplace_back();
+      b.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      b.pNext               = nullptr;
+      b.srcAccessMask       = from == VK_QUEUE_FAMILY_EXTERNAL ? 0u : VK_ACCESS_MEMORY_WRITE_BIT;
+      b.dstAccessMask       = from == VK_QUEUE_FAMILY_EXTERNAL ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0u;
+      b.oldLayout           = b.newLayout = image->info().layout;
+      b.srcQueueFamilyIndex = from;
+      b.dstQueueFamilyIndex = to;
+      b.image               = image->handle();
+      b.subresourceRange    = image->getAvailableSubresources();
+    }
+    return barriers;
+  }
+
+
+  void DxvkContext::handOver(const std::vector<Rc<DxvkImage>>& images, VkSemaphore semaphore, uint64_t value) {
+    this->spillRenderPass(false);
+    this->flushSharedImages();
+    m_execBarriers.recordCommands(m_cmd);
+    const auto barriers = sharedImageBarriers(images, m_device->queues().graphics.queueFamily, VK_QUEUE_FAMILY_EXTERNAL);
+    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+      0, 0, nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data());
+    for (const Rc<DxvkImage>& image : images)
+      m_cmd->trackResource<DxvkAccess::Write>(image);
+    m_cmd->addSignalSemaphore(semaphore, value);
+    this->flushCommandList();
+  }
+
+
+  void DxvkContext::takeBack(const std::vector<Rc<DxvkImage>>& images, VkSemaphore semaphore, uint64_t value) {
+    this->flushCommandList();
+    const auto barriers = sharedImageBarriers(images, VK_QUEUE_FAMILY_EXTERNAL, m_device->queues().graphics.queueFamily);
+    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::InitBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      0, 0, nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data());
+    for (const Rc<DxvkImage>& image : images)
+      m_cmd->trackResource<DxvkAccess::Write>(image);
+    m_cmd->addWaitSemaphore(semaphore, value);
+  }
+
+
   void DxvkContext::beginQuery(const Rc<DxvkGpuQuery>& query) {
     ScopedCpuProfileZone();
     m_queryManager.enableQuery(m_cmd, query);

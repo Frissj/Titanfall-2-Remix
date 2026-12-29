@@ -3,7 +3,6 @@
 #include <mutex>
 #include <vector>
 
-#include "../dxbc/dxbc_options.h"
 
 #include "../dxgi/dxgi_object.h"
 #include "../dxgi/dxgi_interfaces.h"
@@ -436,7 +435,6 @@ namespace dxvk {
     
     const DXGIVkFormatTable         m_d3d11Formats;
     const D3D11Options              m_d3d11Options;
-    const DxbcOptions               m_dxbcOptions;
     
     DxvkCsChunkPool                 m_csChunkPool;
     
@@ -454,8 +452,7 @@ namespace dxvk {
             DxvkShaderKey           ShaderKey,
       const void*                   pShaderBytecode,
             size_t                  BytecodeLength,
-            ID3D11ClassLinkage*     pClassLinkage,
-      const DxbcModuleInfo*         pModuleInfo);
+            ID3D11ClassLinkage*     pClassLinkage);
     
     HRESULT GetFormatSupportFlags(
             DXGI_FORMAT Format,

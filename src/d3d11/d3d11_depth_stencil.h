@@ -34,8 +34,6 @@ namespace dxvk {
       return &m_desc;
     }
 
-    void BindToContext(
-      const Rc<DxvkContext>&  ctx);
     static HRESULT NormalizeDesc(
             D3D11_DEPTH_STENCIL_DESC* pDesc);
     

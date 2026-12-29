@@ -31,16 +31,17 @@ namespace dxvk {
       const DxvkVertexBinding*    pBindings);
     
     ~D3D11InputLayout();
+
+    // As the game described it, for D3D11Native.
+    std::vector<D3D11_INPUT_ELEMENT_DESC> elements;   // their names are in the next one
+    std::vector<std::string>              names;
+    std::vector<uint8_t>                  signature;  // the vertex shader it was made for
     
     HRESULT STDMETHODCALLTYPE QueryInterface(
             REFIID                riid,
             void**                ppvObject) final;
     
-    void BindToContext(
-      const Rc<DxvkContext>&      ctx);
     
-    bool Compare(
-      const D3D11InputLayout*     pOther) const;
     void SetRtxSemantics(std::vector<D3D11RtxSemantic>&& semantics) {
       m_rtxSemantics = std::move(semantics);
     }

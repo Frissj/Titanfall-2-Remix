@@ -581,31 +581,7 @@ namespace dxvk {
 
   private:
 
-    struct alignas(16) UboData {
-      float colorMatrix[3][4];
-      float coordMatrix[3][2];
-      float yMin, yMax;
-    };
-
     D3D11ImmediateContext* m_ctx;
-
-    Rc<DxvkSampler> m_sampler;
-    Rc<DxvkShader> m_vs;
-    Rc<DxvkShader> m_fs;
-    Rc<DxvkBuffer> m_ubo;
-
-    VkExtent2D m_dstExtent = { 0u, 0u };
-
-    void ApplyColorMatrix(float pDst[3][4], const float pSrc[3][4]);
-
-    void ApplyYCbCrMatrix(float pColorMatrix[3][4], bool UseBt709);
-
-    void BindOutputView(
-            ID3D11VideoProcessorOutputView* pOutputView);
-
-    void BlitStream(
-      const D3D11VideoProcessorStreamState* pStreamState,
-      const D3D11_VIDEO_PROCESSOR_STREAM*   pStream);
 
   };
 

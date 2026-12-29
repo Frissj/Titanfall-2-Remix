@@ -11,8 +11,7 @@
 #include "d3d11_video.h"
 #include "d3d11_vanish_diag.h"
 
-#include "../dxbc/dxbc_util.h"
-
+#include <map>
 namespace dxvk {
   // NV-DXVK [MatBatch]: PER-THREAD draw counter. The matsys batch wrapper in
   // d3d11_rtx.cpp samples this around its call to the original batch function to
@@ -138,7 +137,6 @@ namespace dxvk {
     m_staging   (Device, StagingBufferSize),
     m_csFlags   (CsFlags),
     m_csChunk   (AllocCsChunk()),
-    m_cmdData   (nullptr),
     m_rtxBlock  (this),
     m_rtx       (m_rtxBlock.get()) {
 
@@ -321,9 +319,6 @@ namespace dxvk {
 
     m_state.cs.uavMask.clear();
 
-    // Default ID state
-    m_state.id.argBuffer = nullptr;
-    
     // Default IA state
     m_state.ia.inputLayout       = nullptr;
     m_state.ia.primitiveTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -374,9 +369,6 @@ namespace dxvk {
     // Default predication
     m_state.pr.predicateObject = nullptr;
     m_state.pr.predicateValue  = FALSE;
-    
-    // Make sure to apply all state
-    ResetState();
   }
   
   
@@ -706,18 +698,8 @@ namespace dxvk {
     if (!rtv)
       return;
     
-    auto view  = rtv->GetImageView();
-    auto color = ConvertColorValue(ColorRGBA, view->formatInfo());
-    
-    EmitCs([
-      cClearValue = color,
-      cImageView  = std::move(view)
-    ] (DxvkContext* ctx) {
-      ctx->clearRenderTarget(
-        cImageView,
-        VK_IMAGE_ASPECT_COLOR_BIT,
-        cClearValue);
-    });
+    if (D3D11Native* const native = D3D11Native::get(); native != nullptr && GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      native->clear(this, rtv, ColorRGBA);
   }
   
   
@@ -887,35 +869,8 @@ namespace dxvk {
     if (!dsv)
       return;
     
-    // Figure out which aspects to clear based on
-    // the image view properties and clear flags.
-    VkImageAspectFlags aspectMask = 0;
-    
-    if (ClearFlags & D3D11_CLEAR_DEPTH)
-      aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    
-    if (ClearFlags & D3D11_CLEAR_STENCIL)
-      aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    
-    aspectMask &= dsv->GetWritableAspectMask();
-
-    if (!aspectMask)
-      return;
-    
-    VkClearValue clearValue;
-    clearValue.depthStencil.depth   = Depth;
-    clearValue.depthStencil.stencil = Stencil;
-    
-    EmitCs([
-      cClearValue = clearValue,
-      cAspectMask = aspectMask,
-      cImageView  = dsv->GetImageView()
-    ] (DxvkContext* ctx) {
-      ctx->clearRenderTarget(
-        cImageView,
-        cAspectMask,
-        cClearValue);
-    });
+    if (D3D11Native* const native = D3D11Native::get(); native != nullptr && GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      native->clear(dsv, ClearFlags, Depth, Stencil);
   }
   
 
@@ -1068,6 +1023,9 @@ namespace dxvk {
 
     if (!(resourceDesc.MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS))
       return;
+
+    if (D3D11Native* const native = D3D11Native::get(); native != nullptr && GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      native->makeMips(this, view);
 
     EmitCs([cDstImageView = view->GetImageView()]
     (DxvkContext* ctx) {
@@ -1248,45 +1206,18 @@ namespace dxvk {
   
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawAuto() {
     vanish_diag::ScopedCall vdScope_DrawAuto(vanish_diag::DrawAuto);
-    D3D11DeviceLock lock = LockContext();
-
-    D3D11Buffer* buffer = m_state.ia.vertexBuffers[0].buffer.ptr();
-
-    if (buffer == nullptr)
-      return;
-    
-    DxvkBufferSlice vtxBuf = buffer->GetBufferSlice();
-    DxvkBufferSlice ctrBuf = buffer->GetSOCounter();
-
-    if (!ctrBuf.defined())
-      return;
-
-    FlushDrawState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->drawIndirectXfb(ctrBuf,
-        vtxBuf.buffer()->getXfbVertexStride(),
-        vtxBuf.offset());
-    });
+    // The game has no use for it: nothing of the interface is made by stream output.
   }
 
 
-  // The game's four kinds of draw. D3D11Rtx looks at each; only what makes the picture itself (the HUD, menus and the
-  // game's own post-processing) is recorded for the GPU.
+  // The game's four kinds of draw. D3D11Rtx looks at each, and has Microsoft's D3D11 draw what makes the picture itself: the
+  // HUD and menus. Ray tracing replaces the rest, indirect draws and compute shaders included.
   void STDMETHODCALLTYPE D3D11DeviceContext::Draw(
           UINT            VertexCount,
           UINT            StartVertexLocation) {
     vanish_diag::ScopedCall vdScope_Draw(vanish_diag::Draw);
     D3D11DeviceLock lock = LockContext();
-
-    if (m_rtx.OnDraw(VertexCount, StartVertexLocation))
-      return;
-
-    FlushDrawState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->draw(
-        VertexCount, 1,
-        StartVertexLocation, 0);
-    });
+    m_rtx.OnDraw(VertexCount, StartVertexLocation);
   }
 
 
@@ -1297,17 +1228,7 @@ namespace dxvk {
     vanish_diag::ScopedCall vdScope_DrawIndexed(vanish_diag::DrawIndexed);
     ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     D3D11DeviceLock lock = LockContext();
-
-    if (m_rtx.OnDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation))
-      return;
-
-    FlushDrawState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->drawIndexed(
-        IndexCount, 1,
-        StartIndexLocation,
-        BaseVertexLocation, 0);
-    });
+    m_rtx.OnDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
   }
 
 
@@ -1318,18 +1239,7 @@ namespace dxvk {
           UINT            StartInstanceLocation) {
     vanish_diag::ScopedCall vdScope_DrawInstanced(vanish_diag::DrawInstanced);
     D3D11DeviceLock lock = LockContext();
-
-    if (m_rtx.OnDrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation))
-      return;
-
-    FlushDrawState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->draw(
-        VertexCountPerInstance,
-        InstanceCount,
-        StartVertexLocation,
-        StartInstanceLocation);
-    });
+    m_rtx.OnDrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
   }
 
 
@@ -1342,19 +1252,7 @@ namespace dxvk {
     vanish_diag::ScopedCall vdScope_DrawIdxInst(vanish_diag::DrawIdxInst);
     ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     D3D11DeviceLock lock = LockContext();
-
-    if (m_rtx.OnDrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
-      return;
-
-    FlushDrawState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->drawIndexed(
-        IndexCountPerInstance,
-        InstanceCount,
-        StartIndexLocation,
-        BaseVertexLocation,
-        StartInstanceLocation);
-    });
+    m_rtx.OnDrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
   }
 
 
@@ -1362,36 +1260,6 @@ namespace dxvk {
           ID3D11Buffer*   pBufferForArgs,
           UINT            AlignedByteOffsetForArgs) {
     vanish_diag::ScopedCall vdScope_DrawIdxIndirect(vanish_diag::DrawIdxIndirect);
-    D3D11DeviceLock lock = LockContext();
-    SetDrawBuffers(pBufferForArgs, nullptr);
-
-    if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndexedIndirectCommand)))
-      return;
-
-    FlushDrawState();
-
-    // If possible, batch up multiple indirect draw calls of
-    // the same type into one single multiDrawIndirect call
-    auto cmdData = static_cast<D3D11CmdDrawIndirectData*>(m_cmdData);
-    auto stride = 0u;
-    
-    if (cmdData && cmdData->type == D3D11CmdType::DrawIndirectIndexed)
-      stride = GetIndirectCommandStride(cmdData, AlignedByteOffsetForArgs, sizeof(VkDrawIndexedIndirectCommand));
-    
-    if (stride) {
-      cmdData->count += 1;
-      cmdData->stride = stride;
-    } else {
-      cmdData = EmitCsCmd<D3D11CmdDrawIndirectData>(
-        [] (DxvkContext* ctx, const D3D11CmdDrawIndirectData* data) {
-          ctx->drawIndexedIndirect(data->offset, data->count, data->stride);
-        });
-      
-      cmdData->type   = D3D11CmdType::DrawIndirectIndexed;
-      cmdData->offset = AlignedByteOffsetForArgs;
-      cmdData->count  = 1;
-      cmdData->stride = 0;
-    }
   }
   
   
@@ -1399,36 +1267,6 @@ namespace dxvk {
           ID3D11Buffer*   pBufferForArgs,
           UINT            AlignedByteOffsetForArgs) {
     vanish_diag::ScopedCall vdScope_DrawIndirect(vanish_diag::DrawIndirect);
-    D3D11DeviceLock lock = LockContext();
-    SetDrawBuffers(pBufferForArgs, nullptr);
-
-    if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndirectCommand)))
-      return;
-
-    FlushDrawState();
-
-    // If possible, batch up multiple indirect draw calls of
-    // the same type into one single multiDrawIndirect call
-    auto cmdData = static_cast<D3D11CmdDrawIndirectData*>(m_cmdData);
-    auto stride = 0u;
-    
-    if (cmdData && cmdData->type == D3D11CmdType::DrawIndirect)
-      stride = GetIndirectCommandStride(cmdData, AlignedByteOffsetForArgs, sizeof(VkDrawIndirectCommand));
-    
-    if (stride) {
-      cmdData->count += 1;
-      cmdData->stride = stride;
-    } else {
-      cmdData = EmitCsCmd<D3D11CmdDrawIndirectData>(
-        [] (DxvkContext* ctx, const D3D11CmdDrawIndirectData* data) {
-          ctx->drawIndirect(data->offset, data->count, data->stride);
-        });
-      
-      cmdData->type   = D3D11CmdType::DrawIndirect;
-      cmdData->offset = AlignedByteOffsetForArgs;
-      cmdData->count  = 1;
-      cmdData->stride = 0;
-    }
   }
   
   
@@ -1437,32 +1275,12 @@ namespace dxvk {
           UINT            ThreadGroupCountY,
           UINT            ThreadGroupCountZ) {
     vanish_diag::ScopedCall vdScope_Dispatch(vanish_diag::Dispatch);
-    D3D11DeviceLock lock = LockContext();
-
-    FlushDispatchState();
-    EmitCs([=] (DxvkContext* ctx) {
-      ctx->dispatch(
-        ThreadGroupCountX,
-        ThreadGroupCountY,
-        ThreadGroupCountZ);
-    });
   }
   
   
   void STDMETHODCALLTYPE D3D11DeviceContext::DispatchIndirect(
           ID3D11Buffer*   pBufferForArgs,
           UINT            AlignedByteOffsetForArgs) {
-    D3D11DeviceLock lock = LockContext();
-    SetDrawBuffers(pBufferForArgs, nullptr);
-    
-    if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDispatchIndirectCommand)))
-      return;
-
-    FlushDispatchState();
-    EmitCs([cOffset = AlignedByteOffsetForArgs]
-    (DxvkContext* ctx) {
-      ctx->dispatchIndirect(cOffset);
-    });
   }
   
   
@@ -1472,20 +1290,8 @@ namespace dxvk {
 
     auto inputLayout = static_cast<D3D11InputLayout*>(pInputLayout);
     
-    if (m_state.ia.inputLayout != inputLayout) {
-      bool equal = false;
-      
-      // Some games (e.g. Grim Dawn) create lots and lots of
-      // identical input layouts, so we'll only apply the state
-      // if the input layouts has actually changed between calls.
-      if (m_state.ia.inputLayout != nullptr && inputLayout != nullptr)
-        equal = m_state.ia.inputLayout->Compare(inputLayout);
-      
+    if (m_state.ia.inputLayout != inputLayout)
       m_state.ia.inputLayout = inputLayout;
-      
-      if (!equal)
-        ApplyInputLayout();
-    }
   }
   
   
@@ -1495,7 +1301,6 @@ namespace dxvk {
 
     if (m_state.ia.primitiveTopology != Topology) {
       m_state.ia.primitiveTopology = Topology;
-      ApplyPrimitiveTopology();
     }
   }
   
@@ -1523,8 +1328,6 @@ namespace dxvk {
       if (needsUpdate) {
         m_state.ia.vertexBuffers[StartSlot + i].offset = pOffsets[i];
         m_state.ia.vertexBuffers[StartSlot + i].stride = pStrides[i];
-
-        BindVertexBuffer(StartSlot + i);
       }
     }
   }
@@ -1549,8 +1352,6 @@ namespace dxvk {
     if (needsUpdate) {
       m_state.ia.indexBuffer.offset = Offset;
       m_state.ia.indexBuffer.format = Format;
-
-      BindIndexBuffer();
     }
   }
   
@@ -1632,8 +1433,6 @@ namespace dxvk {
     
     if (m_state.vs.shader != shader) {
       m_state.vs.shader = shader;
-
-      BindShader(DxbcProgramType::VertexShader);
     }
   }
   
@@ -1646,7 +1445,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::VSSetCB, NumBuffers);   // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
 
-    SetConstantBuffers<DxbcProgramType::VertexShader>(
+    SetConstantBuffers<D3D11Stage::VertexShader>(
       m_state.vs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -1663,7 +1462,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::VSSetCB, NumBuffers);   // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::VertexShader>(
+    SetConstantBuffers1<D3D11Stage::VertexShader>(
       m_state.vs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -1680,7 +1479,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::VSSetSRV, NumViews);    // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::VertexShader>(
+    SetShaderResources<D3D11Stage::VertexShader>(
       m_state.vs.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -1693,7 +1492,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::VertexShader>(
+    SetSamplers<D3D11Stage::VertexShader>(
       m_state.vs.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -1780,8 +1579,6 @@ namespace dxvk {
     
     if (m_state.hs.shader != shader) {
       m_state.hs.shader = shader;
-
-      BindShader(DxbcProgramType::HullShader);
     }
   }
   
@@ -1792,7 +1589,7 @@ namespace dxvk {
           ID3D11ShaderResourceView* const*  ppShaderResourceViews) {
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::HullShader>(
+    SetShaderResources<D3D11Stage::HullShader>(
       m_state.hs.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -1805,7 +1602,7 @@ namespace dxvk {
           ID3D11Buffer* const*              ppConstantBuffers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers<DxbcProgramType::HullShader>(
+    SetConstantBuffers<D3D11Stage::HullShader>(
       m_state.hs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -1820,7 +1617,7 @@ namespace dxvk {
     const UINT*                             pNumConstants) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::HullShader>(
+    SetConstantBuffers1<D3D11Stage::HullShader>(
       m_state.hs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -1835,7 +1632,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::HullShader>(
+    SetSamplers<D3D11Stage::HullShader>(
       m_state.hs.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -1922,8 +1719,6 @@ namespace dxvk {
     
     if (m_state.ds.shader != shader) {
       m_state.ds.shader = shader;
-
-      BindShader(DxbcProgramType::DomainShader);
     }
   }
   
@@ -1934,7 +1729,7 @@ namespace dxvk {
           ID3D11ShaderResourceView* const*  ppShaderResourceViews) {
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::DomainShader>(
+    SetShaderResources<D3D11Stage::DomainShader>(
       m_state.ds.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -1947,7 +1742,7 @@ namespace dxvk {
           ID3D11Buffer* const*              ppConstantBuffers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers<DxbcProgramType::DomainShader>(
+    SetConstantBuffers<D3D11Stage::DomainShader>(
       m_state.ds.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -1962,7 +1757,7 @@ namespace dxvk {
     const UINT*                             pNumConstants) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::DomainShader>(
+    SetConstantBuffers1<D3D11Stage::DomainShader>(
       m_state.ds.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -1977,7 +1772,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::DomainShader>(
+    SetSamplers<D3D11Stage::DomainShader>(
       m_state.ds.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -2064,8 +1859,6 @@ namespace dxvk {
     
     if (m_state.gs.shader != shader) {
       m_state.gs.shader = shader;
-
-      BindShader(DxbcProgramType::GeometryShader);
     }
   }
   
@@ -2076,7 +1869,7 @@ namespace dxvk {
           ID3D11Buffer* const*              ppConstantBuffers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers<DxbcProgramType::GeometryShader>(
+    SetConstantBuffers<D3D11Stage::GeometryShader>(
       m_state.gs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -2091,7 +1884,7 @@ namespace dxvk {
     const UINT*                             pNumConstants) {  
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::GeometryShader>(
+    SetConstantBuffers1<D3D11Stage::GeometryShader>(
       m_state.gs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -2106,7 +1899,7 @@ namespace dxvk {
           ID3D11ShaderResourceView* const*  ppShaderResourceViews) {
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::GeometryShader>(
+    SetShaderResources<D3D11Stage::GeometryShader>(
       m_state.gs.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -2119,7 +1912,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::GeometryShader>(
+    SetSamplers<D3D11Stage::GeometryShader>(
       m_state.gs.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -2207,8 +2000,6 @@ namespace dxvk {
     
     if (m_state.ps.shader != shader) {
       m_state.ps.shader = shader;
-
-      BindShader(DxbcProgramType::PixelShader);
     }
   }
   
@@ -2221,7 +2012,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::PSSetCB, NumBuffers);   // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
 
-    SetConstantBuffers<DxbcProgramType::PixelShader>(
+    SetConstantBuffers<D3D11Stage::PixelShader>(
       m_state.ps.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -2238,7 +2029,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::PSSetCB, NumBuffers);   // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::PixelShader>(
+    SetConstantBuffers1<D3D11Stage::PixelShader>(
       m_state.ps.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -2255,7 +2046,7 @@ namespace dxvk {
     vanish_diag::addUnits(vanish_diag::PSSetSRV, NumViews);    // [Perf.EntryCensus]
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::PixelShader>(
+    SetShaderResources<D3D11Stage::PixelShader>(
       m_state.ps.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -2268,7 +2059,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::PixelShader>(
+    SetSamplers<D3D11Stage::PixelShader>(
       m_state.ps.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -2355,8 +2146,6 @@ namespace dxvk {
     
     if (m_state.cs.shader != shader) {
       m_state.cs.shader = shader;
-
-      BindShader(DxbcProgramType::ComputeShader);
     }
   }
   
@@ -2367,7 +2156,7 @@ namespace dxvk {
           ID3D11Buffer* const*              ppConstantBuffers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers<DxbcProgramType::ComputeShader>(
+    SetConstantBuffers<D3D11Stage::ComputeShader>(
       m_state.cs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers);
@@ -2382,7 +2171,7 @@ namespace dxvk {
     const UINT*                             pNumConstants) {
     D3D11DeviceLock lock = LockContext();
     
-    SetConstantBuffers1<DxbcProgramType::ComputeShader>(
+    SetConstantBuffers1<D3D11Stage::ComputeShader>(
       m_state.cs.constantBuffers,
       StartSlot, NumBuffers,
       ppConstantBuffers,
@@ -2397,7 +2186,7 @@ namespace dxvk {
           ID3D11ShaderResourceView* const*  ppShaderResourceViews) {
     D3D11DeviceLock lock = LockContext();
     
-    SetShaderResources<DxbcProgramType::ComputeShader>(
+    SetShaderResources<D3D11Stage::ComputeShader>(
       m_state.cs.shaderResources,
       StartSlot, NumViews,
       ppShaderResourceViews);
@@ -2410,7 +2199,7 @@ namespace dxvk {
           ID3D11SamplerState* const*        ppSamplers) {
     D3D11DeviceLock lock = LockContext();
     
-    SetSamplers<DxbcProgramType::ComputeShader>(
+    SetSamplers<D3D11Stage::ComputeShader>(
       m_state.cs.samplers,
       StartSlot, NumSamplers,
       ppSamplers);
@@ -2428,8 +2217,6 @@ namespace dxvk {
       return;
     
     // Unbind previously bound conflicting UAVs
-    uint32_t uavSlotId = computeUavBinding       (DxbcProgramType::ComputeShader, 0);
-    uint32_t ctrSlotId = computeUavCounterBinding(DxbcProgramType::ComputeShader, 0);
 
     int32_t uavId = m_state.cs.uavMask.findNext(0);
 
@@ -2442,9 +2229,6 @@ namespace dxvk {
             m_state.cs.unorderedAccessViews[uavId] = nullptr;
             m_state.cs.uavMask.clr(uavId);
 
-            BindUnorderedAccessView(
-              uavSlotId + uavId, nullptr,
-              ctrSlotId + uavId, ~0u);
           }
         }
 
@@ -2463,9 +2247,6 @@ namespace dxvk {
         m_state.cs.unorderedAccessViews[StartSlot + i] = uav;
         m_state.cs.uavMask.set(StartSlot + i, uav != nullptr);
 
-        BindUnorderedAccessView(
-          uavSlotId + StartSlot + i, uav,
-          ctrSlotId + StartSlot + i, ctr);
 
         ResolveCsSrvHazards(uav);
 
@@ -2610,8 +2391,6 @@ namespace dxvk {
     if (TestRtvUavHazards(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
       return;
     
-    bool needsUpdate = false;
-
     if (likely(NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)) {
       // Native D3D11 does not change the render targets if
       // the parameters passed to this method are invalid.
@@ -2625,7 +2404,6 @@ namespace dxvk {
         
         if (m_state.om.renderTargetViews[i] != rtv) {
           m_state.om.renderTargetViews[i] = rtv;
-          needsUpdate = true;
           ResolveOmSrvHazards(rtv);
 
           if (NumUAVs == D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
@@ -2637,7 +2415,6 @@ namespace dxvk {
 
       if (m_state.om.depthStencilView != dsv) {
         m_state.om.depthStencilView = dsv;
-        needsUpdate = true;
         ResolveOmSrvHazards(dsv);
       }
       
@@ -2645,9 +2422,6 @@ namespace dxvk {
     }
 
     if (unlikely(NumUAVs || m_state.om.maxUav)) {
-      uint32_t uavSlotId = computeUavBinding       (DxbcProgramType::PixelShader, 0);
-      uint32_t ctrSlotId = computeUavCounterBinding(DxbcProgramType::PixelShader, 0);
-
       if (likely(NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS)) {
         uint32_t newMaxUav = NumUAVs ? UAVStartSlot + NumUAVs : 0;
         uint32_t oldMaxUav = std::exchange(m_state.om.maxUav, newMaxUav);
@@ -2664,14 +2438,10 @@ namespace dxvk {
           if (m_state.ps.unorderedAccessViews[i] != uav || ctr != ~0u) {
             m_state.ps.unorderedAccessViews[i] = uav;
 
-            BindUnorderedAccessView(
-              uavSlotId + i, uav,
-              ctrSlotId + i, ctr);
-
             ResolveOmSrvHazards(uav);
 
             if (NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
-              needsUpdate |= ResolveOmRtvHazards(uav);
+              ResolveOmRtvHazards(uav);
 
             // NV-DXVK [anyUAV.om]: graphics-pipeline UAV binding. Some
             // engines use PS-stage UAVs for bone authoring via a
@@ -2703,9 +2473,6 @@ namespace dxvk {
         }
       }
     }
-
-    if (needsUpdate)
-      BindFramebuffer();
   }
   
   
@@ -2722,15 +2489,11 @@ namespace dxvk {
      || m_state.om.sampleMask != SampleMask) {
       m_state.om.cbState    = blendState;
       m_state.om.sampleMask = SampleMask;
-      
-      ApplyBlendState();
     }
     
     if (BlendFactor != nullptr) {
       for (uint32_t i = 0; i < 4; i++)
         m_state.om.blendFactor[i] = BlendFactor[i];
-      
-      ApplyBlendFactor();
     }
   }
   
@@ -2745,12 +2508,10 @@ namespace dxvk {
     
     if (m_state.om.dsState != depthStencilState) {
       m_state.om.dsState = depthStencilState;
-      ApplyDepthStencilState();
     }
     
     if (m_state.om.stencilRef != StencilRef) {
       m_state.om.stencilRef = StencilRef;
-      ApplyStencilRef();
     }
   }
   
@@ -2831,25 +2592,8 @@ namespace dxvk {
     
     auto rasterizerState = static_cast<D3D11RasterizerState*>(pRasterizerState);
     
-    bool currScissorEnable = m_state.rs.state != nullptr
-      ? m_state.rs.state->Desc()->ScissorEnable
-      : false;
-    
-    bool nextScissorEnable = rasterizerState != nullptr
-      ? rasterizerState->Desc()->ScissorEnable
-      : false;
-
-    if (m_state.rs.state != rasterizerState) {
+    if (m_state.rs.state != rasterizerState)
       m_state.rs.state = rasterizerState;
-
-      // In D3D11, the rasterizer state defines whether the
-      // scissor test is enabled, so we have to update the
-      // scissor rectangles as well.
-      ApplyRasterizerState();
-
-      if (currScissorEnable != nextScissorEnable)
-        ApplyViewportState();
-    }
   }
   
   
@@ -2862,19 +2606,9 @@ namespace dxvk {
     if (unlikely(NumViewports > m_state.rs.viewports.size()))
       return;
 
-    bool dirty = m_state.rs.numViewports != NumViewports;
     m_state.rs.numViewports = NumViewports;
 
     for (uint32_t i = 0; i < NumViewports; i++) {
-      const D3D11_VIEWPORT& vp = m_state.rs.viewports[i];
-
-      dirty |= vp.TopLeftX != pViewports[i].TopLeftX
-            || vp.TopLeftY != pViewports[i].TopLeftY
-            || vp.Width    != pViewports[i].Width
-            || vp.Height   != pViewports[i].Height
-            || vp.MinDepth != pViewports[i].MinDepth
-            || vp.MaxDepth != pViewports[i].MaxDepth;
-
       m_state.rs.viewports[i] = pViewports[i];
     }
 
@@ -2898,8 +2632,6 @@ namespace dxvk {
       }
     }
     
-    if (dirty)
-      ApplyViewportState();
   }
   
   
@@ -2912,29 +2644,13 @@ namespace dxvk {
     if (unlikely(NumRects > m_state.rs.scissors.size()))
       return;
     
-    bool dirty = m_state.rs.numScissors != NumRects;
     m_state.rs.numScissors = NumRects;
     
     for (uint32_t i = 0; i < NumRects; i++) {
       if (pRects[i].bottom >= pRects[i].top
        && pRects[i].right  >= pRects[i].left) {
-        const D3D11_RECT& sr = m_state.rs.scissors[i];
-
-        dirty |= sr.top    != pRects[i].top
-              || sr.left   != pRects[i].left
-              || sr.bottom != pRects[i].bottom
-              || sr.right  != pRects[i].right;
-
         m_state.rs.scissors[i] = pRects[i];
       }
-    }
-
-    if (m_state.rs.state != nullptr && dirty) {
-      D3D11_RASTERIZER_DESC rsDesc;
-      m_state.rs.state->GetDesc(&rsDesc);
-      
-      if (rsDesc.ScissorEnable)
-        ApplyViewportState();
     }
   }
   
@@ -3016,12 +2732,6 @@ namespace dxvk {
     for (uint32_t i = NumBuffers; i < D3D11_SO_BUFFER_SLOT_COUNT; i++) {
       m_state.so.targets[i].buffer = nullptr;
       m_state.so.targets[i].offset = 0;
-    }
-
-    for (uint32_t i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++) {
-      BindXfbBuffer(i,
-        m_state.so.targets[i].buffer.ptr(),
-        m_state.so.targets[i].offset);
     }
   }
   
@@ -3137,504 +2847,6 @@ namespace dxvk {
   }
   
   
-  // The bits set in a mask, which is empty afterwards.
-  template<typename F>
-  static void ConsumeBits(uint32_t& mask, F&& f) {
-    for (uint32_t bits = std::exchange(mask, 0u); bits != 0u; bits &= bits - 1u)
-      f(bit::tzcnt(bits));
-  }
-
-
-  template<DxbcProgramType ShaderStage, typename T>
-  void D3D11DeviceContext::FlushStage(
-    const T&                          State) {
-    DirtyStage& dirty = m_dirtyStages[uint32_t(ShaderStage)];
-
-    if (std::exchange(dirty.shader, 0u))
-      EmitShader<ShaderStage>(GetCommonShader(State.shader.ptr()));
-
-    ConsumeBits(dirty.constantBuffers, [&] (uint32_t i) {
-      const D3D11ConstantBufferBinding& cb = State.constantBuffers[i];
-      EmitConstantBuffer(computeConstantBufferBinding(ShaderStage, i), cb.buffer.ptr(), cb.constantOffset, cb.constantBound);
-    });
-
-    ConsumeBits(dirty.samplers, [&] (uint32_t i) {
-      EmitSampler(computeSamplerBinding(ShaderStage, i), State.samplers[i]);
-    });
-
-    for (uint32_t w = 0; w < dirty.resources.size(); w++) {
-      ConsumeBits(dirty.resources[w], [&] (uint32_t i) {
-        EmitShaderResource(computeSrvBinding(ShaderStage, 32u * w + i), State.shaderResources.views[32u * w + i].ptr());
-      });
-    }
-  }
-
-
-  void D3D11DeviceContext::FlushDrawState() {
-    if (const uint32_t dirty = std::exchange(m_dirtyState, 0u)) {
-      if (dirty & DirtyFramebuffer)       EmitFramebuffer();
-      if (dirty & DirtyInputLayout)       EmitInputLayout();
-      if (dirty & DirtyPrimitiveTopology) EmitPrimitiveTopology();
-      if (dirty & DirtyBlendState)        EmitBlendState();
-      if (dirty & DirtyBlendFactor)       EmitBlendFactor();
-      if (dirty & DirtyDepthStencilState) EmitDepthStencilState();
-      if (dirty & DirtyStencilRef)        EmitStencilRef();
-      if (dirty & DirtyRasterizerState)   EmitRasterizerState();
-      if (dirty & DirtyViewportState)     EmitViewportState();
-
-      if (dirty & DirtyIndexBuffer) {
-        EmitIndexBuffer(
-          m_state.ia.indexBuffer.buffer.ptr(),
-          m_state.ia.indexBuffer.offset,
-          m_state.ia.indexBuffer.format);
-      }
-    }
-
-    ConsumeBits(m_dirtyVertexBuffers, [&] (uint32_t i) {
-      const auto& vb = m_state.ia.vertexBuffers[i];
-      EmitVertexBuffer(i, vb.buffer.ptr(), vb.offset, vb.stride);
-    });
-
-    FlushStage<DxbcProgramType::VertexShader>  (m_state.vs);
-    FlushStage<DxbcProgramType::HullShader>    (m_state.hs);
-    FlushStage<DxbcProgramType::DomainShader>  (m_state.ds);
-    FlushStage<DxbcProgramType::GeometryShader>(m_state.gs);
-    FlushStage<DxbcProgramType::PixelShader>   (m_state.ps);
-  }
-
-
-  void D3D11DeviceContext::FlushDispatchState() {
-    FlushStage<DxbcProgramType::ComputeShader>(m_state.cs);
-  }
-
-
-  void D3D11DeviceContext::EmitInputLayout() {
-    auto inputLayout = m_state.ia.inputLayout.prvRef();
-
-    if (likely(inputLayout != nullptr)) {
-      EmitCs([
-        cInputLayout = std::move(inputLayout)
-      ] (DxvkContext* ctx) {
-        cInputLayout->BindToContext(ctx);
-      });
-    } else {
-      EmitCs([] (DxvkContext* ctx) {
-        ctx->setInputLayout(0, nullptr, 0, nullptr);
-      });
-    }
-  }
-  
-  
-  void D3D11DeviceContext::EmitPrimitiveTopology() {
-    D3D11_PRIMITIVE_TOPOLOGY topology = m_state.ia.primitiveTopology;
-    DxvkInputAssemblyState iaState = { };
-
-    if (topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ) {
-      static const std::array<DxvkInputAssemblyState, 14> s_iaStates = {{
-        { VK_PRIMITIVE_TOPOLOGY_MAX_ENUM,       VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_POINT_LIST,     VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_LINE_LIST,      VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,     VK_TRUE,  0 },
-        { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,  VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_TRUE,  0 },
-        { }, { }, { }, { }, // Random gap that exists for no reason
-        { VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,       VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,      VK_TRUE,  0 },
-        { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,   VK_FALSE, 0 },
-        { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,  VK_TRUE,  0 },
-      }};
-
-      iaState = s_iaStates[uint32_t(topology)];
-    } else if (topology >= D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST
-            && topology <= D3D11_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST) {
-      // The number of control points per patch can be inferred from the enum value in D3D11
-      uint32_t vertexCount = uint32_t(topology - D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1);
-      iaState = { VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, VK_FALSE, vertexCount };
-    }
-    
-    EmitCs([iaState] (DxvkContext* ctx) {
-      ctx->setInputAssemblyState(iaState);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitBlendState() {
-    if (m_state.om.cbState != nullptr) {
-      EmitCs([
-        cBlendState = m_state.om.cbState,
-        cSampleMask = m_state.om.sampleMask
-      ] (DxvkContext* ctx) {
-        cBlendState->BindToContext(ctx, cSampleMask);
-      });
-    } else {
-      EmitCs([
-        cSampleMask = m_state.om.sampleMask
-      ] (DxvkContext* ctx) {
-        DxvkBlendMode cbState;
-        DxvkLogicOpState loState;
-        DxvkMultisampleState msState;
-        InitDefaultBlendState(&cbState, &loState, &msState, cSampleMask);
-
-        for (uint32_t i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-          ctx->setBlendMode(i, cbState);
-
-        ctx->setLogicOpState(loState);
-        ctx->setMultisampleState(msState);
-      });
-    }
-  }
-  
-  
-  void D3D11DeviceContext::EmitBlendFactor() {
-    EmitCs([
-      cBlendConstants = DxvkBlendConstants {
-        m_state.om.blendFactor[0], m_state.om.blendFactor[1],
-        m_state.om.blendFactor[2], m_state.om.blendFactor[3] }
-    ] (DxvkContext* ctx) {
-      ctx->setBlendConstants(cBlendConstants);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitDepthStencilState() {
-    if (m_state.om.dsState != nullptr) {
-      EmitCs([
-        cDepthStencilState = m_state.om.dsState
-      ] (DxvkContext* ctx) {
-        cDepthStencilState->BindToContext(ctx);
-      });
-    } else {
-      EmitCs([] (DxvkContext* ctx) {
-        DxvkDepthStencilState dsState;
-        InitDefaultDepthStencilState(&dsState);
-
-        ctx->setDepthStencilState(dsState);
-      });
-    }
-  }
-  
-  
-  void D3D11DeviceContext::EmitStencilRef() {
-    EmitCs([
-      cStencilRef = m_state.om.stencilRef
-    ] (DxvkContext* ctx) {
-      ctx->setStencilReference(cStencilRef);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitRasterizerState() {
-    if (m_state.rs.state != nullptr) {
-      EmitCs([
-        cRasterizerState = m_state.rs.state
-      ] (DxvkContext* ctx) {
-        cRasterizerState->BindToContext(ctx);
-      });
-    } else {
-      EmitCs([] (DxvkContext* ctx) {
-        DxvkRasterizerState rsState;
-        InitDefaultRasterizerState(&rsState);
-
-        ctx->setRasterizerState(rsState);
-      });
-    }
-  }
-  
-  
-  void D3D11DeviceContext::EmitViewportState() {
-    std::array<VkViewport, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports;
-    std::array<VkRect2D,   D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors;
-
-    // The backend can't handle a viewport count of zero,
-    // so we should at least specify one empty viewport
-    uint32_t viewportCount = m_state.rs.numViewports;
-
-    if (unlikely(!viewportCount)) {
-      viewportCount = 1;
-      viewports[0] = VkViewport();
-      scissors [0] = VkRect2D();
-    }
-
-    // D3D11's coordinate system has its origin in the bottom left,
-    // but the viewport coordinates are aligned to the top-left
-    // corner so we can get away with flipping the viewport.
-    for (uint32_t i = 0; i < m_state.rs.numViewports; i++) {
-      const D3D11_VIEWPORT& vp = m_state.rs.viewports[i];
-      
-      viewports[i] = VkViewport {
-        vp.TopLeftX, vp.Height + vp.TopLeftY,
-        vp.Width,   -vp.Height,
-        vp.MinDepth, vp.MaxDepth,
-      };
-    }
-    
-    // Scissor rectangles. Vulkan does not provide an easy way
-    // to disable the scissor test, so we'll have to set scissor
-    // rects that are at least as large as the framebuffer.
-    bool enableScissorTest = false;
-    
-    if (m_state.rs.state != nullptr) {
-      D3D11_RASTERIZER_DESC rsDesc;
-      m_state.rs.state->GetDesc(&rsDesc);
-      enableScissorTest = rsDesc.ScissorEnable;
-    }
-    
-    for (uint32_t i = 0; i < m_state.rs.numViewports; i++) {
-      if (!enableScissorTest) {
-        scissors[i] = VkRect2D {
-          VkOffset2D { 0, 0 },
-          VkExtent2D {
-            D3D11_VIEWPORT_BOUNDS_MAX,
-            D3D11_VIEWPORT_BOUNDS_MAX } };
-      } else if (i >= m_state.rs.numScissors) {
-        scissors[i] = VkRect2D {
-          VkOffset2D { 0, 0 },
-          VkExtent2D { 0, 0 } };
-      } else {
-        D3D11_RECT sr = m_state.rs.scissors[i];
-        
-        VkOffset2D srPosA;
-        srPosA.x = std::max<int32_t>(0, sr.left);
-        srPosA.y = std::max<int32_t>(0, sr.top);
-        
-        VkOffset2D srPosB;
-        srPosB.x = std::max<int32_t>(srPosA.x, sr.right);
-        srPosB.y = std::max<int32_t>(srPosA.y, sr.bottom);
-        
-        VkExtent2D srSize;
-        srSize.width  = uint32_t(srPosB.x - srPosA.x);
-        srSize.height = uint32_t(srPosB.y - srPosA.y);
-        
-        scissors[i] = VkRect2D { srPosA, srSize };
-      }
-    }
-    
-    if (likely(viewportCount == 1)) {
-      EmitCs([
-        cViewport = viewports[0],
-        cScissor  = scissors[0]
-      ] (DxvkContext* ctx) {
-        ctx->setViewports(1,
-          &cViewport,
-          &cScissor);
-      });
-    } else {
-      EmitCs([
-        cViewportCount = viewportCount,
-        cViewports     = viewports,
-        cScissors      = scissors
-      ] (DxvkContext* ctx) {
-        ctx->setViewports(
-          cViewportCount,
-          cViewports.data(),
-          cScissors.data());
-      });
-    }
-  }
-
-  
-  template<DxbcProgramType ShaderStage>
-  void D3D11DeviceContext::EmitShader(
-    const D3D11CommonShader*    pShaderModule) {
-    // Bind the shader and the ICB at once
-    EmitCs([
-      cSlice  = pShaderModule           != nullptr
-             && pShaderModule->GetIcb() != nullptr
-        ? DxvkBufferSlice(pShaderModule->GetIcb())
-        : DxvkBufferSlice(),
-      cShader = pShaderModule != nullptr
-        ? pShaderModule->GetShader()
-        : nullptr
-    ] (DxvkContext* ctx) {
-      VkShaderStageFlagBits stage = GetShaderStage(ShaderStage);
-
-      uint32_t slotId = computeConstantBufferBinding(ShaderStage,
-        D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT);
-
-      ctx->bindShader        (stage,  cShader);
-      ctx->bindResourceBuffer(slotId, cSlice);
-    });
-  }
-
-
-  void D3D11DeviceContext::EmitFramebuffer() {
-    DxvkRenderTargets attachments;
-    
-    // D3D11 doesn't have the concept of a framebuffer object,
-    // so we'll just create a new one every time the render
-    // target bindings are updated. Set up the attachments.
-    for (UINT i = 0; i < m_state.om.renderTargetViews.size(); i++) {
-      if (m_state.om.renderTargetViews[i] != nullptr) {
-        attachments.color[i] = {
-          m_state.om.renderTargetViews[i]->GetImageView(),
-          m_state.om.renderTargetViews[i]->GetRenderLayout() };
-      }
-    }
-    
-    if (m_state.om.depthStencilView != nullptr) {
-      attachments.depth = {
-        m_state.om.depthStencilView->GetImageView(),
-        m_state.om.depthStencilView->GetRenderLayout() };
-    }
-    
-    // Create and bind the framebuffer object to the context
-    EmitCs([
-      cAttachments = std::move(attachments)
-    ] (DxvkContext* ctx) {
-      ctx->bindRenderTargets(cAttachments);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::BindDrawBuffers(
-          D3D11Buffer*                     pBufferForArgs,
-          D3D11Buffer*                     pBufferForCount) {
-    EmitCs([
-      cArgBuffer = pBufferForArgs  ? pBufferForArgs->GetBufferSlice()  : DxvkBufferSlice(),
-      cCntBuffer = pBufferForCount ? pBufferForCount->GetBufferSlice() : DxvkBufferSlice()
-    ] (DxvkContext* ctx) {
-      ctx->bindDrawBuffers(cArgBuffer, cCntBuffer);
-    });
-  }
-
-
-  void D3D11DeviceContext::EmitVertexBuffer(
-          UINT                              Slot,
-          D3D11Buffer*                      pBuffer,
-          UINT                              Offset,
-          UINT                              Stride) {
-    EmitCs([
-      cSlotId       = Slot,
-      cBufferSlice  = pBuffer != nullptr ? pBuffer->GetBufferSlice(Offset) : DxvkBufferSlice(),
-      cStride       = Stride
-    ] (DxvkContext* ctx) {
-      ctx->bindVertexBuffer(cSlotId, cBufferSlice, cStride);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitIndexBuffer(
-          D3D11Buffer*                      pBuffer,
-          UINT                              Offset,
-          DXGI_FORMAT                       Format) {
-    VkIndexType indexType = Format == DXGI_FORMAT_R16_UINT
-      ? VK_INDEX_TYPE_UINT16
-      : VK_INDEX_TYPE_UINT32;
-    
-    EmitCs([
-      cBufferSlice  = pBuffer != nullptr ? pBuffer->GetBufferSlice(Offset) : DxvkBufferSlice(),
-      cIndexType    = indexType
-    ] (DxvkContext* ctx) {
-      ctx->bindIndexBuffer(cBufferSlice, cIndexType);
-    });
-  }
-  
-
-  void D3D11DeviceContext::BindXfbBuffer(
-          UINT                              Slot,
-          D3D11Buffer*                      pBuffer,
-          UINT                              Offset) {
-    DxvkBufferSlice bufferSlice;
-    DxvkBufferSlice counterSlice;
-    
-    if (pBuffer != nullptr) {
-      bufferSlice  = pBuffer->GetBufferSlice();
-      counterSlice = pBuffer->GetSOCounter();
-    }
-
-    EmitCs([
-      cSlotId       = Slot,
-      cOffset       = Offset,
-      cBufferSlice  = bufferSlice,
-      cCounterSlice = counterSlice
-    ] (DxvkContext* ctx) {
-      if (cCounterSlice.defined() && cOffset != ~0u) {
-        ctx->updateBuffer(
-          cCounterSlice.buffer(),
-          cCounterSlice.offset(),
-          sizeof(cOffset),
-          &cOffset);
-      }
-
-      ctx->bindXfbBuffer(cSlotId, cBufferSlice, cCounterSlice);
-    });
-  }
-
-
-  void D3D11DeviceContext::EmitConstantBuffer(
-          UINT                              Slot,
-          D3D11Buffer*                      pBuffer,
-          UINT                              Offset,
-          UINT                              Length) {
-    // Align down to minUniformBufferOffsetAlignment (64B = 4 float4 on this GPU).
-    // D3D11 spec requires pFirstConstant to be 16-aligned (256B) so rounding is
-    // a no-op for well-formed input; defends against misaligned offsets reaching
-    // Vulkan and tripping VUID-01971 -> GPU hang.
-    constexpr UINT kAlignFloat4 = 4;
-    UINT alignedOffset = Offset & ~(kAlignFloat4 - 1);
-    UINT alignedLength = Length + (Offset - alignedOffset);
-
-    EmitCs([
-      cSlotId      = Slot,
-      cBufferSlice = alignedLength ? pBuffer->GetBufferSlice(16 * alignedOffset, 16 * alignedLength) : DxvkBufferSlice()
-    ] (DxvkContext* ctx) {
-      ctx->bindResourceBuffer(cSlotId, cBufferSlice);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitSampler(
-          UINT                              Slot,
-          D3D11SamplerState*                pSampler) {
-    EmitCs([
-      cSlotId   = Slot,
-      cSampler  = pSampler != nullptr ? pSampler->GetDXVKSampler() : nullptr
-    ] (DxvkContext* ctx) {
-      ctx->bindResourceSampler(cSlotId, cSampler);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::EmitShaderResource(
-          UINT                              Slot,
-          D3D11ShaderResourceView*          pResource) {
-    EmitCs([
-      cSlotId     = Slot,
-      cImageView  = pResource != nullptr ? pResource->GetImageView()  : nullptr,
-      cBufferView = pResource != nullptr ? pResource->GetBufferView() : nullptr
-    ] (DxvkContext* ctx) {
-      ctx->bindResourceView(cSlotId, cImageView, cBufferView);
-    });
-  }
-  
-  
-  void D3D11DeviceContext::BindUnorderedAccessView(
-          UINT                              UavSlot,
-          D3D11UnorderedAccessView*         pUav,
-          UINT                              CtrSlot,
-          UINT                              Counter) {
-    EmitCs([
-      cUavSlotId    = UavSlot,
-      cCtrSlotId    = CtrSlot,
-      cImageView    = pUav != nullptr ? pUav->GetImageView()    : nullptr,
-      cBufferView   = pUav != nullptr ? pUav->GetBufferView()   : nullptr,
-      cCounterSlice = pUav != nullptr ? pUav->GetCounterSlice() : DxvkBufferSlice(),
-      cCounterValue = Counter
-    ] (DxvkContext* ctx) {
-      if (cCounterSlice.defined() && cCounterValue != ~0u) {
-        ctx->updateBuffer(
-          cCounterSlice.buffer(),
-          cCounterSlice.offset(),
-          sizeof(uint32_t),
-          &cCounterValue);
-      }
-
-      ctx->bindResourceView   (cUavSlotId, cImageView, cBufferView);
-      ctx->bindResourceBuffer (cCtrSlotId, cCounterSlice);
-    });
-  }
-  
-  
   void D3D11DeviceContext::CopyBuffer(
           D3D11Buffer*                      pDstBuffer,
           VkDeviceSize                      DstOffset,
@@ -3650,6 +2862,8 @@ namespace dxvk {
 
     ByteCount = std::min(dstLength - DstOffset, ByteCount);
     ByteCount = std::min(srcLength - SrcOffset, ByteCount);
+    if (D3D11Native* const native = D3D11Native::get())
+      native->updateBuffer(pDstBuffer, 0, 0, nullptr);
 
     EmitCs([
       cDstBuffer = pDstBuffer->GetBufferSlice(DstOffset, ByteCount),
@@ -3686,6 +2900,13 @@ namespace dxvk {
     const VkImageSubresourceLayers*         pSrcLayers,
           VkOffset3D                        SrcOffset,
           VkExtent3D                        SrcExtent) {
+    if (D3D11Native* const native = D3D11Native::get()) {
+      const D3D11_BOX box = { UINT(SrcOffset.x), UINT(SrcOffset.y), UINT(SrcOffset.z),
+        UINT(SrcOffset.x) + SrcExtent.width, UINT(SrcOffset.y) + SrcExtent.height, UINT(SrcOffset.z) + SrcExtent.depth };
+      if (GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && native->copy(this, pDstTexture, *pDstLayers, DstOffset, pSrcTexture, *pSrcLayers, box))
+        return;
+      native->updateTexture(pDstTexture, 0, nullptr, nullptr, 0, 0);
+    }
     // Image formats must be size-compatible
     auto dstFormatInfo = imageFormatInfo(pDstTexture->GetPackedFormat());
     auto srcFormatInfo = imageFormatInfo(pSrcTexture->GetPackedFormat());
@@ -3959,6 +3180,8 @@ namespace dxvk {
           UINT                              Length,
     const void*                             pSrcData) {
     DxvkBufferSlice bufferSlice = pDstBuffer->GetBufferSlice(Offset, Length);
+    if (D3D11Native* const native = D3D11Native::get())
+      native->updateBuffer(pDstBuffer, Offset, Length, GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? pSrcData : nullptr);
 
     if (Length <= 1024 && !(Offset & 0x3) && !(Length & 0x3)) {
       // The backend has special code paths for small buffer updates,
@@ -4040,6 +3263,9 @@ namespace dxvk {
       Logger::err("D3D11: UpdateSubresource1: Unaligned region");
       return;
     }
+
+    if (D3D11Native* const native = D3D11Native::get())
+      native->updateTexture(pDstTexture, DstSubresource, pDstBox, GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? pSrcData : nullptr, SrcRowPitch, SrcDepthPitch);
 
     auto stagingSlice = AllocStagingBuffer(util::computeImageDataSize(packedFormat, extent));
 
@@ -4148,23 +3374,7 @@ namespace dxvk {
   }
 
 
-  void D3D11DeviceContext::SetDrawBuffers(
-          ID3D11Buffer*                     pBufferForArgs,
-          ID3D11Buffer*                     pBufferForCount) {
-    auto argBuffer = static_cast<D3D11Buffer*>(pBufferForArgs);
-    auto cntBuffer = static_cast<D3D11Buffer*>(pBufferForCount);
-
-    if (m_state.id.argBuffer != argBuffer
-     || m_state.id.cntBuffer != cntBuffer) {
-      m_state.id.argBuffer = argBuffer;
-      m_state.id.cntBuffer = cntBuffer;
-
-      BindDrawBuffers(argBuffer, cntBuffer);
-    }
-  }
-
-
-  template<DxbcProgramType ShaderStage>
+  template<D3D11Stage ShaderStage>
   void D3D11DeviceContext::SetConstantBuffers(
           D3D11ConstantBufferBindings&      Bindings,
           UINT                              StartSlot,
@@ -4184,14 +3394,12 @@ namespace dxvk {
         Bindings[StartSlot + i].constantOffset = 0;
         Bindings[StartSlot + i].constantCount  = constantCount;
         Bindings[StartSlot + i].constantBound  = constantCount;
-        
-        BindConstantBuffer(ShaderStage, StartSlot + i);
       }
     }
   }
   
   
-  template<DxbcProgramType ShaderStage>
+  template<D3D11Stage ShaderStage>
   void D3D11DeviceContext::SetConstantBuffers1(
           D3D11ConstantBufferBindings&      Bindings,
           UINT                              StartSlot,
@@ -4242,14 +3450,12 @@ namespace dxvk {
         Bindings[StartSlot + i].constantOffset = constantOffset;
         Bindings[StartSlot + i].constantCount  = constantCount;
         Bindings[StartSlot + i].constantBound  = constantBound;
-        
-        BindConstantBuffer(ShaderStage, StartSlot + i);
       }
     }
   }
   
   
-  template<DxbcProgramType ShaderStage>
+  template<D3D11Stage ShaderStage>
   void D3D11DeviceContext::SetSamplers(
           D3D11SamplerBindings&             Bindings,
           UINT                              StartSlot,
@@ -4260,13 +3466,12 @@ namespace dxvk {
       
       if (Bindings[StartSlot + i] != sampler) {
         Bindings[StartSlot + i] = sampler;
-        BindSampler(ShaderStage, StartSlot + i);
       }
     }
   }
   
   
-  template<DxbcProgramType ShaderStage>
+  template<D3D11Stage ShaderStage>
   void D3D11DeviceContext::SetShaderResources(
           D3D11ShaderResourceBindings&      Bindings,
           UINT                              StartSlot,
@@ -4287,7 +3492,6 @@ namespace dxvk {
         }
 
         Bindings.views[StartSlot + i] = resView;
-        BindShaderResource(ShaderStage, StartSlot + i);
       }
     }
   }
@@ -4350,142 +3554,6 @@ namespace dxvk {
   }
 
 
-  void D3D11DeviceContext::ResetState() {
-    m_dirtyState         = 0u;
-    m_dirtyVertexBuffers = 0u;
-    m_dirtyStages        = { };
-
-    EmitCs([] (DxvkContext* ctx) {
-      // Reset render targets
-      ctx->bindRenderTargets(DxvkRenderTargets());
-
-      // Reset vertex input state
-      ctx->setInputLayout(0, nullptr, 0, nullptr);
-
-      // Reset render states
-      DxvkInputAssemblyState iaState;
-      InitDefaultPrimitiveTopology(&iaState);
-
-      DxvkDepthStencilState dsState;
-      InitDefaultDepthStencilState(&dsState);
-
-      DxvkRasterizerState rsState;
-      InitDefaultRasterizerState(&rsState);
-
-      DxvkBlendMode cbState;
-      DxvkLogicOpState loState;
-      DxvkMultisampleState msState;
-      InitDefaultBlendState(&cbState, &loState, &msState, D3D11_DEFAULT_SAMPLE_MASK);
-
-      ctx->setInputAssemblyState(iaState);
-      ctx->setDepthStencilState(dsState);
-      ctx->setRasterizerState(rsState);
-      ctx->setLogicOpState(loState);
-      ctx->setMultisampleState(msState);
-
-      for (uint32_t i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-        ctx->setBlendMode(i, cbState);
-
-      // Reset dynamic states
-      ctx->setBlendConstants(DxvkBlendConstants { 1.0f, 1.0f, 1.0f, 1.0f });
-      ctx->setStencilReference(D3D11_DEFAULT_STENCIL_REFERENCE);
-
-      // Reset viewports
-      auto viewport = VkViewport();
-      auto scissor  = VkRect2D();
-
-      ctx->setViewports(1, &viewport, &scissor);
-
-      // Unbind indirect draw buffer
-      ctx->bindDrawBuffers(DxvkBufferSlice(), DxvkBufferSlice());
-
-      // Unbind index and vertex buffers
-      ctx->bindIndexBuffer(DxvkBufferSlice(), VK_INDEX_TYPE_UINT32);
-
-      for (uint32_t i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++)
-        ctx->bindVertexBuffer(i, DxvkBufferSlice(), 0);
-
-      // Unbind transform feedback buffers
-      for (uint32_t i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
-        ctx->bindXfbBuffer(i, DxvkBufferSlice(), DxvkBufferSlice());
-
-      // Unbind per-shader stage resources
-      for (uint32_t i = 0; i < 6; i++) {
-        auto programType = DxbcProgramType(i);
-        ctx->bindShader(GetShaderStage(programType), nullptr);
-
-        // Unbind constant buffers, including the shader's ICB
-        auto cbSlotId = computeConstantBufferBinding(programType, 0);
-
-        for (uint32_t j = 0; j <= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; j++)
-          ctx->bindResourceBuffer(cbSlotId + j, DxvkBufferSlice());
-
-        // Unbind shader resource views
-        auto srvSlotId = computeSrvBinding(programType, 0);
-
-        for (uint32_t j = 0; j < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; j++)
-          ctx->bindResourceView(srvSlotId + j, nullptr, nullptr);
-
-        // Unbind texture samplers
-        auto samplerSlotId = computeSamplerBinding(programType, 0);
-
-        for (uint32_t j = 0; j < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; j++)
-          ctx->bindResourceSampler(samplerSlotId + j, nullptr);
-
-        // Unbind UAVs for supported stages
-        if (programType == DxbcProgramType::PixelShader
-         || programType == DxbcProgramType::ComputeShader) {
-          auto uavSlotId = computeUavBinding(programType, 0);
-          auto ctrSlotId = computeUavCounterBinding(programType, 0);
-
-          for (uint32_t j = 0; j < D3D11_1_UAV_SLOT_COUNT; j++) {
-            ctx->bindResourceView   (uavSlotId, nullptr, nullptr);
-            ctx->bindResourceBuffer (ctrSlotId, DxvkBufferSlice());
-          }
-        }
-      }
-    });
-  }
-
-
-  void D3D11DeviceContext::RestoreState() {
-    m_dirtyState         = DirtyAll;
-    m_dirtyVertexBuffers = uint32_t((1ull << D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) - 1ull);
-
-    for (DirtyStage& stage : m_dirtyStages) {
-      stage.shader          = 1u;
-      stage.constantBuffers = (1u << D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) - 1u;
-      stage.samplers        = (1u << D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) - 1u;
-      stage.resources.fill(~0u);
-    }
-
-    BindDrawBuffers(
-      m_state.id.argBuffer.ptr(),
-      m_state.id.cntBuffer.ptr());
-
-    for (uint32_t i = 0; i < m_state.so.targets.size(); i++)
-      BindXfbBuffer(i, m_state.so.targets[i].buffer.ptr(), ~0u);
-
-    RestoreUnorderedAccessViews<DxbcProgramType::PixelShader>   (m_state.ps.unorderedAccessViews);
-    RestoreUnorderedAccessViews<DxbcProgramType::ComputeShader> (m_state.cs.unorderedAccessViews);
-  }
-  
-  
-  template<DxbcProgramType Stage>
-  void D3D11DeviceContext::RestoreUnorderedAccessViews(
-          D3D11UnorderedAccessBindings&     Bindings) {
-    uint32_t uavSlotId = computeUavBinding       (Stage, 0);
-    uint32_t ctrSlotId = computeUavCounterBinding(Stage, 0);
-    
-    for (uint32_t i = 0; i < Bindings.size(); i++) {
-      BindUnorderedAccessView(
-        uavSlotId + i,
-        Bindings[i].ptr(),
-        ctrSlotId + i, ~0u);
-    }
-  }
-
-
   bool D3D11DeviceContext::TestRtvUavHazards(
           UINT                              NumRTVs,
           ID3D11RenderTargetView* const*    ppRTVs,
@@ -4529,12 +3597,12 @@ namespace dxvk {
   }
 
   
-  template<DxbcProgramType ShaderStage>
+  template<D3D11Stage ShaderStage>
   bool D3D11DeviceContext::TestSrvHazards(
           D3D11ShaderResourceView*          pView) {
     bool hazard = false;
 
-    if (ShaderStage == DxbcProgramType::ComputeShader) {
+    if (ShaderStage == D3D11Stage::ComputeShader) {
       int32_t uav = m_state.cs.uavMask.findNext(0);
 
       while (uav >= 0 && !hazard) {
@@ -4555,7 +3623,7 @@ namespace dxvk {
   }
 
 
-  template<DxbcProgramType ShaderStage, typename T>
+  template<D3D11Stage ShaderStage, typename T>
   void D3D11DeviceContext::ResolveSrvHazards(
           T*                                pView,
           D3D11ShaderResourceBindings&      Bindings) {
@@ -4570,8 +3638,6 @@ namespace dxvk {
         if (unlikely(hazard)) {
           Bindings.views[srvId] = nullptr;
           Bindings.hazardous.clr(srvId);
-
-          BindShaderResource(ShaderStage, uint32_t(srvId));
         }
       } else {
         // Avoid further redundant iterations
@@ -4587,7 +3653,7 @@ namespace dxvk {
   void D3D11DeviceContext::ResolveCsSrvHazards(
           T*                                pView) {
     if (!pView) return;
-    ResolveSrvHazards<DxbcProgramType::ComputeShader>  (pView, m_state.cs.shaderResources);
+    ResolveSrvHazards<D3D11Stage::ComputeShader>  (pView, m_state.cs.shaderResources);
   }
 
 
@@ -4595,11 +3661,11 @@ namespace dxvk {
   void D3D11DeviceContext::ResolveOmSrvHazards(
           T*                                pView) {
     if (!pView) return;
-    ResolveSrvHazards<DxbcProgramType::VertexShader>   (pView, m_state.vs.shaderResources);
-    ResolveSrvHazards<DxbcProgramType::HullShader>     (pView, m_state.hs.shaderResources);
-    ResolveSrvHazards<DxbcProgramType::DomainShader>   (pView, m_state.ds.shaderResources);
-    ResolveSrvHazards<DxbcProgramType::GeometryShader> (pView, m_state.gs.shaderResources);
-    ResolveSrvHazards<DxbcProgramType::PixelShader>    (pView, m_state.ps.shaderResources);
+    ResolveSrvHazards<D3D11Stage::VertexShader>   (pView, m_state.vs.shaderResources);
+    ResolveSrvHazards<D3D11Stage::HullShader>     (pView, m_state.hs.shaderResources);
+    ResolveSrvHazards<D3D11Stage::DomainShader>   (pView, m_state.ds.shaderResources);
+    ResolveSrvHazards<D3D11Stage::GeometryShader> (pView, m_state.gs.shaderResources);
+    ResolveSrvHazards<D3D11Stage::PixelShader>    (pView, m_state.ps.shaderResources);
   }
 
   
@@ -4631,16 +3697,9 @@ namespace dxvk {
     if (!pView || !pView->HasBindFlag(D3D11_BIND_UNORDERED_ACCESS))
       return;
 
-    uint32_t uavSlotId = computeUavBinding       (DxbcProgramType::PixelShader, 0);
-    uint32_t ctrSlotId = computeUavCounterBinding(DxbcProgramType::PixelShader, 0);
-
     for (uint32_t i = 0; i < m_state.om.maxUav; i++) {
       if (CheckViewOverlap(pView, m_state.ps.unorderedAccessViews[i].ptr())) {
         m_state.ps.unorderedAccessViews[i] = nullptr;
-
-        BindUnorderedAccessView(
-          uavSlotId + i, nullptr,
-          ctrSlotId + i, ~0u);
       }
     }
   }

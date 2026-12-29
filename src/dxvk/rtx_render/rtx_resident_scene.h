@@ -309,6 +309,7 @@ namespace dxvk {
     static ServeVerdict judge(const Record* rec, uint32_t frame, const ServeDraw& draw);
 
     void detachRecord(uint64_t key, Record& record);
+    void forgetSources(uint64_t key, Record& record);
 
     std::unordered_map<uint64_t, Record> m_records;
     std::unordered_map<const RtInstance*, std::unordered_set<uint64_t>> m_instanceRecords;
@@ -318,6 +319,7 @@ namespace dxvk {
     // place. Drained by onFrameEnd. May hold a key twice or a key since rebuilt
     // -- the sweep re-checks both.
     std::vector<uint64_t> m_invalidKeys;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> m_sources;   // buffer -> keys of the records built from it
     std::unordered_set<uint64_t> m_held;   // keys of the held records
     std::vector<uint64_t> m_lost;          // held records that died, until takeLost()
   };

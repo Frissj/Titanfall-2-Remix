@@ -210,15 +210,37 @@ namespace dxvk {
                        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     }
     
+    // The picture is shared with the D3D11 that draws the interface into it.
+    D3D11Native* const shares = (DxgiUsage & DXGI_USAGE_BACK_BUFFER) && vkImage == VK_NULL_HANDLE && m_desc.SampleDesc.Count == 1
+      ? D3D11Native::get(m_device->GetDXVKDevice()) : nullptr;
+    if (shares != nullptr) {
+      const DXGI_FORMAT format = m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_TYPELESS
+        : m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_TYPELESS : m_desc.Format;
+      if (const HANDLE handle = shares->share(m_desc.Width, m_desc.Height, format, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, native.texture)) {
+        imageInfo.sharing.mode = DxvkSharedHandleMode::Import;
+        imageInfo.sharing.type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        imageInfo.sharing.handle = handle;
+        imageInfo.layout = VK_IMAGE_LAYOUT_GENERAL;
+        native.shared = true;
+        native.stale = false;
+      }
+    }
+
     if (vkImage == VK_NULL_HANDLE)
       m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties, DxvkMemoryStats::Category::AppTexture, "d3d11 texture");
     else
       m_image = m_device->GetDXVKDevice()->createImageFromVkImage(imageInfo, vkImage);
+
+    if (native.shared) {
+      CloseHandle(imageInfo.sharing.handle);
+      shares->adopt(m_image);
+    }
   }
   
   
   D3D11CommonTexture::~D3D11CommonTexture() {
-    
+    if (native.shared)
+      D3D11Native::get()->forget(m_image);
   }
   
   

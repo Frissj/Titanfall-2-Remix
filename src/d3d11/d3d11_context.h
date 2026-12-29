@@ -9,7 +9,6 @@
 #include "d3d11_device_lock.h"
 
 #include "d3d11_annotation.h"
-#include "d3d11_cmd.h"
 #include "d3d11_context_ext.h"
 #include "d3d11_context_state.h"
 #include "d3d11_device_child.h"
@@ -26,6 +25,7 @@ namespace dxvk {
     friend class D3D11UserDefinedAnnotation;
     friend class D3D11SwapChain;
     friend class D3D11Rtx;
+    friend class D3D11Native;
     friend struct RemixAPIPrivateAccessor;
 
     constexpr static VkDeviceSize StagingBufferSize = 4ull << 20;
@@ -710,128 +710,11 @@ namespace dxvk {
     DxvkCsChunkRef              m_csChunk;
 
     D3D11ContextState           m_state;
-    D3D11CmdData*               m_cmdData;
 
     // Rebuilt in place around a live patch, so m_rtx never moves.
     livestate::ReloadBlock<D3D11Rtx, 1024 * 1024> m_rtxBlock;
     D3D11Rtx&                   m_rtx;
     
-    // What the game changed in m_state and the render thread was not told yet. It is told when something is really drawn
-    // or dispatched, and then only of what is different by then. The scene is traced from the engine's own data, so most
-    // of what the game binds is never drawn with: that costs a bit in here and nothing else.
-    // Not in here, because they do more than bind: unordered access views, stream output and indirect arguments.
-    enum DirtyState : uint32_t {
-      DirtyFramebuffer       = 1u << 0,
-      DirtyInputLayout       = 1u << 1,
-      DirtyPrimitiveTopology = 1u << 2,
-      DirtyBlendState        = 1u << 3,
-      DirtyBlendFactor       = 1u << 4,
-      DirtyDepthStencilState = 1u << 5,
-      DirtyStencilRef        = 1u << 6,
-      DirtyRasterizerState   = 1u << 7,
-      DirtyViewportState     = 1u << 8,
-      DirtyIndexBuffer       = 1u << 9,
-      DirtyAll               = (1u << 10) - 1u,
-    };
-
-    struct DirtyStage {
-      uint32_t shader          = 0u;
-      uint32_t constantBuffers = 0u;
-      uint32_t samplers        = 0u;
-      std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT / 32> resources = { };
-    };
-
-    uint32_t                  m_dirtyState         = 0u;
-    uint32_t                  m_dirtyVertexBuffers = 0u;
-    std::array<DirtyStage, 6> m_dirtyStages        = { };
-
-    void ApplyInputLayout()       { m_dirtyState |= DirtyInputLayout; }
-    void ApplyPrimitiveTopology() { m_dirtyState |= DirtyPrimitiveTopology; }
-    void ApplyBlendState()        { m_dirtyState |= DirtyBlendState; }
-    void ApplyBlendFactor()       { m_dirtyState |= DirtyBlendFactor; }
-    void ApplyDepthStencilState() { m_dirtyState |= DirtyDepthStencilState; }
-    void ApplyStencilRef()        { m_dirtyState |= DirtyStencilRef; }
-    void ApplyRasterizerState()   { m_dirtyState |= DirtyRasterizerState; }
-    void ApplyViewportState()     { m_dirtyState |= DirtyViewportState; }
-    void BindFramebuffer()        { m_dirtyState |= DirtyFramebuffer; }
-    void BindIndexBuffer()        { m_dirtyState |= DirtyIndexBuffer; }
-    void BindVertexBuffer(UINT Slot) { m_dirtyVertexBuffers |= 1u << Slot; }
-
-    void BindShader        (DxbcProgramType Stage)            { m_dirtyStages[uint32_t(Stage)].shader = 1u; }
-    void BindConstantBuffer(DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].constantBuffers |= 1u << Slot; }
-    void BindSampler       (DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].samplers |= 1u << Slot; }
-    void BindShaderResource(DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].resources[Slot / 32u] |= 1u << (Slot % 32u); }
-
-    // Call before anything is recorded that uses what the game has bound.
-    void FlushDrawState();
-    void FlushDispatchState();
-
-    template<DxbcProgramType ShaderStage, typename T>
-    void FlushStage(
-      const T&                                State);
-
-    void EmitInputLayout();
-
-    void EmitPrimitiveTopology();
-
-    void EmitBlendState();
-
-    void EmitBlendFactor();
-
-    void EmitDepthStencilState();
-
-    void EmitStencilRef();
-
-    void EmitRasterizerState();
-
-    void EmitViewportState();
-
-    template<DxbcProgramType ShaderStage>
-    void EmitShader(
-      const D3D11CommonShader*                pShaderModule);
-
-    void EmitFramebuffer();
-
-    void BindDrawBuffers(
-            D3D11Buffer*                      pBufferForArgs,
-            D3D11Buffer*                      pBufferForCount);
-
-    void EmitVertexBuffer(
-            UINT                              Slot,
-            D3D11Buffer*                      pBuffer,
-            UINT                              Offset,
-            UINT                              Stride);
-
-    void EmitIndexBuffer(
-            D3D11Buffer*                      pBuffer,
-            UINT                              Offset,
-            DXGI_FORMAT                       Format);
-
-    void BindXfbBuffer(
-            UINT                              Slot,
-            D3D11Buffer*                      pBuffer,
-            UINT                              Offset);
-
-    void EmitConstantBuffer(
-            UINT                              Slot,
-            D3D11Buffer*                      pBuffer,
-            UINT                              Offset,
-            UINT                              Length);
-
-    void EmitSampler(
-            UINT                              Slot,
-            D3D11SamplerState*                pSampler);
-
-    void EmitShaderResource(
-            UINT                              Slot,
-            D3D11ShaderResourceView*          pResource);
-
-    void BindUnorderedAccessView(
-            UINT                              UavSlot,
-            D3D11UnorderedAccessView*         pUav,
-            UINT                              CtrSlot,
-            UINT                              Counter);
-
     void CopyBuffer(
             D3D11Buffer*                      pDstBuffer,
             VkDeviceSize                      DstOffset,
@@ -941,18 +824,14 @@ namespace dxvk {
             VkExtent3D                        DstExtent,
             DxvkBufferSlice                   StagingBuffer);
 
-    void SetDrawBuffers(
-            ID3D11Buffer*                     pBufferForArgs,
-            ID3D11Buffer*                     pBufferForCount);
-    
-    template<DxbcProgramType ShaderStage>
+    template<D3D11Stage ShaderStage>
     void SetConstantBuffers(
             D3D11ConstantBufferBindings&      Bindings,
             UINT                              StartSlot,
             UINT                              NumBuffers,
             ID3D11Buffer* const*              ppConstantBuffers);
     
-    template<DxbcProgramType ShaderStage>
+    template<D3D11Stage ShaderStage>
     void SetConstantBuffers1(
             D3D11ConstantBufferBindings&      Bindings,
             UINT                              StartSlot,
@@ -961,14 +840,14 @@ namespace dxvk {
       const UINT*                             pFirstConstant,
       const UINT*                             pNumConstants);
     
-    template<DxbcProgramType ShaderStage>
+    template<D3D11Stage ShaderStage>
     void SetSamplers(
             D3D11SamplerBindings&             Bindings,
             UINT                              StartSlot,
             UINT                              NumSamplers,
             ID3D11SamplerState* const*        ppSamplers);
     
-    template<DxbcProgramType ShaderStage>
+    template<D3D11Stage ShaderStage>
     void SetShaderResources(
             D3D11ShaderResourceBindings&      Bindings,
             UINT                              StartSlot,
@@ -995,25 +874,17 @@ namespace dxvk {
             UINT                              NumSamplers,
             ID3D11SamplerState**              ppSamplers);
 
-    void ResetState();
-
-    void RestoreState();
-    
-    template<DxbcProgramType Stage>
-    void RestoreUnorderedAccessViews(
-            D3D11UnorderedAccessBindings&     Bindings);
-    
     bool TestRtvUavHazards(
             UINT                              NumRTVs,
             ID3D11RenderTargetView* const*    ppRTVs,
             UINT                              NumUAVs,
             ID3D11UnorderedAccessView* const* ppUAVs);
     
-    template<DxbcProgramType ShaderStage>
+    template<D3D11Stage ShaderStage>
     bool TestSrvHazards(
             D3D11ShaderResourceView*          pView);
 
-    template<DxbcProgramType ShaderStage, typename T>
+    template<D3D11Stage ShaderStage, typename T>
     void ResolveSrvHazards(
             T*                                pView,
             D3D11ShaderResourceBindings&      Bindings);
@@ -1070,27 +941,8 @@ namespace dxvk {
       return pShader != nullptr ? pShader->GetCommonShader() : nullptr;
     }
 
-    static uint32_t GetIndirectCommandStride(const D3D11CmdDrawIndirectData* cmdData, uint32_t offset, uint32_t minStride) {
-      if (likely(cmdData->stride))
-        return cmdData->offset + cmdData->count * cmdData->stride == offset ? cmdData->stride : 0;
-
-      uint32_t stride = offset - cmdData->offset;
-      return stride >= minStride && stride <= 32 ? stride : 0;
-    }
-
-    static bool ValidateDrawBufferSize(ID3D11Buffer* pBuffer, UINT Offset, UINT Size) {
-      UINT bufferSize = 0;
-
-      if (likely(pBuffer != nullptr))
-        bufferSize = static_cast<D3D11Buffer*>(pBuffer)->Desc()->ByteWidth;
-
-      return bufferSize >= Offset + Size;
-    }
-    
     template<typename Cmd>
     void EmitCs(Cmd&& command) {
-      m_cmdData = nullptr;
-
       if (unlikely(!m_csChunk->push(command))) {
         EmitCsChunk(std::move(m_csChunk));
         
@@ -1099,28 +951,10 @@ namespace dxvk {
       }
     }
 
-    template<typename M, typename Cmd, typename... Args>
-    M* EmitCsCmd(Cmd&& command, Args&&... args) {
-      M* data = m_csChunk->pushCmd<M, Cmd, Args...>(
-        command, std::forward<Args>(args)...);
-
-      if (unlikely(!data)) {
-        EmitCsChunk(std::move(m_csChunk));
-        
-        m_csChunk = AllocCsChunk();
-        data = m_csChunk->pushCmd<M, Cmd, Args...>(
-          command, std::forward<Args>(args)...);
-      }
-
-      m_cmdData = data;
-      return data;
-    }
-    
     void FlushCsChunk() {
       if (likely(!m_csChunk->empty())) {
         EmitCsChunk(std::move(m_csChunk));
         m_csChunk = AllocCsChunk();
-        m_cmdData = nullptr;
       }
     }
 

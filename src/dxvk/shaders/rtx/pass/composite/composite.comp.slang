@@ -44,6 +44,7 @@
 #include "rtx/algorithm/view_distance.slangh"
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
+#include "rtx/pass/composite/engine_fog.slangh"
 
 void preCompositeDebugView(uint2 pixelCoordinate, uint2 compactedCoordinate, bool pixelIsActive)
 {
@@ -441,16 +442,7 @@ vec3 integrateVolumetricTransmittance(
   return accumulatedTransmittance;
 }
 
-// The game's own distance fog, as its surface shaders apply it to their finished light
-// (read out of FS_dc9fe386c04fec32cd31d3f21339b64a94998ba1). Returns its colour and coverage.
-//
-//   k0 = density below the fog's bottom height, density above its top, top - bottom, most coverage
-//   k1 = fog colour, offset added to the distance
-//   k2 = colour added towards the sun, start of that
-//   k3 = sun direction, scale of that
-//   k4 = bottom height, top height, 1 / (top - bottom)
-//
-// ray goes from the camera to the surface. sky picks the 3D skybox camera's fog.
+// sky picks the 3D skybox camera's fog.
 vec4 calculateEngineFog(vec3 ray, bool sky)
 {
   EngineFogArgs fog = cb.engineFog;
@@ -458,32 +450,7 @@ vec4 calculateEngineFog(vec3 ray, bool sky)
   {
     fog = cb.engineSkyFog;
   }
-  if (!(fog.k0.w > 0.0f))
-  {
-    return vec4(0.0f);
-  }
-
-  const float eps = 1e-5f;
-  const float rayLength = length(ray);
-  const float cameraHeight = sky ? 0.0f : cameraGetWorldPosition(cb.camera).z;
-  const float surfaceHeight = cameraHeight + ray.z;
-  const float travelled = max(rayLength + fog.k1.w, eps);
-
-  // How much of the way lies below the bottom, between the two heights, and above the top.
-  const float high = max(surfaceHeight, cameraHeight);
-  const float low = min(surfaceHeight, cameraHeight);
-  const vec2 share = saturate((fog.k4.xy - low) / max(high - low, eps));
-  const float below = travelled * share.x;
-  const float between = travelled * share.y - below;
-  const float above = travelled - travelled * share.y;
-
-  const vec2 climb = saturate(vec2(high - low, low - fog.k4.x) * fog.k4.z) * fog.k0.z;
-  const float amount = (between * climb.x / travelled * 0.5f + climb.y + fog.k0.x) * between
-                     + above * fog.k0.y + below * fog.k0.x;
-  const float coverage = (1.0f - exp2(-amount)) * fog.k0.w;
-
-  const float towardsSun = saturate((dot(fog.k3.xyz, ray / max(rayLength, eps)) - fog.k2.w) * fog.k3.w);
-  return vec4(fog.k1.xyz + fog.k2.xyz * towardsSun * towardsSun, coverage);
+  return evalEngineFog(fog.k0, fog.k1, fog.k2, fog.k3, fog.k4, ray, sky ? 0.0f : cameraGetWorldPosition(cb.camera).z);
 }
 
 void applyVolumetricLighting(

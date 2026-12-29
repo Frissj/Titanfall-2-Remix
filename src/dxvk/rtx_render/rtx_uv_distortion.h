@@ -53,6 +53,9 @@ namespace dxvk {
     // and no coordinates at uv1. uv1X, uv1Y, uv1T = the first layer's colour, then the second's, both times their opacity;
     // uv2X, uv2Y = the second texture's place on the screen; uv2T, uv3X[0] = the first fresnel's bias, scale, sharpness;
     // uv3X[1], uv3Y = the second's; uv3T, intensity = the edge's colour, then its reach.
+    // With both scales 0, uv3Y[1] is a TwoTextureMode: 1 = uv2 is relative to the mesh's own coordinates, 2 = the layers
+    // are multiplied, 4 = it covers what is behind it with the textures' opacity times uv3X[1], 8 = it is solid,
+    // 16 = the second texture moves sideways, and 32 = down as fast, or 64 = up as fast.
 
     // Entry number of these parameters, 0 when the table is full or uv1 has no area.
     static uint32_t add(const UvDistortion& params, bool& isNew);

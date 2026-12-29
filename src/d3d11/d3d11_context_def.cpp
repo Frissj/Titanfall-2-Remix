@@ -180,9 +180,7 @@ namespace dxvk {
 
     srcCmdList->EmitToCommandList(m_commandList.ptr());
 
-    if (RestoreContextState)
-      RestoreState();
-    else
+    if (!RestoreContextState)
       ClearState();
   }
   
@@ -207,9 +205,7 @@ namespace dxvk {
       *ppCommandList = m_commandList.ref();
     m_commandList = CreateCommandList();
 
-    if (RestoreDeferredContextState)
-      RestoreState();
-    else
+    if (!RestoreDeferredContextState)
       ClearState();
 
     m_mappedResources.clear();

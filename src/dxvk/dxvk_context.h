@@ -113,6 +113,11 @@ namespace dxvk {
      * buffer and allocates a new one.
      */
     virtual void flushCommandList();
+
+    // Images another graphics library shares (D3D11Native). All recorded so far is submitted, and raises the semaphore to
+    // the value when done; from then on they are the other's. takeBack: what is recorded next waits for the value.
+    void handOver(const std::vector<Rc<DxvkImage>>& images, VkSemaphore semaphore, uint64_t value);
+    void takeBack(const std::vector<Rc<DxvkImage>>& images, VkSemaphore semaphore, uint64_t value);
     
     /**
      * \brief Begins generating query data

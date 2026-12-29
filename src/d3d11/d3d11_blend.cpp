@@ -79,25 +79,6 @@ namespace dxvk {
   }
   
   
-  void D3D11BlendState::BindToContext(
-    const Rc<DxvkContext>&  ctx,
-          uint32_t          sampleMask) const {
-    // We handled Independent Blend during object creation
-    // already, so if it is disabled, all elements in the
-    // blend mode array will be identical
-    for (uint32_t i = 0; i < m_blendModes.size(); i++)
-      ctx->setBlendMode(i, m_blendModes.at(i));
-    
-    // The sample mask is dynamic state in D3D11
-    DxvkMultisampleState msState = m_msState;
-    msState.sampleMask = sampleMask;
-    ctx->setMultisampleState(msState);
-    
-    // Set up logic op state as well
-    ctx->setLogicOpState(m_loState);
-  }
-  
-  
   D3D11_BLEND_DESC1 D3D11BlendState::PromoteDesc(const D3D11_BLEND_DESC* pSrcDesc) {
     D3D11_BLEND_DESC1 dstDesc;
     dstDesc.AlphaToCoverageEnable  = pSrcDesc->AlphaToCoverageEnable;

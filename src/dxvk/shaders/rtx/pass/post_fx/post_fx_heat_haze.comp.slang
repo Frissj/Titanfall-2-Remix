@@ -1,9 +1,8 @@
 /*
 * Bends the picture where the game drew heat haze.
 *
-* The game's haze shader outputs picture(bentUv) * tint and alpha-blends it. D3D11Rtx runs that
-* shader twice with the picture swapped for a texture of its own coordinates, then for white
-* (see captureHeatHaze in d3d11_rtx.cpp), so the blended results hold
+* The game's haze shader outputs picture(bentUv) * tint and alpha-blends it. post_fx_haze_sheet_fragment
+* writes down the two instead, blended the same way, so the results hold
 *   HazeUv.rg   = sum of bentUv.xy * tint.rg * coverage
 *   HazeTint    = sum of tint * coverage, and in alpha what is left of the background.
 */

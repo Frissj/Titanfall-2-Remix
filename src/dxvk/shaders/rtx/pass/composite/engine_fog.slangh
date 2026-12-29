@@ -1,0 +1,63 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/utility/shader_types.h"
+
+// The game's own distance fog, as its surface shaders apply it to their finished light
+// (read out of FS_dc9fe386c04fec32cd31d3f21339b64a94998ba1). Returns its colour and coverage.
+//
+//   k0 = density below the fog's bottom height, density above its top, top - bottom, most coverage
+//   k1 = fog colour, offset added to the distance
+//   k2 = colour added towards the sun, start of that
+//   k3 = sun direction, scale of that
+//   k4 = bottom height, top height, 1 / (top - bottom)
+//
+// ray goes from the camera to the surface.
+vec4 evalEngineFog(vec4 k0, vec4 k1, vec4 k2, vec4 k3, vec4 k4, vec3 ray, float cameraHeight)
+{
+  if (!(k0.w > 0.0f))
+  {
+    return vec4(0.0f);
+  }
+
+  const float eps = 1e-5f;
+  const float rayLength = length(ray);
+  const float surfaceHeight = cameraHeight + ray.z;
+  const float travelled = max(rayLength + k1.w, eps);
+
+  // How much of the way lies below the bottom, between the two heights, and above the top.
+  const float high = max(surfaceHeight, cameraHeight);
+  const float low = min(surfaceHeight, cameraHeight);
+  const vec2 share = saturate((k4.xy - low) / max(high - low, eps));
+  const float below = travelled * share.x;
+  const float between = travelled * share.y - below;
+  const float above = travelled - travelled * share.y;
+
+  const vec2 climb = saturate(vec2(high - low, low - k4.x) * k4.z) * k0.z;
+  const float amount = (between * climb.x / travelled * 0.5f + climb.y + k0.x) * between
+                     + above * k0.y + below * k0.x;
+  const float coverage = (1.0f - exp2(-amount)) * k0.w;
+
+  const float towardsSun = saturate((dot(k3.xyz, ray / max(rayLength, eps)) - k2.w) * k3.w);
+  return vec4(k1.xyz + k2.xyz * towardsSun * towardsSun, coverage);
+}

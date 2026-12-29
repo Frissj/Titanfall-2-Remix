@@ -151,82 +151,6 @@ namespace dxvk {
   bool g_allowSrgbConversionForOutput = true;
   bool g_forceKeepObjectPickingImage = false;
 
-  // [SkySrvSanitize] Shared RAII guard for both sky paths
-  // (rasterizeToSkyMatte and rasterizeToSkyProbe). Both replay the captured
-  // TF2 sky draw with its original PS shader resource bindings — including
-  // stale R32_UINT SRVs that TF2 left bound from a previous non-sky draw
-  // (e.g. an object-picking pass). The sky pipeline layout declares those
-  // same PS slots as float sampled images with LINEAR samplers, which trips
-  // two Vulkan validation errors:
-  //   * sampled image FLOAT component vs bound VK_FORMAT_R32_UINT
-  //   * VK_FILTER_LINEAR sampler vs format missing
-  //     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
-  // Both errors describe the SAME root: integer-format view bound to a slot
-  // the sky shader reads as float. Real GPU result: uint bits reinterpreted
-  // as float through a LINEAR sampler — produces NaN/Inf → visible
-  // corruption. Fix: null out integer-format views before the sky draw,
-  // restore on scope exit so subsequent passes (RT path, post) see the
-  // original bindings intact.
-  //
-  // PS SRV slot range in m_rc, derived from dxbc_util.h:
-  //   DxbcStageBindingCount = 16 cb + 16 samp + 128 srv = 160
-  //   PixelShader stage index = 0 → stageOffset = 0
-  //   SRV offset within stage = 32 (after cb + samp)
-  //   → PS SRV slot range: m_rc[32 .. 159]
-  class PsSrvIntegerSanitizeGuard {
-  public:
-    explicit PsSrvIntegerSanitizeGuard(DxvkContext* ctx) : m_ctx(ctx) {
-      constexpr uint32_t kPsSrvSlotBase  = 32;
-      constexpr uint32_t kPsSrvSlotCount = 128;
-      m_saved.reserve(8);
-      for (uint32_t i = 0; i < kPsSrvSlotCount; ++i) {
-        const uint32_t slot = kPsSrvSlotBase + i;
-        auto& s = m_ctx->getShaderResourceSlot(slot);
-        if (s.imageView == nullptr) continue;
-        if (!isIntegerSampledFormat(s.imageView->info().format)) continue;
-        m_saved.emplace_back(slot, s.imageView);
-        m_ctx->bindResourceView(slot, nullptr, nullptr);
-      }
-      if (!m_saved.empty()) {
-        ONCE(Logger::info(str::format(
-          "[SkySrvSanitize] unbound ", m_saved.size(),
-          " PS SRV slot(s) with integer formats around sky draw")));
-      }
-    }
-    ~PsSrvIntegerSanitizeGuard() {
-      for (const auto& kv : m_saved) {
-        m_ctx->bindResourceView(kv.first, kv.second, nullptr);
-      }
-    }
-    PsSrvIntegerSanitizeGuard(const PsSrvIntegerSanitizeGuard&) = delete;
-    PsSrvIntegerSanitizeGuard& operator=(const PsSrvIntegerSanitizeGuard&) = delete;
-  private:
-    static bool isIntegerSampledFormat(VkFormat f) {
-      switch (f) {
-        case VK_FORMAT_R8_UINT:           case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8G8_UINT:         case VK_FORMAT_R8G8_SINT:
-        case VK_FORMAT_R8G8B8A8_UINT:     case VK_FORMAT_R8G8B8A8_SINT:
-        case VK_FORMAT_B8G8R8A8_UINT:     case VK_FORMAT_B8G8R8A8_SINT:
-        case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
-        case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_SINT_PACK32:
-        case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
-        case VK_FORMAT_R16_UINT:          case VK_FORMAT_R16_SINT:
-        case VK_FORMAT_R16G16_UINT:       case VK_FORMAT_R16G16_SINT:
-        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
-        case VK_FORMAT_R32_UINT:          case VK_FORMAT_R32_SINT:
-        case VK_FORMAT_R32G32_UINT:       case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32_UINT:    case VK_FORMAT_R32G32B32_SINT:
-        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
-        case VK_FORMAT_R64_UINT:          case VK_FORMAT_R64_SINT:
-          return true;
-        default:
-          return false;
-      }
-    }
-    DxvkContext* m_ctx;
-    std::vector<std::pair<uint32_t, Rc<DxvkImageView>>> m_saved;
-  };
-
   // NV-DXVK: per-pixel scene dump state. One-shot, ImGui/F11 triggered.
   // The opaque material shader writes a SceneDumpElement per primary-ray
   // pixel for the single frame after the trigger fires; the CPU then waits
@@ -4439,155 +4363,6 @@ namespace dxvk {
       }));
   }
 
-  // [SkyTrace.skyVerts] copies a tile of a sky draw's position buffer to
-  // host memory, async-decodes the 21/21/22-bit packed format, applies the
-  // captured objectToWorld matrix, and logs the world-space AABB across
-  // sampled vertices. Caller throttles which draws fire this.
-  void RtxContext::recordSkyDrawPositionsReadback(
-      const DrawCallState& drawCallState,
-      uint32_t frameId, uint32_t drawIdx) {
-    const RasterGeometry& g = drawCallState.getGeometryData();
-    if (!g.positionBuffer.defined() || g.vertexCount == 0u) {
-      return;
-    }
-    if (g.positionBuffer.vertexFormat() != VK_FORMAT_R32G32_UINT) {
-      // Other formats already worked CPU-side via mapPtr or aren't TF2's
-      // packed sky path — nothing to do here.
-      return;
-    }
-
-    // Reap completed tasks.
-    {
-      auto& tasks = m_skyVertsReadback.asyncTasks;
-      tasks.erase(std::remove_if(tasks.begin(), tasks.end(),
-        [](std::future<void>& f) {
-          return !f.valid()
-              || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-        }), tasks.end());
-    }
-
-    Rc<DxvkBuffer> srcBuf = g.positionBuffer.buffer();
-    if (srcBuf == nullptr) {
-      return;
-    }
-    const uint32_t stride = g.positionBuffer.stride();
-    if (stride < 8u) {
-      return;
-    }
-    const VkDeviceSize sliceOffset = g.positionBuffer.offset();
-    const VkDeviceSize attrOffset  = g.positionBuffer.offsetFromSlice();
-    const VkDeviceSize srcOffsetBytes = sliceOffset + attrOffset;
-
-    // Cap to keep per-frame readback bounded. 1024 verts × 28 B = 28 KB.
-    constexpr uint32_t kMaxVertsToCopy = 1024u;
-    const uint32_t nVerts = std::min<uint32_t>(g.vertexCount, kMaxVertsToCopy);
-    const VkDeviceSize copyBytes = VkDeviceSize(nVerts) * stride;
-
-    if (srcOffsetBytes + copyBytes > srcBuf->info().size) {
-      return;
-    }
-
-    DxvkBufferCreateInfo bufInfo {};
-    bufInfo.size   = copyBytes;
-    bufInfo.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bufInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
-    bufInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT   | VK_ACCESS_HOST_READ_BIT;
-    const VkMemoryPropertyFlags memType =
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-    Rc<DxvkBuffer> readbackDst = m_device->createBuffer(
-      bufInfo, memType, DxvkMemoryStats::Category::RTXBuffer,
-      "Sky Verts Readback");
-
-    // The position buffer was just used as a vertex input by the prior
-    // sky raster; barrier vertex-input-read → transfer-read so the copy
-    // observes the latest contents.
-    this->emitMemoryBarrier(0,
-      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,     VK_ACCESS_TRANSFER_READ_BIT);
-
-    copyBuffer(readbackDst, /*dstOffset=*/ 0,
-               srcBuf, srcOffsetBytes, copyBytes);
-
-    this->emitMemoryBarrier(0,
-      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_PIPELINE_STAGE_HOST_BIT,     VK_ACCESS_HOST_READ_BIT);
-
-    const uint64_t syncValue = ++m_skyVertsReadback.signalValue;
-    this->signal(m_skyVertsReadback.signal, syncValue);
-
-    Rc<sync::Fence> signalRef = m_skyVertsReadback.signal;
-    const Matrix4 objectToWorld = drawCallState.transformData.objectToWorld;
-    const uint32_t cStride = stride;
-    const uint32_t cVertCount = nVerts;
-    const XXH64_hash_t matHash = drawCallState.getMaterialData().getHash();
-
-    m_skyVertsReadback.asyncTasks.push_back(std::async(std::launch::async,
-      [cReadbackDst = std::move(readbackDst), syncValue, signalRef,
-       frameId, drawIdx, cStride, cVertCount, objectToWorld, matHash]() mutable {
-        signalRef->wait(syncValue);
-        const uint8_t* base = reinterpret_cast<const uint8_t*>(cReadbackDst->mapPtr(0));
-        if (base == nullptr) {
-          return;
-        }
-
-        // 21/21/22-bit decode (mirrors interleave_geometry.h:303-327).
-        // u0 lower 21 bits = X int, u0 upper 11 + u1 lower 10 = Y int (21
-        // total), u1 upper 22 = Z int. Scale = 1/1024, biases = -1024, -1024,
-        // -2048.
-        auto decode = [](uint32_t u0, uint32_t u1) -> std::array<float, 3> {
-          const uint32_t xi = u0 & 0x001FFFFFu;
-          const uint32_t yi = ((u0 >> 21u) & 0x7FFu) | ((u1 & 0x3FFu) << 11u);
-          const uint32_t zi = u1 >> 10u;
-          const float kScale = 1.0f / 1024.0f;
-          return {
-            float(xi) * kScale - 1024.0f,
-            float(yi) * kScale - 1024.0f,
-            float(zi) * kScale - 2048.0f
-          };
-        };
-
-        float minObj[3] = { +INFINITY, +INFINITY, +INFINITY };
-        float maxObj[3] = { -INFINITY, -INFINITY, -INFINITY };
-        float minWorld[3] = { +INFINITY, +INFINITY, +INFINITY };
-        float maxWorld[3] = { -INFINITY, -INFINITY, -INFINITY };
-
-        for (uint32_t v = 0; v < cVertCount; ++v) {
-          uint32_t u0, u1;
-          memcpy(&u0, base + cStride * v + 0, 4);
-          memcpy(&u1, base + cStride * v + 4, 4);
-          const auto p = decode(u0, u1);
-          for (int i = 0; i < 3; ++i) {
-            if (p[i] < minObj[i]) minObj[i] = p[i];
-            if (p[i] > maxObj[i]) maxObj[i] = p[i];
-          }
-          // World position = objectToWorld * (px, py, pz, 1). Matrix4 is
-          // column-major; access as m[col][row].
-          const float wx = objectToWorld[0][0]*p[0] + objectToWorld[1][0]*p[1] + objectToWorld[2][0]*p[2] + objectToWorld[3][0];
-          const float wy = objectToWorld[0][1]*p[0] + objectToWorld[1][1]*p[1] + objectToWorld[2][1]*p[2] + objectToWorld[3][1];
-          const float wz = objectToWorld[0][2]*p[0] + objectToWorld[1][2]*p[1] + objectToWorld[2][2]*p[2] + objectToWorld[3][2];
-          if (wx < minWorld[0]) minWorld[0] = wx;
-          if (wx > maxWorld[0]) maxWorld[0] = wx;
-          if (wy < minWorld[1]) minWorld[1] = wy;
-          if (wy > maxWorld[1]) maxWorld[1] = wy;
-          if (wz < minWorld[2]) minWorld[2] = wz;
-          if (wz > maxWorld[2]) maxWorld[2] = wz;
-        }
-
-        Logger::info(str::format(
-          "[SkyTrace.skyVerts] frame=", frameId,
-          " drawIdx=", drawIdx,
-          " matHash=0x", std::hex, matHash, std::dec,
-          " sampledVerts=", cVertCount,
-          " objAABB=(", minObj[0], ",", minObj[1], ",", minObj[2], ")->(",
-                       maxObj[0], ",", maxObj[1], ",", maxObj[2], ")",
-          " worldAABB=(", minWorld[0], ",", minWorld[1], ",", minWorld[2], ")->(",
-                         maxWorld[0], ",", maxWorld[1], ",", maxWorld[2], ")"));
-      }));
-  }
-
   // [SkyTrace.probeContent] async readback of all 6 SkyProbe cube faces.
   // Copies a 32x32 center tile from each face into a single host buffer
   // (192x32 layout: face 0..5 stacked horizontally). Worker decodes each
@@ -5238,12 +5013,7 @@ namespace dxvk {
     // The pre-pass registered its fog, classified its camera and touched its
     // record in arena order (SceneManager::processDeferredDrawBatch). Everything
     // below is for a draw that will be committed.
-    //
-    // Nor for a sky draw handed over at its own place in the frame, which carries
-    // the camera buffer it was issued with: it only draws the sky background. Its
-    // geometry is committed at the end of the frame like any other draw.
-    if ((shardInfo != nullptr && shardInfo->route == ShardedDrawInfo::Route::kResidentServed)
-        || (drawCallState.skyProbeCubeCapture.valid && tryHandleSky(&params, &drawCallState) == TryHandleSkyResult::SkipSubmit)) {
+    if (shardInfo != nullptr && shardInfo->route == ShardedDrawInfo::Route::kResidentServed) {
       return;
     }
 
@@ -5390,8 +5160,69 @@ namespace dxvk {
     m_pendingExternalSkyDraws->draws.emplace_back(std::move(state));
   }
 
+  struct RtxContext::SkyModels {
+    std::vector<SkyModel> models;
+    uint64_t drawn = 0ull;       // hash of what the probe was drawn with
+    uint32_t drawnFrame = 0u;
+    bool changed = false;
+  };
+
+  void RtxContext::setSkyModels(std::vector<SkyModel>&& models) {
+    if (m_skyModels == nullptr) {
+      m_skyModels = std::make_shared<SkyModels>();
+    }
+    m_skyModels->models = std::move(models);
+    m_skyModels->changed = true;
+  }
+
+  void RtxContext::drawSkyModels() {
+    if (m_skyModels == nullptr || (m_skyModels->models.empty() && !m_skyModels->changed)
+        || RtxOptions::skyMode() == SkyMode::SkyboxRasterization) {
+      return;
+    }
+    // Where the camera stands hardly matters to something this far away.
+    const Vector3 camera = getSceneManager().getCamera().getPosition(false);
+    struct { int32_t at[3]; EngineFog::Params fog; } key;
+    for (uint32_t i = 0; i < 3; ++i) {
+      key.at[i] = int32_t(std::floor(camera[i] / 64.0f));
+    }
+    key.fog = EngineFog::sky().read();
+    const uint64_t hash = XXH3_64bits(&key, sizeof(key));
+    const uint32_t frame = m_device->getCurrentFrameId();
+    // ponytail: a change of the sun or of an option alone shows within 64 frames. Hash the atmosphere's arguments if that is ever seen.
+    if (!m_skyModels->changed && hash == m_skyModels->drawn && frame - m_skyModels->drawnFrame < 64u) {
+      return;
+    }
+    // Some skies move in every frame. What they light need not follow that closely.
+    if (m_skyModels->drawn != 0u && frame - m_skyModels->drawnFrame < 8u) {
+      return;
+    }
+    m_skyModels->changed = false;
+    m_skyModels->drawn = hash;
+    m_skyModels->drawnFrame = frame;
+
+    initSkyProbe();
+    spillRenderPass(true);
+    // Whatever the models leave open is the computed sky.
+    if (m_atmosphere == nullptr) {
+      m_atmosphere = livetail::makeUnique<RtxAtmosphere>(m_device.ptr());
+    }
+    m_atmosphere->initialize(this);
+    m_atmosphere->computeLuts(this);
+    m_atmosphere->dispatchCubeSkyPrefill(this, m_skyProbeCubePlaneStorageViews, m_skyProbeImage->info().extent.width, m_skyProbeImage);
+    emitMemoryBarrier(0,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    getSceneManager().getSkyCompositor().rasterizeSkyModels(this, m_skyModels->models, m_skyProbeCubePlanes, camera, key.fog,
+      getSceneManager().getEngineGameTime());
+    // The matte is for skies drawn over the picture. This one is in the scene.
+    DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, kSkyFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
+    m_skyProbeCubemapPopulated = !m_skyModels->models.empty();
+  }
+
   void RtxContext::rasterizePendingExternalSkyDraws() {
     ScopedCpuProfileZone();
+    drawSkyModels();
     SceneManager& sceneManager = getSceneManager();
     GpuResidentScene* gpuScene = sceneManager.tryGpuResidentScene();
     RtxSkyCompositor& skyCompositor = sceneManager.getSkyCompositor();
@@ -12455,231 +12286,6 @@ namespace dxvk {
     return *static_cast<RtxSharedPS*>(slice.mapPtr);
   }
 
-  void RtxContext::rasterizeToSkyMatte(const DrawParameters& params, const DrawCallState& drawCallState) {
-    ScopedGpuProfileZone(this, "rasterizeToSkyMatte");
-
-    // [SkyTrace.matteRaster] Per-draw entry log. Logs up to 32 sky draws
-    // per frame so we can see how many distinct sky-quad meshes TF2
-    // submits — needed to test whether the cube's 3-blank-faces issue is
-    // architectural (TF2 only emits ~3 sky quads, all roughly screen-
-    // aligned, can't fill 6 cube faces) or just a "we're missing draws"
-    // bug. Also dumps first 3 vertex positions per draw so we can see
-    // WHERE in object space those sky vertices sit. If TF2 emits 6 quads
-    // at 6 different world-axis positions, the cube SHOULD populate.
-    //
-    // NV-DXVK [perf]: gated off by default. This block is not a log — it drives
-    // recordSkyDrawPositionsReadback below, which per gameplay frame creates up
-    // to 8 host-visible buffers, emits 16 pipeline barriers, copies, signals a
-    // timeline and spawns 8 std::async tasks, all inside this function's GPU
-    // profile zone. Nsight put rasterizeToSkyMatte at p50 0.011 ms but p95 91 ms
-    // with 655 >50 ms spikes across 661 frames (~1 per frame, ~99 ms/frame,
-    // 65.5 s of a 203 s capture), none of it inside InjectRTX — i.e. this was
-    // the whole gap between the ~55 ms InjectRTX span and the ~170 ms frame.
-    // The [SkyTrace. prefix is dropped by log.cpp's filter, so the cost was
-    // invisible in the log while still being paid every frame.
-    if (RtxOptions::skyVertsReadbackEnable()) {
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      static std::atomic<uint32_t> sFrame{ UINT32_MAX };
-      static std::atomic<uint32_t> sCount{ 0 };
-      const uint32_t prevFrame = sFrame.load(std::memory_order_relaxed);
-      if (prevFrame != frameId) {
-        sFrame.store(frameId, std::memory_order_relaxed);
-        sCount.store(0, std::memory_order_relaxed);
-      }
-      const uint32_t drawIdx = sCount.fetch_add(1, std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      if (cameraValid && tlasReady && drawIdx < 32u) {
-        // Diagnose why positionBuffer is unreadable. Print buffer state +
-        // format + stride + counts on every draw, then position values
-        // when format permits.
-        const RasterGeometry& g = drawCallState.getGeometryData();
-        const bool bufDefined = g.positionBuffer.defined();
-        const VkFormat vfmt = bufDefined ? g.positionBuffer.vertexFormat() : VK_FORMAT_UNDEFINED;
-        const uint32_t stride = bufDefined ? g.positionBuffer.stride() : 0u;
-        const void* mapPtr = bufDefined ? g.positionBuffer.mapPtr() : nullptr;
-        std::stringstream ss;
-        ss << " bufDefined=" << (bufDefined ? "1" : "0")
-           << " vFmt=" << static_cast<uint32_t>(vfmt)
-           << " stride=" << stride
-           << " mapPtr=" << (mapPtr != nullptr ? "non-null" : "NULL")
-           << " vCount=" << g.vertexCount
-           << " iCount=" << g.indexCount;
-        if (bufDefined && mapPtr != nullptr && stride > 0u && g.vertexCount > 0u
-            && (vfmt == VK_FORMAT_R32G32B32_SFLOAT
-             || vfmt == VK_FORMAT_R32G32B32A32_SFLOAT)) {
-          const uint8_t* base = static_cast<const uint8_t*>(mapPtr);
-          const uint32_t n = std::min<uint32_t>(3u, g.vertexCount);
-          ss << " pos=[";
-          for (uint32_t v = 0; v < n; ++v) {
-            const float* p = reinterpret_cast<const float*>(base + stride * v);
-            ss << "(" << p[0] << "," << p[1] << "," << p[2] << ")";
-            if (v + 1 < n) ss << ",";
-          }
-          ss << "]";
-        }
-        const std::string posStr = ss.str();
-        Logger::info(str::format(
-          "[SkyTrace.matteRaster] frame=", frameId,
-          " drawIdx=", drawIdx,
-          " matHash=0x", std::hex, drawCallState.getMaterialData().getHash(), std::dec,
-          " vsHash=0x", std::hex, drawCallState.transformData.vertexShaderHash, std::dec,
-          " usesVS=", (drawCallState.usesVertexShader ? "1" : "0"),
-          posStr));
-        // [SkyTrace.skyVerts] Fire the GPU-side position readback for the
-        // first 8 sky draws per frame. mapPtr is NULL on TF2's R32G32_UINT
-        // sky position buffers (GPU-only after upload), so we copy the
-        // first ~1024 verts to host and decode async. AABB tells us
-        // whether the sky meshes span all 6 cube directions or only some.
-        if (drawIdx < 8u) {
-          recordSkyDrawPositionsReadback(drawCallState, frameId, drawIdx);
-        }
-      }
-    }
-
-    const RtCamera& camera = getSceneManager().getCamera();
-    const uint32_t* renderResolution = camera.m_renderResolution;
-
-    union UnifiedCB {
-      RtxVertexCaptureData programmablePipeline;
-      RtxVSConstants vsConstants;
-
-      UnifiedCB() { }
-    };
-
-    UnifiedCB prevCB;
-
-    // [SkyMatte.diag.cb] Gameplay-gated probe of the constant-buffer
-    // pointers right before the mapPtr(0) deref. The CB save/modify/
-    // restore around the sky raster is purely a DLSS-jitter pattern on
-    // a buffer that the upstream frontend was supposed to plumb in via
-    // setConstantBuffers(). The d3d11 frontend never wires that, so
-    // these Rc<>s stay null in this fork. We track whether we have a
-    // valid CB and skip just the jitter pattern when we don't — the
-    // sky still rasterizes, it just won't carry per-frame DLSS jitter
-    // (acceptable: sky is far-field, jitter contribution is negligible).
-    const bool haveJitterCB = drawCallState.usesVertexShader
-      ? (m_rtState.vertexCaptureCB != nullptr)
-      : (m_rtState.vsConstantsCB != nullptr);
-
-    if (haveJitterCB) {
-      if (drawCallState.usesVertexShader) {
-        prevCB.programmablePipeline = *static_cast<RtxVertexCaptureData*>(m_rtState.vertexCaptureCB->mapPtr(0));
-      } else {
-        prevCB.vsConstants = *static_cast<RtxVSConstants*>(m_rtState.vsConstantsCB->mapPtr(0));
-      }
-    }
-
-    auto skyMatte = getResourceManager().getSkyMatte(this, kSkyFormat);
-    auto skyMatteView = skyMatte.view;
-    const auto skyMatteExt = skyMatteView->mipLevelExtent(0);
-
-    // Update spec constants
-    int prevClipSpaceJitterEnabled = -1;
-    {
-      // Only enable clipSpaceJitter if we have a valid vertexCaptureCB
-      // to write the jitter values into. Without it the shader still
-      // tries to read jitterX/jitterY from a uniform-buffer slot that
-      // holds the game's CB (which doesn't have those fields at the
-      // expected offsets), getting garbage values that translate the
-      // sky verts off-screen. The visible result is a sky-matte that
-      // never gets written, falling through to whatever the underlying
-      // sky path produces — the bright-yellow ghost we just observed.
-      if (drawCallState.usesVertexShader && haveJitterCB) {
-        prevClipSpaceJitterEnabled = getSpecConstantsInfo(VK_PIPELINE_BIND_POINT_GRAPHICS)
-          .specConstants[RtxSpecConstantId::ClipSpaceJitterEnabled]
-            ? 1
-            : 0;
-        // Enable, to use clipSpaceJitter, see notes below
-        setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, RtxSpecConstantId::ClipSpaceJitterEnabled, true);
-      }
-    }
-
-    {
-      VkViewport viewport { 0.5f, static_cast<float>(skyMatteExt.height) + 0.5f,
-       static_cast<float>(skyMatteExt.width),
-       -static_cast<float>(skyMatteExt.height),
-       drawCallState.minZ,
-       drawCallState.maxZ
-      };
-      VkRect2D scissor {
-        { 0, 0 },
-        { skyMatteExt.width, skyMatteExt.height }
-      };
-      setViewports(1, &viewport, &scissor);
-    }
-
-    if (haveJitterCB) {
-      if (drawCallState.usesVertexShader) {
-        RtxVertexCaptureData modified = prevCB.programmablePipeline;
-        {
-          // Jittered clip space for DLSS
-          // Note: we can't jitter the projection matrix, as a game might calculate
-          // its gl_Position by different methods (e.g. without projection matrix at all);
-          // so apply jitter directly on gl_Position
-          float ratioX = Sign(drawCallState.getTransformData().viewToProjection[2][3]);
-          float ratioY = -Sign(drawCallState.getTransformData().viewToProjection[2][3]);
-          Vector2 clipSpaceJitter = camera.calcClipSpaceJitter(camera.calcPixelJitter(m_device->getCurrentFrameId()), ratioX, ratioY);
-          modified.jitterX = clipSpaceJitter.x;
-          modified.jitterY = clipSpaceJitter.y;
-        }
-
-        // Ensure that memcpy can be used for fewer memory interactions
-        static_assert(std::is_trivially_copyable_v<RtxVertexCaptureData>);
-        allocAndMapVertexCaptureConstantBuffer() = modified;
-      } else {
-        RtxVSConstants modified = prevCB.vsConstants;
-        {
-          // Jittered projection for DLSS
-          camera.applyJitterTo(modified.Projection,
-                               m_device->getCurrentFrameId());
-        }
-        // Ensure that memcpy can be used for fewer memory interactions
-        static_assert(std::is_trivially_copyable_v<RtxVSConstants>);
-        allocAndMapVSConstantBuffer() = modified;
-      }
-    }
-
-    DxvkRenderTargets skyRt;
-    skyRt.color[0].view = getResourceManager().getCompatibleViewForView(skyMatteView, kSkyFormat);
-    skyRt.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
-    bindRenderTargets(skyRt);
-
-    if (m_skyClearDirty) {
-      DxvkContext::clearRenderTarget(skyMatteView, VK_IMAGE_ASPECT_COLOR_BIT, m_skyClearValue);
-    }
-
-    {
-      // [SkySrvSanitize] Null-out integer-format PS SRV bindings around the
-      // sky-matte draw. Same root cause as rasterizeToSkyProbe — TF2 leaves
-      // a stale R32_UINT SRV bound at PS t19 (carried over from a non-sky
-      // draw) which trips Vulkan's FLOAT-vs-UINT and LINEAR-filter validators
-      // and produces NaN/Inf color output → on-screen pink/blue noise on
-      // the entire framebuffer once the sky leaks into composite.
-      // See PsSrvIntegerSanitizeGuard at top of this file.
-      PsSrvIntegerSanitizeGuard srvGuard(this);
-
-      if (params.indexCount == 0) {
-        DxvkContext::draw(params.vertexCount, params.instanceCount, params.vertexOffset, 0);
-      } else {
-        DxvkContext::drawIndexed(params.indexCount, params.instanceCount, params.firstIndex, params.vertexOffset, 0);
-      }
-    }
-
-    // Restore state
-    if (prevClipSpaceJitterEnabled >= 0) {
-      assert(prevClipSpaceJitterEnabled == 0 || prevClipSpaceJitterEnabled == 1);
-      setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, RtxSpecConstantId::ClipSpaceJitterEnabled, prevClipSpaceJitterEnabled);
-    }
-    if (haveJitterCB) {
-      if (drawCallState.usesVertexShader) {
-        allocAndMapVertexCaptureConstantBuffer() = prevCB.programmablePipeline;
-      } else {
-        allocAndMapVSConstantBuffer() = prevCB.vsConstants;
-      }
-    }
-  }
-
   void RtxContext::initSkyProbe() {
     auto skyProbeImage = getResourceManager().getSkyProbe(this, kSkyFormat).image;
 
@@ -12723,298 +12329,6 @@ namespace dxvk {
       m_skyProbeCubePlaneStorageViews[face] =
         m_device->createImageView(m_skyProbeImage, storageViewInfo);
     }
-  }
-
-  void RtxContext::rasterizeToSkyProbe(const DrawParameters& params, const DrawCallState& drawCallState) {
-    ScopedGpuProfileZone(this, "rasterizeToSkyProbe");
-
-    // Lazy init
-    initSkyProbe();
-
-    // [SkyProbe.cubeRender] C-1 implementation. Replaces the broken d9-Remix
-    // CustomVertexTransformEnabled spec-constant + vertexCaptureCB flow
-    // (the DXBC compiler in this fork doesn't inject the consumer code).
-    //
-    // Approach: the d3d11 frontend captured cb2 (CBufCommonPerCamera) full
-    // contents + the matrix offset for c_cameraRelativeToClip into
-    // dcs.skyProbeCubeCapture. Per cube face we discard-allocate a fresh
-    // slice on TF2's bound cb2 buffer, memcpy the snapshot back in, then
-    // overwrite the matrix slot with a cube-face View×Projection. TF2's
-    // own sky shader runs unmodified — it just sees a different
-    // c_cameraRelativeToClip per face.
-    //
-    // No restore needed at the end: TF2 reissues Map(WRITE_DISCARD) +
-    // memcpy on cb2 before its next non-sky draw, which discard-allocates
-    // another fresh slice and writes new contents. Our last cube-face
-    // override only persists in cb2's slice ring until then.
-    // [SkyProbe.cubeRender.entry] Per-call entry diag — gameplay-gated
-    // and frame-coalesced. Logs WHY this call is taking each branch
-    // (skyMode, capture validity, cb2 presence) so we can see why the
-    // cube-render only fires for the first 1-2 frames of a session and
-    // then silently no-ops on every subsequent sky draw. Three distinct
-    // failure modes pre-existed without log visibility; this section
-    // exposes them by name.
-    const SkyMode currentSkyMode = RtxOptions::skyMode();
-    const auto& cap = drawCallState.skyProbeCubeCapture;
-    Rc<DxvkBuffer> cb2;
-    bool cb2InRange = false;
-    if (cap.vsCb2DxvkSlot < m_rc.size()) {
-      cb2InRange = true;
-      cb2 = m_rc[cap.vsCb2DxvkSlot].bufferSlice.buffer();
-    }
-
-    // [SkyProbe.cubeRender.skyModeGate] Cube render only makes sense in
-    // Hybrid / PhysicalAtmosphere where the path tracer actually consumes
-    // the cubemap. In SkyboxRasterization (mode 0) the cube is unused
-    // and running the render still corrupts cb2 — leaking the last-face
-    // matrix into subsequent sky-matte draws if TF2 reuses the cb. Skip
-    // entirely when the mode doesn't need it.
-    if (currentSkyMode != SkyMode::Hybrid
-        && currentSkyMode != SkyMode::PhysicalAtmosphere) {
-      return;
-    }
-
-    if (!cap.valid) {
-      ONCE(Logger::warn("[SkyProbe.cubeRender] cb2 capture not present on "
-                        "sky draw — sky cubemap stays empty. Verify the "
-                        "frontend's CaptureSkyProbeCubeFromCb is firing on "
-                        "Sky-classified draws."));
-      return;
-    }
-    if (!cb2InRange) {
-      ONCE(Logger::err(str::format("[SkyProbe.cubeRender] captured cb2 slot ",
-                                    cap.vsCb2DxvkSlot, " out of m_rc range ",
-                                    m_rc.size())));
-      return;
-    }
-    if (cb2 == nullptr) {
-      ONCE(Logger::warn("[SkyProbe.cubeRender] cb2 buffer not bound at "
-                        "captured slot — skipping cubemap render."));
-      return;
-    }
-
-    // [SkyTrace.probePrefill] On the first sky draw of the frame, fill all
-    // 6 cube faces with the analytic Hillaire sky × skyTint via a compute
-    // dispatch. TF2's sky-shader draws then overlay this background where
-    // they have geometry coverage. Faces with no TF2 coverage (notably -Y
-    // for upper-hemisphere skyboxes) keep the analytic content instead of
-    // the previous fixed-color clear, so IBL/PSR sample a coherent 360°
-    // sky regardless of what TF2 emits. The per-face clearRenderTarget
-    // below is now gated off when prefill ran — it would otherwise nuke
-    // the prefill content immediately.
-    bool prefillRan = false;
-    if (m_skyClearDirty && m_atmosphere != nullptr
-        && m_skyProbeCubePlaneStorageViews[0] != nullptr) {
-      // NV-DXVK [sky-probe compute-in-renderpass crash fix]: the atmosphere prefill below does
-      // COMPUTE work (computeLuts + dispatchCubeSkyPrefill) and emits compute-stage memory
-      // barriers (rtx_atmosphere.cpp:604). When rasterizeToSkyProbe is reached with a graphics
-      // render pass still active (from the sky raster path), those barriers/dispatches execute
-      // inside the render pass instance — illegal in Vulkan (dstStageMask must be graphics-only
-      // inside a render pass) → driver fault → VK_ERROR_DEVICE_LOST (Aftermath crash, the freeze
-      // seen in dxgi.log). dxvk's own dispatch() spills before compute, but the explicit barrier
-      // in the prefill fires before that. End the render pass here first; the per-face cube draws
-      // below re-open their own pass. No functional change — same compute, just legal ordering.
-      this->spillRenderPass(true);
-      m_atmosphere->initialize(this);
-      m_atmosphere->computeLuts(this);
-      // NV-DXVK [SkyPrefillCache]: m_skyProbeImage is passed so the prefill can
-      // cache its analytic result and replay it by copy when the atmosphere
-      // inputs have not changed. Gating here on m_skyClearDirty is NOT the same
-      // question - that flag only says the game cleared a sky render target
-      // (:10340, :10355), which TF2 does every frame, whereas the analytic sky
-      // depends solely on sun/tint/turbidity. See rtx_atmosphere.h.
-      m_atmosphere->dispatchCubeSkyPrefill(this, m_skyProbeCubePlaneStorageViews,
-                                           m_skyProbeImage->info().extent.width,
-                                           m_skyProbeImage);
-      // Compute-write -> color-attachment-read barrier. The per-face draws
-      // below blend into the cube as color attachments; we need the prefill
-      // writes visible to the rasterizer.
-      this->emitMemoryBarrier(0,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          VK_ACCESS_SHADER_WRITE_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
-        | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-      prefillRan = true;
-    }
-
-    // Save rasterizer state — cube faces are rendered with cull=NONE so
-    // any sky geometry winding-flips at the equator are tolerated.
-    const DxvkRsInfo &ri = m_state.gp.state.rs;
-    DxvkRasterizerState prevRasterizerState {};
-    {
-      DxvkRasterizerState newRs;
-      newRs.depthClipEnable  = ri.depthClipEnable();
-      newRs.depthBiasEnable  = ri.depthBiasEnable();
-      newRs.polygonMode      = ri.polygonMode();
-      newRs.cullMode         = ri.cullMode();
-      newRs.frontFace        = ri.frontFace();
-      newRs.sampleCount      = ri.sampleCount();
-      newRs.conservativeMode = ri.conservativeMode();
-      prevRasterizerState    = newRs;
-      newRs.cullMode = VK_CULL_MODE_NONE;
-      setRasterizerState(newRs);
-    }
-
-    // Cube-face viewport / scissor. Square (cube faces are square).
-    const auto& skyProbeExt = m_skyProbeImage->info().extent;
-    VkViewport viewport { 0,
-      static_cast<float>(skyProbeExt.height),
-      static_cast<float>(skyProbeExt.width),
-      -static_cast<float>(skyProbeExt.height),
-      0.f, 1.f
-    };
-    VkRect2D scissor { { 0, 0 }, { skyProbeExt.width, skyProbeExt.height } };
-    setViewports(1, &viewport, &scissor);
-
-    // 90° FOV unit-aspect projection. TF2's sky shader pre-subtracts
-    // c_cameraOrigin from worldPos before multiplying by
-    // c_cameraRelativeToClip, so our override matrix is just
-    // (proj * cubeFaceRotation) — no translation.
-    Matrix4 proj;
-    // Column-major Matrix4: m[col][row]
-    proj[0] = Vector4(1.0f, 0.0f, 0.0f, 0.0f);
-    proj[1] = Vector4(0.0f, 1.0f, 0.0f, 0.0f);
-    proj[2] = Vector4(0.0f, 0.0f, 1.0f, 1.0f);  // depth -> w
-    proj[3] = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
-
-    // [SkyProbe.cubeRender.run] Track per-face success. mapPtr can come
-    // back null on certain memory pressures or first-frame races; we
-    // skip the face but want to see if it happens. Reported once per
-    // gameplay frame.
-    uint32_t facesRendered = 0;
-    uint32_t facesSkippedNullMap = 0;
-
-    // [SkySrvSanitize] Null-out integer-format PS SRV bindings around the
-    // 6-face draw. See PsSrvIntegerSanitizeGuard at top of this file.
-    PsSrvIntegerSanitizeGuard srvGuard(this);
-
-    for (uint32_t face = 0; face < 6; ++face) {
-      // View matrix: rotation only (camera-at-origin) — TF2 shader
-      // already subtracts c_cameraOrigin before this.
-      const Matrix4 view = makeViewMatrixForCubePlane(face, Vector3(0.0f, 0.0f, 0.0f));
-      const Matrix4 vpMatrix = proj * view;
-
-      // TF2 cb2 is row-major. Our Matrix4 is column-major. Transpose
-      // back to row-major for the cb2 write so TF2's HLSL reads the
-      // expected layout.
-      float vpRowMajor[16];
-      for (int row = 0; row < 4; ++row) {
-        for (int col = 0; col < 4; ++col) {
-          vpRowMajor[row * 4 + col] = vpMatrix[col][row];
-        }
-      }
-
-      // Discard-allocate fresh cb2 slice. invalidateBuffer renames the
-      // buffer's m_physSlice so the bound slot picks up the new memory.
-      DxvkBufferSliceHandle slice = cb2->allocSlice();
-      invalidateBuffer(cb2, slice);
-      uint8_t* dst = static_cast<uint8_t*>(slice.mapPtr);
-      if (dst == nullptr) {
-        ++facesSkippedNullMap;
-        continue;
-      }
-      // Restore the rest of cb2 around our matrix override so TF2's
-      // sky shader sees its other fields (c_cameraOrigin, c_skyColor,
-      // c_sunDir, etc.) at the values TF2 had when the draw was queued.
-      std::memcpy(dst, cap.cb2Snapshot, cap.cb2ByteSize);
-      // Write the cube-face matrix on top.
-      std::memcpy(dst + cap.cb2MatrixOffset, vpRowMajor, 64);
-      ++facesRendered;
-
-      // Bind the cube face as the render target.
-      DxvkRenderTargets skyRt;
-      skyRt.color[0].view   = m_skyProbeCubePlanes[face];
-      skyRt.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
-      bindRenderTargets(skyRt);
-
-      // Skip the per-face clear when the prefill compute already wrote
-      // analytic-sky content into this face — clearing now would replace
-      // the Hillaire background with the m_skyClearValue (typically black)
-      // and reintroduce the empty-face problem.
-      if (m_skyClearDirty && !prefillRan) {
-        DxvkContext::clearRenderTarget(m_skyProbeCubePlanes[face],
-                                       VK_IMAGE_ASPECT_COLOR_BIT,
-                                       m_skyClearValue);
-      }
-
-      if (params.indexCount > 0) {
-        DxvkContext::drawIndexed(params.indexCount, params.instanceCount,
-                                  params.firstIndex, params.vertexOffset, 0);
-      } else {
-        DxvkContext::draw(params.vertexCount, params.instanceCount,
-                          params.vertexOffset, 0);
-      }
-    }
-
-    // [SkyProbe.cubeRender.cbRestore] After the 6-face loop, cb2 holds
-    // the last cube-face matrix. If TF2 emits multiple sky draws per
-    // frame (e.g. main sky + 3D skybox) without re-Map'ing cb2 between
-    // them, the next sky-matte draw would render with our wrong matrix
-    // — exactly what produced the yellow regression. Restore cb2 to
-    // the original snapshot via the same discard-allocate pattern.
-    {
-      DxvkBufferSliceHandle restoreSlice = cb2->allocSlice();
-      invalidateBuffer(cb2, restoreSlice);
-      uint8_t* dst = static_cast<uint8_t*>(restoreSlice.mapPtr);
-      if (dst != nullptr) {
-        std::memcpy(dst, cap.cb2Snapshot, cap.cb2ByteSize);
-      }
-    }
-
-    // Mark probe populated so the path tracer can switch to SkyProbe
-    // sampling for IBL in Hybrid mode (otherwise it falls back to
-    // Hillaire-only). Require all 6 faces to have rendered — partial
-    // populations leave 5 faces with stale/cleared content which
-    // would cause hard tinting bands in indirect IBL.
-    if (facesRendered == 6) {
-      m_skyProbeCubemapPopulated = true;
-    }
-
-    // [SkyProbe.cubeRender.run] Frame-coalesced gameplay-gated success
-    // log. Fires the first time the probe is populated, then once per
-    // gameplay frame. Helps verify the cube-face render is firing 6×
-    // and that no faces are being silently skipped.
-    {
-      static std::atomic<uint32_t> sLastLoggedFrame { UINT32_MAX };
-      static std::atomic<bool>     sLoggedFirstSuccess { false };
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      const uint32_t lastLogged = sLastLoggedFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      const bool firstSuccess = (facesRendered == 6) &&
-        !sLoggedFirstSuccess.load(std::memory_order_relaxed);
-      const bool gameplayFrame = cameraValid && tlasReady && lastLogged != frameId;
-      if (firstSuccess || gameplayFrame) {
-        sLastLoggedFrame.store(frameId, std::memory_order_relaxed);
-        if (facesRendered == 6) {
-          sLoggedFirstSuccess.store(true, std::memory_order_relaxed);
-        }
-        Logger::info(str::format(
-          "[SkyProbe.cubeRender.run] frame=", frameId,
-          " facesRendered=", facesRendered,
-          " facesSkippedNullMap=", facesSkippedNullMap,
-          " populated=", (m_skyProbeCubemapPopulated ? "true" : "false"),
-          firstSuccess ? " (first full population)" : ""));
-      }
-    }
-
-    // Restore rasterizer state. cb2 is left with the last cube face's
-    // matrix; TF2 will overwrite cb2 via Map(WRITE_DISCARD) before its
-    // next draw, so the override doesn't leak.
-    setRasterizerState(prevRasterizerState);
-    return;
-    // Dead-code preservation: original implementation continued below
-    // for the d9-style spec-constant override. Kept commented out so
-    // the diff is reviewable but compiles to zero.
-#if 0
-    // Restore prev VS jitter CBs in d9-Remix lineage.
-    if (drawCallState.usesVertexShader) {
-      allocAndMapVertexCaptureConstantBuffer() = prevCB.programmablePipeline;
-    } else {
-      allocAndMapVSConstantBuffer() = prevCB.vsConstants;
-    }
-#endif
   }
 
   void RtxContext::bakeTerrain(const DrawParameters& params, DrawCallState& drawCallState, const MaterialData** outOverrideMaterialData) {
@@ -13091,73 +12405,6 @@ namespace dxvk {
     }
   }
 
-  void RtxContext::rasterizeSky(const DrawParameters& params, const DrawCallState& drawCallState) {
-    // Skip rasterization when using physical atmosphere mode
-    if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere) {
-      return;
-    }
-    
-    // Grab and apply replacement texture if any
-    // NOTE: only the original color texture will be replaced with albedo-opacity texture
-    std::shared_ptr<MaterialData> replacementMaterial = getSceneManager().getAssetReplacer()->getReplacementMaterial(drawCallState.getMaterialData().getHash());
-    bool replacemenIsLDR = false;
-    Rc<DxvkImageView> replacementTexture = {};
-    uint32_t replacementTextureSlot = UINT32_MAX;
-
-    if (replacementMaterial && replacementMaterial->getType() == MaterialDataType::Opaque) {
-      // Must pull a ref because we will modify it for loading purposes below.
-      TextureRef& albedoOpacity = replacementMaterial->getOpaqueMaterialData().getAlbedoOpacityTexture();
-
-      if (albedoOpacity.isValid()) {
-        uint32_t textureIndex;
-        getSceneManager().trackTexture(albedoOpacity, textureIndex, true, false);
-
-        if (!albedoOpacity.isImageEmpty()) {
-          replacementTextureSlot = drawCallState.getMaterialData().colorTextureSlot[0];
-          replacementTexture = albedoOpacity.getImageView();
-          replacemenIsLDR = TextureUtils::isLDR(albedoOpacity.getImageView()->info().format);
-        } else {
-          ONCE(Logger::warn("A replacement texture for sky was specified, but it could not be loaded."));
-        }
-      }
-    }
-    
-    Rc<DxvkImageView> curColorView = {};
-    if (replacementTextureSlot < m_rc.size())
-    {
-      if (m_rc[replacementTextureSlot].imageView != nullptr && replacementTexture != nullptr) {
-        // Save currently bound texture to restore later
-        curColorView = m_rc[replacementTextureSlot].imageView;
-        // Bind a replacement texture
-        bindResourceView(replacementTextureSlot, replacementTexture, nullptr);
-      }
-    }
-
-    // Save current RTs
-    DxvkRenderTargets curRts = m_state.om.renderTargets;
-
-
-    // Save viewports
-    const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
-    const DxvkViewportState curVp = m_state.vp;
-
-    rasterizeToSkyMatte(params, drawCallState);
-    rasterizeToSkyProbe(params, drawCallState);
-
-    m_skyClearDirty = false;
-
-    // Restore VPs
-    setViewports(curViewportCount, curVp.viewports.data(), curVp.scissorRects.data());
-
-    // Restore RTs
-    bindRenderTargets(curRts);
-
-    // Restore color texture
-    if (curColorView != nullptr) {
-      bindResourceView(drawCallState.getMaterialData().colorTextureSlot[0], curColorView, nullptr);
-    }
-  }
-
   void RtxContext::prepareApiSkyTargets() {
     const Rc<DxvkImageView> skyMatteView = getResourceManager().getSkyMatte(this, kSkyFormat).view;
     const Rc<DxvkImage> skyProbeImage = getResourceManager().getSkyProbe(this, kSkyFormat).image;
@@ -13190,32 +12437,6 @@ namespace dxvk {
   const std::array<Rc<DxvkImageView>, 6>& RtxContext::acquireSkyProbeRenderTargetViews() {
     prepareApiSkyTargets();
     return m_apiSkyProbeCubePlanes;
-  }
-
-  void RtxContext::clearRenderTarget(const Rc<DxvkImageView>& imageView,
-                                     VkImageAspectFlags clearAspects, VkClearValue clearValue) {
-    // Capture color for skybox clear
-    if ((clearAspects & VK_IMAGE_ASPECT_COLOR_BIT) && imageView->image().ptr() == s_skyTarget) {
-      m_skyClearValue = clearValue;
-
-      // Set dirty flag so that next skyprobe rasterize will clear the views.
-      m_skyClearDirty = true;
-    }
-
-    DxvkContext::clearRenderTarget(imageView, clearAspects, clearValue);
-  }
-
-  void RtxContext::clearImageView(const Rc<DxvkImageView>& imageView, VkOffset3D offset,
-                                  VkExtent3D extent, VkImageAspectFlags aspect, VkClearValue value) {
-    // Capture color for skybox clear
-    if ((aspect & VK_IMAGE_ASPECT_COLOR_BIT) && imageView->image().ptr() == s_skyTarget) {
-      m_skyClearValue = value;
-
-      // Set dirty flag so that next skyprobe rasterize will clear the views.
-      m_skyClearDirty = true;
-    }
-
-    DxvkContext::clearImageView(imageView, offset, extent, aspect, value);
   }
 
   void RtxContext::reportCpuSimdSupport() {

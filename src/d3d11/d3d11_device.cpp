@@ -50,8 +50,7 @@ namespace dxvk {
     m_dxvkDevice    (pContainer->GetDXVKDevice()),
     m_dxvkAdapter   (m_dxvkDevice->adapter()),
     m_d3d11Formats  (m_dxvkAdapter),
-    m_d3d11Options  (m_dxvkDevice->instance()->config(), m_dxvkDevice),
-    m_dxbcOptions   (m_dxvkDevice, m_d3d11Options) {
+    m_d3d11Options  (m_dxvkDevice->instance()->config(), m_dxvkDevice) {
     m_initializer = new D3D11Initializer(this);
     m_context     = new D3D11ImmediateContext(this, m_dxvkDevice);
   }
@@ -627,6 +626,35 @@ namespace dxvk {
   }
   
   
+  struct ShaderInput { std::string name; uint32_t index, systemValue, location; };
+
+  // What a vertex shader reads, from the ISGN part of its bytecode.
+  static std::vector<ShaderInput> readInputSignature(const uint8_t* code, size_t length) {
+    const auto u32 = [&] (size_t at) {
+      uint32_t v = 0u;
+      if (at + 4u > length) throw DxvkError("D3D11Device: Bad input signature");
+      std::memcpy(&v, code + at, 4u);
+      return v;
+    };
+    std::vector<ShaderInput> inputs;
+    if (length < 32u || std::memcmp(code, "DXBC", 4) != 0) throw DxvkError("D3D11Device: Not a shader");
+    for (uint32_t i = 0; i < u32(28); ++i) {
+      const size_t part = u32(32u + 4u * i), body = part + 8u;
+      if (body > length) break;
+      const bool wide = std::memcmp(code + part, "ISG1", 4) == 0;   // with the stream before each entry, and the precision after
+      if (!wide && std::memcmp(code + part, "ISGN", 4) != 0) continue;
+      for (uint32_t e = 0; e < u32(body); ++e) {
+        const size_t at = body + 8u + e * (wide ? 32u : 24u) + (wide ? 4u : 0u);
+        ShaderInput input { {}, u32(at + 4u), u32(at + 8u), u32(at + 16u) };
+        for (size_t c = body + u32(at); c < length && code[c] != 0u; ++c) input.name.push_back(char(code[c]));
+        inputs.push_back(std::move(input));
+      }
+      break;
+    }
+    return inputs;
+  }
+
+
   HRESULT STDMETHODCALLTYPE D3D11Device::CreateInputLayout(
     const D3D11_INPUT_ELEMENT_DESC*   pInputElementDescs,
           UINT                        NumElements,
@@ -639,11 +667,8 @@ namespace dxvk {
       return E_INVALIDARG;
     
     try {
-      DxbcReader dxbcReader(reinterpret_cast<const char*>(
-        pShaderBytecodeWithInputSignature), BytecodeLength);
-      DxbcModule dxbcModule(dxbcReader);
-      
-      const Rc<DxbcIsgn> inputSignature = dxbcModule.isgn();
+      const std::vector<ShaderInput> inputSignature = readInputSignature(
+        static_cast<const uint8_t*>(pShaderBytecodeWithInputSignature), BytecodeLength);
 
       uint32_t attrMask = 0;
       uint32_t bindMask = 0;
@@ -653,9 +678,10 @@ namespace dxvk {
       std::array<D3D11RtxSemantic,    D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> semList = {};
       
       for (uint32_t i = 0; i < NumElements; i++) {
-        const DxbcSgnEntry* entry = inputSignature->find(
-          pInputElementDescs[i].SemanticName,
-          pInputElementDescs[i].SemanticIndex, 0);
+        const auto found = std::find_if(inputSignature.begin(), inputSignature.end(), [&] (const ShaderInput& e) {
+          return e.index == pInputElementDescs[i].SemanticIndex && _stricmp(e.name.c_str(), pInputElementDescs[i].SemanticName) == 0;
+        });
+        const ShaderInput* const entry = found != inputSignature.end() ? &*found : nullptr;
         
         if (entry == nullptr) {
           Logger::debug(str::format(
@@ -666,7 +692,7 @@ namespace dxvk {
         
         // Create vertex input attribute description
         DxvkVertexAttribute attrib;
-        attrib.location = entry != nullptr ? entry->registerId : 0;
+        attrib.location = entry != nullptr ? entry->location : 0;
         attrib.binding  = pInputElementDescs[i].InputSlot;
         attrib.format   = LookupFormat(pInputElementDescs[i].Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
         attrib.offset   = pInputElementDescs[i].AlignedByteOffset;
@@ -753,16 +779,16 @@ namespace dxvk {
       // Check if there are any semantics defined in the
       // shader that are not included in the current input
       // layout.
-      for (auto i = inputSignature->begin(); i != inputSignature->end(); i++) {
-        bool found = i->systemValue != DxbcSystemValue::None;
+      for (auto i = inputSignature.begin(); i != inputSignature.end(); i++) {
+        bool found = i->systemValue != 0u;
         
         for (uint32_t j = 0; j < attrCount && !found; j++)
-          found = attrList.at(j).location == i->registerId;
+          found = attrList.at(j).location == i->location;
         
         if (!found) {
           Logger::warn(str::format(
             "D3D11Device: Vertex input '",
-            i->semanticName, i->semanticIndex,
+            i->name, i->index,
             "' not defined by input layout"));
         }
       }
@@ -775,6 +801,10 @@ namespace dxvk {
           bindCount, bindList.data());
         layout->SetRtxSemantics(std::vector<D3D11RtxSemantic>(
           semList.data(), semList.data() + semCount));
+        layout->elements.assign(pInputElementDescs, pInputElementDescs + NumElements);
+        for (auto& e : layout->elements) layout->names.emplace_back(std::exchange(e.SemanticName, nullptr));
+        const auto* const code = static_cast<const uint8_t*>(pShaderBytecodeWithInputSignature);
+        layout->signature.assign(code, code + BytecodeLength);
         *ppInputLayout = ref(layout);
       }
       
@@ -794,18 +824,12 @@ namespace dxvk {
     InitReturnPtr(ppVertexShader);
     D3D11CommonShader module;
 
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_VERTEX_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage,
-      &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
     
     if (FAILED(hr))
       return hr;
@@ -814,88 +838,6 @@ namespace dxvk {
       return S_FALSE;
     
     *ppVertexShader = ref(new D3D11VertexShader(this, module));
-
-    // NV-DXVK TF2 vanish-zone: dump raw DXBC bytecode for the VS hashes that
-    // disappeared at the cliff (see [VanishDiag] in rtx_scene_manager.cpp).
-    // Files go to a fixed dir so the user can pick them up and decompile in
-    // 3DMigoto / IDA. Each hash is dumped at most once per process.
-    //
-    // NV-DXVK: match against the SHA1-prefix-64 form (first 8 bytes of the
-    // bytecode SHA1) — same identifier used everywhere else (D3D11Rtx.SampPick,
-    // RtxWhiteDiag2, "no TEXCOORD found", etc.). Previously matched against
-    // dxvkShader->getHash() which is DxvkShaderKey::hash() — a DxvkHashState
-    // combining stage + SHA1 dwords, NOT equal to sha1HashPrefix64. The 3
-    // original targets happened to be DxvkHashState values; new entries
-    // logged from D3D11Rtx logs are prefix-64. Now both are accepted via
-    // matching the prefix-64 directly from the parameter SHA1.
-    {
-      // Match d3d11_rtx.cpp:sha1HashPrefix64 byte-ordering: bswap32 each
-      // dword (Sha1Hash stores LE but toString prints BE), then high<<32|low.
-      auto bswap32 = [](uint32_t x) {
-        return ((x >> 24) & 0x000000FFu)
-             | ((x >>  8) & 0x0000FF00u)
-             | ((x <<  8) & 0x00FF0000u)
-             | ((x << 24) & 0xFF000000u);
-      };
-      const uint64_t vsHashPrefix64 =
-        (uint64_t(bswap32(hash.dword(0))) << 32) |
-         uint64_t(bswap32(hash.dword(1)));
-      const Rc<DxvkShader> dxvkShader = module.GetShader();
-      const uint64_t vsHashDxvk = (dxvkShader != nullptr)
-        ? static_cast<uint64_t>(dxvkShader->getHash()) : 0ull;
-      static const std::unordered_set<uint64_t> kTargets = {
-        // Pre-existing DxvkHashState-form targets (kept for back-compat with
-        // anyone who copied them from earlier dump filenames).
-        0x2947c6346103a2dbULL,
-        0x29d58573f42e22fdULL,
-        0x28ea29dae516dbd7ULL,
-        // NV-DXVK TF2 character VSes (depth-prepass / VSM, NO UV in IL,
-        // outputs camera-relative world-pos as TEXCOORD4 only).
-        // IL: POSITION (R32G32_UINT @0) + BLENDWEIGHT (R16G16_SINT @8)
-        // + BLENDINDICES (R8G8B8A8_UINT @12). VS does GPU skinning, no
-        // UV anywhere — confirmed by fxc /dumpbin.
-        0xae99368f58913a2eULL,
-        0x3ad96dddc6600325ULL,
-        // NV-DXVK TF2 character LIT-PASS VS (paired with PS
-        // 0x946abf9186b1797d which has named SRVs albedoTexture/
-        // normalTexture/glossTexture/specTexture, rdefAlbedo=1).
-        // This is the proper visible-render character VS — needs to be
-        // dumped to verify its IL declares TEXCOORD so the depth-prepass
-        // filter signature is unambiguous.
-        0xef94e6c7fcc3c144ULL,
-      };
-      const bool matchPrefix = kTargets.find(vsHashPrefix64) != kTargets.end();
-      const bool matchDxvk   = (vsHashDxvk != 0) && (kTargets.find(vsHashDxvk) != kTargets.end());
-      if (kDiagLogs && (matchPrefix || matchDxvk)) {
-        const uint64_t fileHash = matchPrefix ? vsHashPrefix64 : vsHashDxvk;
-        static std::mutex sMutex;
-        static std::unordered_set<uint64_t> sDumped;
-        std::lock_guard<std::mutex> lk(sMutex);
-        if (sDumped.insert(fileHash).second) {
-          char path[256];
-          std::snprintf(path, sizeof(path),
-            "C:/Users/Friss/Downloads/Compressed/Titanfall-2-Digital-Deluxe-Edition-AnkerGames/Titanfall2/rtx-remix/logs/vs_%016llx.dxbc",
-            static_cast<unsigned long long>(fileHash));
-          std::ofstream out(path, std::ios::binary | std::ios::trunc);
-          if (out.is_open()) {
-            out.write(reinterpret_cast<const char*>(pShaderBytecode),
-                      static_cast<std::streamsize>(BytecodeLength));
-            out.close();
-            Logger::warn(str::format(
-              "[VsBytecodeDump] prefix64=0x", std::hex, vsHashPrefix64,
-              " dxvkHash=0x", vsHashDxvk, std::dec,
-              " bytes=", BytecodeLength,
-              " matched=", (matchPrefix ? "prefix64" : "dxvkHash"),
-              " path=", path));
-          } else {
-            Logger::warn(str::format(
-              "[VsBytecodeDump] FAILED to open ", path,
-              " prefix64=0x", std::hex, vsHashPrefix64,
-              " dxvkHash=0x", vsHashDxvk, std::dec));
-          }
-        }
-      }
-    }
 
     return S_OK;
   }
@@ -909,18 +851,12 @@ namespace dxvk {
     InitReturnPtr(ppGeometryShader);
     D3D11CommonShader module;
     
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_GEOMETRY_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage,
-      &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return hr;
@@ -949,76 +885,13 @@ namespace dxvk {
     if (!m_dxvkDevice->features().extTransformFeedback.transformFeedback)
       return DXGI_ERROR_INVALID_CALL;
 
-    // Zero-init some counterss so that we can increment
-    // them while walking over the stream output entries
-    DxbcXfbInfo xfb = { };
+    // Nothing is made by stream output any more: see D3D11DeviceContext::DrawAuto.
+    Sha1Hash hash = Sha1Hash::compute(
+      pShaderBytecode, BytecodeLength);
 
-    for (uint32_t i = 0; i < NumEntries; i++) {
-      const D3D11_SO_DECLARATION_ENTRY* so = &pSODeclaration[i];
-
-      if (so->OutputSlot >= D3D11_SO_BUFFER_SLOT_COUNT)
-        return E_INVALIDARG;
-
-      if (so->SemanticName != nullptr) {
-        if (so->Stream >= D3D11_SO_BUFFER_SLOT_COUNT
-         || so->StartComponent >= 4
-         || so->ComponentCount <  1
-         || so->ComponentCount >  4)
-          return E_INVALIDARG;
-        
-        DxbcXfbEntry* entry = &xfb.entries[xfb.entryCount++];
-        entry->semanticName   = so->SemanticName;
-        entry->semanticIndex  = so->SemanticIndex;
-        entry->componentIndex = so->StartComponent;
-        entry->componentCount = so->ComponentCount;
-        entry->streamId       = so->Stream;
-        entry->bufferId       = so->OutputSlot;
-        entry->offset         = xfb.strides[so->OutputSlot];
-      }
-
-      xfb.strides[so->OutputSlot] += so->ComponentCount * sizeof(uint32_t);
-    }
-    
-    // If necessary, override the buffer strides
-    for (uint32_t i = 0; i < NumStrides; i++)
-      xfb.strides[i] = pBufferStrides[i];
-
-    // Set stream to rasterize, if any
-    xfb.rasterizedStream = -1;
-    
-    if (RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM)
-      Logger::err("D3D11: CreateGeometryShaderWithStreamOutput: Rasterized stream not supported");
-    
-    // Compute hash from both the xfb info and the source
-    // code, because both influence the generated code
-    DxbcXfbInfo hashXfb = xfb;
-
-    std::vector<Sha1Data> chunks = {{
-      { pShaderBytecode, BytecodeLength  },
-      { &hashXfb,        sizeof(hashXfb) },
-    }};
-
-    for (uint32_t i = 0; i < hashXfb.entryCount; i++) {
-      const char* semantic = hashXfb.entries[i].semanticName;
-
-      if (semantic) {
-        chunks.push_back({ semantic, std::strlen(semantic) });
-        hashXfb.entries[i].semanticName = nullptr;
-      }
-    }
-
-    Sha1Hash hash = Sha1Hash::compute(chunks.size(), chunks.data());
-    
-    // Create the actual shader module
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = &xfb;
-    
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_GEOMETRY_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage,
-      &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return E_INVALIDARG;
@@ -1039,19 +912,13 @@ namespace dxvk {
     InitReturnPtr(ppPixelShader);
     D3D11CommonShader module;
     
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
 
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_FRAGMENT_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage,
-      &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return hr;
@@ -1060,58 +927,6 @@ namespace dxvk {
       return S_FALSE;
     
     *ppPixelShader = ref(new D3D11PixelShader(this, module));
-
-    // NV-DXVK: per-PS bytecode dump for shaders we need to disassemble. Same
-    // mechanism as the VS dump above — when one of the targeted PS hashes is
-    // compiled, write its raw DXBC to disk so the user can run
-    //   fxc /dumpbin /Fc ps_<hash>.asm  ps_<hash>.dxbc
-    // to recover the assembly. Used to verify which c_uvN transform drives
-    // each per-texture sample (the emissive lookup in TF2 weapon shaders is
-    // suspected to use UV2 while albedo uses raw / UV1).
-    {
-      auto bswap32 = [](uint32_t x) {
-        return ((x >> 24) & 0x000000FFu)
-             | ((x >>  8) & 0x0000FF00u)
-             | ((x <<  8) & 0x00FF0000u)
-             | ((x << 24) & 0xFF000000u);
-      };
-      const uint64_t psHashPrefix64 =
-        (uint64_t(bswap32(hash.dword(0))) << 32) |
-         uint64_t(bswap32(hash.dword(1)));
-      static const std::unordered_set<uint64_t> kTargets = {
-        // TF2 weapon viewmodel emissive PSes — gun screen blue lines
-        // missing in worldspace VGUI port v4. Need asm to confirm which
-        // c_uvN transform applies to the emissive sample (= which UV
-        // slot we must plumb through OpaqueMaterial).
-        0x7836c1dd4d5c885full,
-        0xea2b85b0f20fddf3ull,
-      };
-      if (kDiagLogs && kTargets.find(psHashPrefix64) != kTargets.end()) {
-        static std::mutex sPsDumpMu;
-        static std::unordered_set<uint64_t> sPsDumped;
-        std::lock_guard<std::mutex> lk(sPsDumpMu);
-        if (sPsDumped.insert(psHashPrefix64).second) {
-          char path[256];
-          std::snprintf(path, sizeof(path),
-            "C:/Users/Friss/Downloads/Compressed/Titanfall-2-Digital-Deluxe-Edition-AnkerGames/Titanfall2/rtx-remix/logs/ps_%016llx.dxbc",
-            static_cast<unsigned long long>(psHashPrefix64));
-          std::ofstream out(path, std::ios::binary | std::ios::trunc);
-          if (out.is_open()) {
-            out.write(reinterpret_cast<const char*>(pShaderBytecode),
-                      static_cast<std::streamsize>(BytecodeLength));
-            out.close();
-            Logger::warn(str::format(
-              "[PsBytecodeDump] hash=0x", std::hex, psHashPrefix64, std::dec,
-              " bytes=", BytecodeLength,
-              " path=", path));
-          } else {
-            Logger::warn(str::format(
-              "[PsBytecodeDump] FAILED to open ", path,
-              " hash=0x", std::hex, psHashPrefix64, std::dec));
-          }
-        }
-      }
-    }
 
     return S_OK;
   }
@@ -1125,23 +940,12 @@ namespace dxvk {
     InitReturnPtr(ppHullShader);
     D3D11CommonShader module;
     
-    DxbcTessInfo tessInfo;
-    tessInfo.maxTessFactor = float(m_d3d11Options.maxTessFactor);
-
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
-    if (tessInfo.maxTessFactor >= 8.0f)
-      moduleInfo.tess = &tessInfo;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage, &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return hr;
@@ -1162,17 +966,12 @@ namespace dxvk {
     InitReturnPtr(ppDomainShader);
     D3D11CommonShader module;
     
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage, &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return hr;
@@ -1193,18 +992,12 @@ namespace dxvk {
     InitReturnPtr(ppComputeShader);
     D3D11CommonShader module;
     
-    DxbcModuleInfo moduleInfo;
-    moduleInfo.options = m_dxbcOptions;
-    moduleInfo.tess    = nullptr;
-    moduleInfo.xfb     = nullptr;
-
     Sha1Hash hash = Sha1Hash::compute(
       pShaderBytecode, BytecodeLength);
     
     HRESULT hr = CreateShaderModule(&module,
       DxvkShaderKey(VK_SHADER_STAGE_COMPUTE_BIT, hash),
-      pShaderBytecode, BytecodeLength, pClassLinkage,
-      &moduleInfo);
+      pShaderBytecode, BytecodeLength, pClassLinkage);
 
     if (FAILED(hr))
       return hr;
@@ -2217,29 +2010,18 @@ namespace dxvk {
           DxvkShaderKey           ShaderKey,
     const void*                   pShaderBytecode,
           size_t                  BytecodeLength,
-          ID3D11ClassLinkage*     pClassLinkage,
-    const DxbcModuleInfo*         pModuleInfo) {
+          ID3D11ClassLinkage*     pClassLinkage) {
     if (pClassLinkage != nullptr)
       Logger::warn("D3D11Device::CreateShaderModule: Class linkage not supported");
 
     D3D11CommonShader commonShader;
 
-    HRESULT hr = m_shaderModules.GetShaderModule(this,
-      &ShaderKey, pModuleInfo, pShaderBytecode, BytecodeLength,
+    HRESULT hr = m_shaderModules.GetShaderModule(
+      &ShaderKey, pShaderBytecode, BytecodeLength,
       &commonShader);
 
     if (FAILED(hr))
       return hr;
-
-    auto shader = commonShader.GetShader();
-
-    if (shader->flags().test(DxvkShaderFlag::ExportsStencilRef)
-     && !m_dxvkDevice->extensions().extShaderStencilExport)
-      return E_INVALIDARG;
-
-    if (shader->flags().test(DxvkShaderFlag::ExportsViewportIndexLayerFromVertexStage)
-     && !m_dxvkDevice->extensions().extShaderViewportIndexLayer)
-      return E_INVALIDARG;
 
     *pShaderModule = std::move(commonShader);
     return S_OK;

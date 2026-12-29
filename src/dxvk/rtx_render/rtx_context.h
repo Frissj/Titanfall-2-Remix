@@ -50,6 +50,7 @@ namespace dxvk {
   class TerrainBaker;
   struct ExternalDrawState;
   struct PendingExternalSkyDraws;
+  struct SkyModel;
 
   struct RtxVertexCaptureData;
   struct RtxVSConstants;
@@ -121,8 +122,6 @@ namespace dxvk {
       */
     void addLights(const RtxLegacyLight* pLights, const uint32_t numLights);
 
-    void clearRenderTarget(const Rc<DxvkImageView>& imageView, VkImageAspectFlags clearAspects, VkClearValue clearValue);
-    void clearImageView(const Rc<DxvkImageView>& imageView, VkOffset3D offset, VkExtent3D extent, VkImageAspectFlags aspect, VkClearValue value);
 
     // NV-DXVK [Phase2b]: shardInfo — the per-draw sidecar produced by the
     // flush-side driver (SceneManager::processDeferredDrawBatch). Null (or
@@ -134,6 +133,9 @@ namespace dxvk {
     void commitExternalLightToRT(remixapi_LightHandle handle);
     void queueExternalSkyDraw(ExternalDrawState&& state);
     void rasterizePendingExternalSkyDraws();
+    // What the game's 3D skybox now consists of (SkyModel). Kept, and drawn into the sky probe by the next frame.
+    void setSkyModels(std::vector<SkyModel>&& models);
+    void drawSkyModels();
     void discardPendingExternalSkyDraws();
 
     // NV-DXVK [ResidentScene] slice 6: the skip lives INSIDE commitGeometryToRT,
@@ -633,12 +635,9 @@ namespace dxvk {
     void dispatchFirstHitSurfaceIndexReadback(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent);
     void dispatchDLFG();
     void updateMetrics(const float gpuIdleTimeMilliseconds, const bool raytracedThisFrame);
-    void rasterizeToSkyMatte(const DrawParameters& params, const DrawCallState& drawCallState);
     void initSkyProbe();
     void createSkyProbePlaneViews(const Rc<DxvkImage>& image, VkFormat format, std::array<Rc<DxvkImageView>, 6>& planes);
     void prepareApiSkyTargets();
-    void rasterizeToSkyProbe(const DrawParameters& params, const DrawCallState& drawCallState);
-    void rasterizeSky(const DrawParameters& params, const DrawCallState& drawCallState);
     enum class TryHandleSkyResult {
       Default,
       SkipSubmit,
@@ -680,12 +679,12 @@ namespace dxvk {
     // multi-layer storage writes correctly through this Slang→SPIR-V
     // emit. Six single-layer dispatches sidestep the issue.
     Rc<DxvkImageView> m_skyProbeCubePlaneStorageViews[6];
-    VkClearValue m_skyClearValue;
-    bool m_skyClearDirty = false;
     Rc<DxvkImage> m_apiSkyProbeImage;
     std::array<Rc<DxvkImageView>, 6> m_apiSkyProbeCubePlanes;
     uint32_t m_apiSkyFrame = kInvalidFrameIndex;
     std::unique_ptr<PendingExternalSkyDraws> m_pendingExternalSkyDraws;
+    struct SkyModels;
+    std::shared_ptr<SkyModels> m_skyModels;
     // NV-DXVK [SkyProbe.cubeRender]: set true after rasterizeToSkyProbe
     // successfully renders TF2's sky into all 6 cube faces. The path
     // tracer's IBL sample sites consult this (via cb.skyProbePopulated)
@@ -788,16 +787,6 @@ namespace dxvk {
       std::vector<std::future<void>>  asyncTasks = {};
     } m_skyProbeReadback {};
 
-    // [SkyTrace.skyVerts] async readback of a sky draw's position buffer.
-    // Decodes TF2's 21/21/22-bit packed position format CPU-side, applies
-    // objectToWorld to get world-space coords, computes AABB. Used to test
-    // whether TF2's sky meshes span all 6 cube-face directions or cluster
-    // on a few — answers the "is the cube architecturally fillable?" Q.
-    struct {
-      std::atomic<uint64_t>           signalValue = 1;
-      Rc<sync::Fence>                 signal = new sync::Fence{};
-      std::vector<std::future<void>>  asyncTasks = {};
-    } m_skyVertsReadback {};
   public:
     // Public so dispatchComposite (RtxComposite::dispatch in rtx_composite.cpp)
     // can fire the readbacks at the moment SkyLight is bound for sampling.
@@ -805,8 +794,6 @@ namespace dxvk {
     void recordPrimaryMissCountReadback(const Resources::RaytracingOutput& rtOutput,
                                         float missLinearViewZ);
     void recordSkyProbeReadback();
-    void recordSkyDrawPositionsReadback(const DrawCallState& drawCallState,
-                                        uint32_t frameId, uint32_t drawIdx);
   private:
 
     std::vector<DrawCallState> m_delayedRayTracedSky;

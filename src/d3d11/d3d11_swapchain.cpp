@@ -8,6 +8,7 @@
 #include "../dxvk/imgui/dxvk_imgui.h"
 #include "../dxvk/rtx_render/rtx_option_manager.h"
 #include "../dxvk/rtx_render/rtx_live_tweak.h"
+#include "../dxvk/rtx_render/rtx_engine_symbols_tf2.h"
 
 #include <mutex>
 #include <unordered_map>
@@ -579,6 +580,16 @@ namespace dxvk {
     static const bool s_started = []() { livepp::start(); return true; }();
     (void) s_started;
 
+    static std::string s_lastCommand = LiveTweak::consoleCommand();
+    if (const std::string command = LiveTweak::consoleCommand(); command != s_lastCommand) {
+      s_lastCommand = command;
+      // Locks the command buffer and appends. The game's main thread runs it.
+      static const auto addText = reinterpret_cast<void (*)(int player, const char* text, int source)>(EngineSymbols::resolve(tf2sym::kCbufAddText));
+      if (addText != nullptr && !command.empty())
+        addText(0, (command + "\n").c_str(), 0);
+      Logger::info(str::format("[ConsoleCommand] ", addText != nullptr ? "sent: " : "off, not found in this engine.dll: ", command));
+    }
+
     static int s_lastPatchRequest = LiveTweak::patchCode();
     const int patchRequest = LiveTweak::patchCode();
     if (patchRequest != s_lastPatchRequest) {
@@ -624,8 +635,6 @@ namespace dxvk {
       common->rebuildScene();
       immediateContext->m_rtxBlock.create(immediateContext);
       immediateContext->m_rtx.Initialize();
-      // The game binds only what changes, so a slot the old code damaged would stay damaged.
-      immediateContext->RestoreState();
     }
     const auto t5 = std::chrono::steady_clock::now();
 
@@ -679,46 +688,20 @@ namespace dxvk {
         " this=", (uintptr_t)this));
     }
 
-    // NV-DXVK: Publish the current m_swapImage to D3D11Rtx BEFORE EndFrame
-    // so the next frame's first UI-texture-tagged draw
-    // (MaybeEarlyInjectForUITexture) can pass it as injectRTX's target
-    // image. m_swapImage is stable until the swap chain is recreated
-    // (resize), so this is a cheap pointer-compare no-op after the first
-    // present; it re-logs on actual resize.
-    if (isPrimary) {
-      immediateContext->m_rtx.SetSwapchainBackbuffer(m_swapImage);
-    }
-
     // EndFrame BEFORE Flush — EndFrame emits injectRTX to the CS queue;
     // the Flush below submits those RT commands to the GPU so the backbuffer
     // contains the ray-traced composite when the blitter copies it to the
     // Vulkan swap chain image.
     if (isPrimary) {
-      // [NativePicture]: the reference to compare Remix against. Setting
-      // rtx.liveTweak.screenshot to a new NEGATIVE value lets the game raster by itself, as
-      // it does while minimised, long enough for its exposure to settle; its finished
-      // picture is saved as Screenshots/nativeImage_<n>_<frames left>.dds, then ray tracing goes on.
-      static int s_lastRequest = LiveTweak::screenshot();
-      static uint32_t s_nativeFrames = 0;
-      if (s_nativeFrames > 0) {
-        // Four pictures along the way: equal ones mean the exposure had settled.
-        if (--s_nativeFrames % 150 == 0)
-          immediateContext->EmitCs([cImage = m_swapImage, cName = str::format("nativeImage_", -s_lastRequest, "_", s_nativeFrames, ".dds")](DxvkContext* ctx) {
-            ctx->getCommonObjects()->metaExporter().dumpImageToFile(ctx, "./Screenshots/", cName, cImage);
-          });
-      } else {
-        immediateContext->m_rtx.EndFrame(m_swapImage);
-        const int request = LiveTweak::screenshot();
-        // From 0 is live.conf being read for the first time, with the last session's request still in it.
-        const int before = std::exchange(s_lastRequest, request);
-        if (before != request && before != 0 && request < 0)
-          s_nativeFrames = 600;
-      }
-      D3D11Rtx::SetPresentBlocked(s_nativeFrames > 0);
+      immediateContext->m_rtx.EndFrame(m_swapImage);
+      D3D11Rtx::SetPresentBlocked(false);
       // NV-DXVK [Perf.SpinAge]: after this frame's injectRTX, before the Flush
       // that submits it -- marks the end of this frame's GPU work.
       immediateContext->NotifyPresent();
     }
+
+    if (D3D11Native* const native = D3D11Native::get())
+      native->giveBack(immediateContext);
 
     // Flush all pending CS work: game draw commands AND (if primary) the
     // injectRTX RT blit.  After this, m_swapImage holds the composited image.

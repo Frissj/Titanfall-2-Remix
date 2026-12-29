@@ -37,9 +37,6 @@ namespace dxvk {
       return &m_desc;
     }
 
-    void BindToContext(
-      const Rc<DxvkContext>&  ctx,
-            UINT              sampleMask) const;
     
     static D3D11_BLEND_DESC1 PromoteDesc(
       const D3D11_BLEND_DESC*   pSrcDesc);

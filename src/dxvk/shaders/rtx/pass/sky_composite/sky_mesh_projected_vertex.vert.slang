@@ -39,7 +39,9 @@ float4 main(
   uint vertexId : SV_VertexID,
   uint instanceId : SV_InstanceID,
   out float2 texcoord : TEXCOORD0,
-  out float4 color : COLOR0) : SV_Position
+  out float3 ray : TEXCOORD1,
+  out float4 color : COLOR0,
+  out float2 rawTexcoord : TEXCOORD2) : SV_Position
 {
   uint sourceVertex = vertexId;
   // Indexed draws read the vertex index from the index buffer.
@@ -54,12 +56,32 @@ float4 main(
   }
   uint base = sourceVertex * cb.vertexParameters.y;
 
-  float3 objectPosition = asfloat(
-    Vertices.Load3(base + cb.vertexParameters.z));
+  uint3 rawPosition = Vertices.Load3(base + cb.vertexParameters.z);
+  float3 objectPosition = asfloat(rawPosition);
+  if ((cb.vertexFlags & 1) != 0)
+  {
+    objectPosition = float3(
+      rawPosition.x & 0x1fffff,
+      (rawPosition.x >> 21) | ((rawPosition.y & 0x3ff) << 11),
+      rawPosition.y >> 10) / 1024.0 - float3(1024.0, 1024.0, 2048.0);
+  }
   texcoord = asfloat(
     Vertices.Load2(base + cb.vertexParameters.w));
-  color = unpackUnorm4x8(
+  color = cb.colorOffsetAndFlags.x == 0xffffffffu ? float4(1.0) : unpackUnorm4x8(
     Vertices.Load(base + cb.colorOffsetAndFlags.x)).bgra;
+  if ((cb.vertexFlags & 2) != 0)
+  {
+    color = color.bgra;
+  }
+  rawTexcoord = texcoord;
+  ray = float3(0.0);
+  if (cb.fogRow != 0)
+  {
+    texcoord = float2(dot(texcoord, cb.uvTurn.xy), dot(texcoord, cb.uvTurn.zw)) + cb.uvMove;
+    ray = mul(
+      ObjectToProjectionTransforms[cb.drawParameters.x + 1],
+      float4(objectPosition, 1.0)).xyz;
+  }
   return mul(
     ObjectToProjectionTransforms[cb.drawParameters.x + instanceId],
     float4(objectPosition, 1.0));

@@ -23,6 +23,7 @@ d3d11_src = [
   'd3d11_initializer.cpp',
   'd3d11_input_layout.cpp',
   'd3d11_interop.cpp',
+  'd3d11_native.cpp',
   'd3d11_options.cpp',
   'd3d11_query.cpp',
   'd3d11_rasterizer.cpp',
@@ -51,11 +52,6 @@ d3d11_dll_src = [
   'd3d11_multithread.cpp',
   'tf2_engine_cvars.cpp',
 ]
-
-d3d11_shaders = files([
-  'shaders/d3d11_video_blit_frag.frag',
-  'shaders/d3d11_video_blit_vert.vert',
-])
 
 d3d11_rtx_include_path = include_directories('../dxvk', '../../public/include')
 
@@ -94,7 +90,6 @@ d3d11_livepp_lib = static_library('d3d11_livepp', 'd3d11_livepp.cpp',
 # target write their debug info to the PDB named after the target, and for the DLL
 # that is the d3d11.pdb the linker writes too.
 d3d11_core_lib = static_library('d3d11_core', d3d11_src,
-    glsl_generator.process(d3d11_shaders),
   # /bigobj: d3d11_rtx.cpp has accumulated enough TF2 diagnostic /
   # camera-hook / VGUI infrastructure to exceed MSVC's default 65535
   # COFF-section limit per object file. /bigobj raises the cap. MSVC-
@@ -102,7 +97,7 @@ d3d11_core_lib = static_library('d3d11_core', d3d11_src,
   # build (clang-cl / mingw) wouldn't see an unknown flag.
   cpp_args            : meson.get_compiler('cpp').get_argument_syntax() == 'msvc' ? ['/bigobj'] : [],
   cpp_pch             : ['pch/d3d11.pch.h'],
-  dependencies        : [ lib_dxgi, dxbc_dep, dxvk_dep, aftermath_dep ],
+  dependencies        : [ lib_dxgi, dxvk_dep, aftermath_dep ],
   include_directories : [ dxvk_include_path, dxvk_shader_include_path, usd_include_paths, d3d11_rtx_include_path ],
   override_options    : ['cpp_std='+dxvk_cpp_std])
 
@@ -112,7 +107,7 @@ d3d11_dll = shared_library('d3d11'+dll_ext, dxgi_common_src + d3d11_dll_src,
   link_args           : [ usd_plugin_delay_load_args, '/DEPENDENTLOADFLAG:0x1100' ] + livepp_link_args,
   link_whole          : [ d3d11_core_lib ],
   link_with           : [ d3d11_livepp_lib ],
-  dependencies        : [ lib_dxgi, dxbc_dep, dxvk_dep, aftermath_dep ],
+  dependencies        : [ lib_dxgi, dxvk_dep, aftermath_dep ],
   include_directories : [ dxvk_include_path, dxvk_shader_include_path, usd_include_paths, d3d11_rtx_include_path ],
   install             : true,
   vs_module_defs      : 'd3d11'+def_spec_ext,

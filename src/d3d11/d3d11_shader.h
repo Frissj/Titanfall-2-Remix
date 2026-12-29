@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "../dxbc/dxbc_module.h"
 #include "../dxvk/dxvk_device.h"
 
 #include "../util/sha1/sha1_util.h"
@@ -63,9 +62,8 @@ namespace dxvk {
   /**
    * \brief Common shader object
    *
-   * Stores the compiled SPIR-V shader and the SHA-1
-   * hash of the original DXBC shader, which can be
-   * used to identify the shader.
+   * Stores the game's bytecode, what it says of the constants and
+   * textures it reads, and its SHA-1 hash, which identifies it.
    */
   class D3D11CommonShader {
 
@@ -73,24 +71,25 @@ namespace dxvk {
 
     D3D11CommonShader();
     D3D11CommonShader(
-            D3D11Device*    pDevice,
       const DxvkShaderKey*  pShaderKey,
-      const DxbcModuleInfo* pDxbcModuleInfo,
       const void*           pShaderBytecode,
             size_t          BytecodeLength);
     ~D3D11CommonShader();
 
-    Rc<DxvkShader> GetShader() const {
-      return m_shader;
+    const DxvkShaderKey& GetKey() const { return m_key; }
+    size_t GetHash() const { return m_hash; }
+
+    // What the game handed over, for the device that runs its interface (d3d11_native.h).
+    const std::vector<uint8_t>& GetBytecode() const {
+      return *m_bytecode;
     }
 
-    Rc<DxvkBuffer> GetIcb() const {
-      return m_buffer;
+    // Whether it holds the constant 4 in x, y and z: such a vertex shader of the game passes on 4 times the square of a colour.
+    bool SquaresColor() const {
+      return m_squaresColor;
     }
 
-    std::string GetName() const {
-      return m_shader->debugName();
-    }
+    const std::string& GetName() const { return m_name; }
 
     // These lookups run many times per draw with string literals. The maps are std::map with
     // std::less<> so that a string_view finds its entry without building a std::string;
@@ -98,6 +97,7 @@ namespace dxvk {
     //
     // NV-DXVK: lookup a cbuffer by name (the HLSL-declared name, e.g.
     // "CBufCommonPerCamera"). Returns nullptr if the shader doesn't bind it.
+    const std::map<std::string, D3D11CbufferInfo, std::less<>>& GetCbuffers() const { return m_cbuffers; }
     const D3D11CbufferInfo* FindCBuffer(std::string_view name) const {
       auto it = m_cbuffers.find(name);
       return it != m_cbuffers.end() ? &it->second : nullptr;
@@ -287,8 +287,11 @@ namespace dxvk {
       }
     };
 
-    Rc<DxvkShader> m_shader;
-    Rc<DxvkBuffer> m_buffer;
+    DxvkShaderKey m_key;
+    size_t        m_hash = 0;
+    std::string   m_name;
+    std::shared_ptr<const std::vector<uint8_t>> m_bytecode = std::make_shared<const std::vector<uint8_t>>();
+    bool m_squaresColor = false;
 
     // NV-DXVK: cbName -> info. Populated from DXBC RDEF chunk at ctor time.
     std::map<std::string, D3D11CbufferInfo, std::less<>> m_cbuffers;
@@ -376,9 +379,7 @@ namespace dxvk {
     ~D3D11ShaderModuleSet();
     
     HRESULT GetShaderModule(
-            D3D11Device*        pDevice,
       const DxvkShaderKey*      pShaderKey,
-      const DxbcModuleInfo*     pDxbcModuleInfo,
       const void*               pShaderBytecode,
             size_t              BytecodeLength,
             D3D11CommonShader*  pShader);
