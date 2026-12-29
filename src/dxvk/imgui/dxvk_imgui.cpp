@@ -910,21 +910,6 @@ namespace dxvk {
       }
     }
 
-    // [SpawnGeomDiag.FloorObjDump] dedicated hotkey — Ctrl+Shift+O.
-    // Independent of USD capture path; only raises the OBJ-dump flag
-    // consumed by AccelManager::dispatchPointInstancerCulling. Pressing
-    // this writes floor PI BLAS local + world OBJ files into
-    // rtx-remix\captures\ on the next frame.
-    {
-      static const VirtualKeys kFloorObjDumpKeys{
-        VirtualKey{VK_CONTROL}, VirtualKey{VK_SHIFT}, VirtualKey{'O'}};
-      if (checkHotkeyState(kFloorObjDumpKeys)) {
-        Logger::info("[SpawnGeomDiag.FloorObjDump] Ctrl+Shift+O hotkey detected — requesting OBJ dump");
-        RtxContext::triggerObjDump();
-      }
-    }
-
-
     // Toggle ImGUI mouse cursor. Alt-Del
     if (io.KeyAlt && ImGui::IsKeyPressed(ImGui::GetKeyIndex(ImGuiKey_Delete))) {
       RtxOptions::showUICursor.setDeferred(!RtxOptions::showUICursor());
@@ -2716,7 +2701,6 @@ namespace dxvk {
           }
           RemixGui::DragFloat("Sky Auto-Detect Unique Camera Search Distance", &RtxOptions::skyAutoDetectUniqueCameraDistanceObject(), 1.0f, 0.1f, 1000.0f);
 
-          RemixGui::Checkbox("Force HDR sky", &RtxOptions::skyForceHDRObject());
 
           static const char* exts[] = { "256 (1.5MB vidmem)", "512 (6MB vidmem)", "1024 (24MB vidmem)",
             "2048 (96MB vidmem)", "4096 (384MB vidmem)", "8192 (1.5GB vidmem)" };

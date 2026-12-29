@@ -28,6 +28,7 @@
 #include <mutex>
 #include "../util/util_env.h"
 #include "../util/util_string.h"
+#include "../util/util_threadpool.h"
 #include "rtx_constants.h"
 
 
@@ -38,7 +39,6 @@ namespace dxvk {
   class DxvkImage;
   class DxvkBuffer;
   class DxvkBufferSlice;
-  template<size_t NumTasksPerThread, bool WorkStealing, bool LowLatency> class WorkerThreadPool;
 
   class AssetExporter {
   public:

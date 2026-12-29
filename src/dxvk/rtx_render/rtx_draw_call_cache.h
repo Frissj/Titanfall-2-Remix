@@ -62,8 +62,6 @@ public:
   MultimapType::iterator erase(MultimapType::iterator iter);
 
   void clear() {
-    m_engineClassIndex.clear();
-    m_liveEntries.clear();
     m_entries.clear();
     m_exactMatchIndex.clear();
     m_exactMatchKeys.clear();
@@ -78,17 +76,6 @@ public:
     }
   }
 
-  // NV-DXVK [MatBind identity]: MUST be called before an entry is erased from
-  // getEntries() (scene-manager GC is the only eraser) so the engine-class
-  // index never holds a dangling BlasEntry*. No-op for entries that were
-  // never registered (engineClassKey == 0).
-  void removeFromEngineClassIndex(BlasEntry& entry);
-
-  // NV-DXVK [MatBind identity]: visit every entry registered under this
-  // engine-class key. Used by the instance layer for cross-entry instance
-  // relink â€” see findSimilarInstance.
-  void forEachEngineClassSibling(XXH64_hash_t engineClassKey,
-                                 const std::function<void(BlasEntry&)>& fn);
 private:
   MultimapType m_entries;
   // The entry that last matched a draw exactly, by a hash of the draw's exactMatch fields.
@@ -97,25 +84,6 @@ private:
   // The index key of each indexed entry, so erase() can drop its slot
   std::unordered_map<const BlasEntry*, XXH64_hash_t> m_exactMatchKeys;
 
-  // NV-DXVK [MatBind identity]: secondary index of the SAME BlasEntries,
-  // keyed by engine identity (matsys IMaterial* + vertex shader hash)
-  // instead of content. Exists because the primary key above —
-  // TopologicalHash, a hash of INDEX BYTES — is volatile for geometry the
-  // game re-batches every frame (measured 2026-08-02: vs 0x2859d250 draws
-  // hop topoHash buckets frame-to-frame, so the entry holding a draw's
-  // live instance is alive but invisible one bucket over, and ~10 of 17
-  // draws/frame paired empty entries while ~10 instances/frame were reaped
-  // at keepN=1 with the population perfectly stable). The index is
-  // consulted ONLY when the content-keyed search finds no eligible entry,
-  // so content-stable geometry never changes behavior. Values are pointers
-  // into m_entries (node-based, stable until erase); removal is wired into
-  // the scene-manager GC via removeFromEngineClassIndex().
-  std::unordered_multimap<XXH64_hash_t, BlasEntry*, XXH64_hash_passthrough> m_engineClassIndex;
-
-  // Membership guard for the raw secondary-index values above. GC can recycle
-  // a BlasEntry address immediately, so forEachEngineClassSibling also checks
-  // the entry's class key before dereferencing it as a sibling.
-  std::unordered_set<BlasEntry*> m_liveEntries;
 
   void unindex(const BlasEntry* entry);
   CacheState findInBucket(const DrawCallState& drawCall, BlasEntry** out);

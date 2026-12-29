@@ -604,7 +604,7 @@ namespace dxvk {
     DxvkObjects* const common = immediateContext->m_device->getCommon();
     const size_t rtxSize = immediateContext->m_rtxBlock.size();
     const size_t sceneSize = common->sceneSize();
-    const bool ok = immediateContext->m_rtx.recycleReloadableState() && common->teardownScene();
+    const bool ok = common->teardownScene();
     uint32_t caches = 0;
     if (ok) {
       // Destroying it joins the geometry workers, and their thread_local caches
@@ -868,6 +868,9 @@ namespace dxvk {
         }
       }
     });
+
+    if (IsPrimary)   // the render thread counts the same frame in the commands above
+      D3D11Rtx::s_gameFrame.fetch_add(1u, std::memory_order_relaxed);
 
     pContext->FlushCsChunk();
   }

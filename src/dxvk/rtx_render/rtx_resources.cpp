@@ -1177,10 +1177,6 @@ namespace dxvk {
       return m_skyMatte;
     }
 
-    if (m_skyMatte.isValid() && m_skyMatte.image->info().format != format) {
-      std::swap(m_skyMatte, m_previousSkyMatte);
-    }
-
     if (!m_skyMatte.isValid() || m_skyMatte.image->info().extent != m_targetExtent ||
         m_skyMatte.image->info().format != format) {
       m_skyMatte = createImageResource(ctx, "sky matte", m_targetExtent, format,
@@ -1196,10 +1192,6 @@ namespace dxvk {
   Resources::Resource Resources::getSkyProbe(Rc<DxvkContext> ctx, VkFormat format) {
     if (format == VK_FORMAT_UNDEFINED) {
       return m_skyProbe;
-    }
-
-    if (m_skyProbe.isValid() && m_skyProbe.image->info().format != format) {
-      std::swap(m_skyProbe, m_previousSkyProbe);
     }
 
     const uint32_t skyProbeSide = RtxOptions::skyProbeSide();

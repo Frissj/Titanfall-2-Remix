@@ -831,9 +831,13 @@ namespace dxvk {
     // - AUTOMATIC_CHECKPOINTS: auto execution markers between draws/dispatches
     //   so Aftermath can tell us WHICH draw was faulting.
     deviceDiag.flags = VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV
-                     | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV
-                     | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV
-                     | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV;
+                     | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
+    // The driver records a call stack at every draw and dispatch for the checkpoints: 7% of the command thread
+    // (2026-12-29). Crash dumps still name the shader without them.
+    if (instance->options().enableAftermathResourceTracking) {
+      deviceDiag.flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV
+                        | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV;
+    }
     // NV-DXVK end
 
     // NV-DXVK begin: DLFG integration + RTXIO + General Queue Searching/Allocation Improvements

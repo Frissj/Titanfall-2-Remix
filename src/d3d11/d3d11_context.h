@@ -716,62 +716,116 @@ namespace dxvk {
     livestate::ReloadBlock<D3D11Rtx, 1024 * 1024> m_rtxBlock;
     D3D11Rtx&                   m_rtx;
     
-    void ApplyInputLayout();
-    
-    void ApplyPrimitiveTopology();
-    
-    void ApplyBlendState();
-    
-    void ApplyBlendFactor();
-    
-    void ApplyDepthStencilState();
-    
-    void ApplyStencilRef();
-    
-    void ApplyRasterizerState();
-    
-    void ApplyViewportState();
+    // What the game changed in m_state and the render thread was not told yet. It is told when something is really drawn
+    // or dispatched, and then only of what is different by then. The scene is traced from the engine's own data, so most
+    // of what the game binds is never drawn with: that costs a bit in here and nothing else.
+    // Not in here, because they do more than bind: unordered access views, stream output and indirect arguments.
+    enum DirtyState : uint32_t {
+      DirtyFramebuffer       = 1u << 0,
+      DirtyInputLayout       = 1u << 1,
+      DirtyPrimitiveTopology = 1u << 2,
+      DirtyBlendState        = 1u << 3,
+      DirtyBlendFactor       = 1u << 4,
+      DirtyDepthStencilState = 1u << 5,
+      DirtyStencilRef        = 1u << 6,
+      DirtyRasterizerState   = 1u << 7,
+      DirtyViewportState     = 1u << 8,
+      DirtyIndexBuffer       = 1u << 9,
+      DirtyAll               = (1u << 10) - 1u,
+    };
+
+    struct DirtyStage {
+      uint32_t shader          = 0u;
+      uint32_t constantBuffers = 0u;
+      uint32_t samplers        = 0u;
+      std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT / 32> resources = { };
+    };
+
+    uint32_t                  m_dirtyState         = 0u;
+    uint32_t                  m_dirtyVertexBuffers = 0u;
+    std::array<DirtyStage, 6> m_dirtyStages        = { };
+
+    void ApplyInputLayout()       { m_dirtyState |= DirtyInputLayout; }
+    void ApplyPrimitiveTopology() { m_dirtyState |= DirtyPrimitiveTopology; }
+    void ApplyBlendState()        { m_dirtyState |= DirtyBlendState; }
+    void ApplyBlendFactor()       { m_dirtyState |= DirtyBlendFactor; }
+    void ApplyDepthStencilState() { m_dirtyState |= DirtyDepthStencilState; }
+    void ApplyStencilRef()        { m_dirtyState |= DirtyStencilRef; }
+    void ApplyRasterizerState()   { m_dirtyState |= DirtyRasterizerState; }
+    void ApplyViewportState()     { m_dirtyState |= DirtyViewportState; }
+    void BindFramebuffer()        { m_dirtyState |= DirtyFramebuffer; }
+    void BindIndexBuffer()        { m_dirtyState |= DirtyIndexBuffer; }
+    void BindVertexBuffer(UINT Slot) { m_dirtyVertexBuffers |= 1u << Slot; }
+
+    void BindShader        (DxbcProgramType Stage)            { m_dirtyStages[uint32_t(Stage)].shader = 1u; }
+    void BindConstantBuffer(DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].constantBuffers |= 1u << Slot; }
+    void BindSampler       (DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].samplers |= 1u << Slot; }
+    void BindShaderResource(DxbcProgramType Stage, UINT Slot) { m_dirtyStages[uint32_t(Stage)].resources[Slot / 32u] |= 1u << (Slot % 32u); }
+
+    // Call before anything is recorded that uses what the game has bound.
+    void FlushDrawState();
+    void FlushDispatchState();
+
+    template<DxbcProgramType ShaderStage, typename T>
+    void FlushStage(
+      const T&                                State);
+
+    void EmitInputLayout();
+
+    void EmitPrimitiveTopology();
+
+    void EmitBlendState();
+
+    void EmitBlendFactor();
+
+    void EmitDepthStencilState();
+
+    void EmitStencilRef();
+
+    void EmitRasterizerState();
+
+    void EmitViewportState();
 
     template<DxbcProgramType ShaderStage>
-    void BindShader(
+    void EmitShader(
       const D3D11CommonShader*                pShaderModule);
-    
-    void BindFramebuffer();
-    
+
+    void EmitFramebuffer();
+
     void BindDrawBuffers(
             D3D11Buffer*                      pBufferForArgs,
             D3D11Buffer*                      pBufferForCount);
-    
-    void BindVertexBuffer(
+
+    void EmitVertexBuffer(
             UINT                              Slot,
             D3D11Buffer*                      pBuffer,
             UINT                              Offset,
             UINT                              Stride);
-    
-    void BindIndexBuffer(
+
+    void EmitIndexBuffer(
             D3D11Buffer*                      pBuffer,
             UINT                              Offset,
             DXGI_FORMAT                       Format);
-    
+
     void BindXfbBuffer(
             UINT                              Slot,
             D3D11Buffer*                      pBuffer,
             UINT                              Offset);
-    
-    void BindConstantBuffer(
+
+    void EmitConstantBuffer(
             UINT                              Slot,
             D3D11Buffer*                      pBuffer,
             UINT                              Offset,
             UINT                              Length);
-    
-    void BindSampler(
+
+    void EmitSampler(
             UINT                              Slot,
             D3D11SamplerState*                pSampler);
-    
-    void BindShaderResource(
+
+    void EmitShaderResource(
             UINT                              Slot,
             D3D11ShaderResourceView*          pResource);
-    
+
     void BindUnorderedAccessView(
             UINT                              UavSlot,
             D3D11UnorderedAccessView*         pUav,
@@ -824,15 +878,8 @@ namespace dxvk {
         const auto bufferResource = static_cast<D3D11Buffer*>(pDstResource);
         uint64_t bufferSize = bufferResource->Desc()->ByteWidth;
 
-        // NV-DXVK: Intercept buffer updates for RTX.
-        // Cache bone matrix (t30=393216 bytes) and per-draw cbuffer data.
-        if (pSrcData) {
-          uint64_t updateOffset = pDstBox ? pDstBox->left : 0;
-          uint64_t updateLength = pDstBox ? (pDstBox->right - pDstBox->left) : bufferSize;
-          pContext->m_rtx.OnUpdateSubresource(pDstResource, pSrcData,
-            static_cast<UINT>(updateLength), static_cast<UINT>(updateOffset),
-            static_cast<UINT>(bufferSize));
-        }
+        if (pSrcData)
+          pContext->m_rtx.noteBones(pSrcData, pDstBox ? pDstBox->right - pDstBox->left : bufferSize, pDstBox ? pDstBox->left : 0, bufferSize);
 
         // Provide a fast path for mapped buffer updates since some
         // games use UpdateSubresource to update constant buffers.
@@ -951,18 +998,6 @@ namespace dxvk {
     void ResetState();
 
     void RestoreState();
-    
-    template<DxbcProgramType Stage>
-    void RestoreConstantBuffers(
-            D3D11ConstantBufferBindings&      Bindings);
-    
-    template<DxbcProgramType Stage>
-    void RestoreSamplers(
-            D3D11SamplerBindings&             Bindings);
-    
-    template<DxbcProgramType Stage>
-    void RestoreShaderResources(
-            D3D11ShaderResourceBindings&      Bindings);
     
     template<DxbcProgramType Stage>
     void RestoreUnorderedAccessViews(

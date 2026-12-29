@@ -37,52 +37,6 @@ namespace tf2 {
 }
 
 namespace {
-  // NV-DXVK [BucketRescue] — measures the min()/lowest() fix in the same run
-  // that applies it, so no separate baseline capture is needed.
-  //
-  //   rescued = a draw paired with a candidate whose score was <= 0. These are
-  //             EXACTLY the pairings the old positive-epsilon seed rejected, so
-  //             this count IS the pre-fix bug rate. Non-zero => the bug was
-  //             real and firing at this rate; zero => it never fired here and
-  //             the flicker is something else.
-  //   paired  = score > 0; the old code would have paired these too.
-  //   missed  = no eligible candidate at all -> allocateEntry. Legitimate, and
-  //             should now be a small residue instead of the common case.
-  //
-  // Counted only on the multi-entry scoring path — the single-entry path above
-  // never used bestScore and is unaffected by the fix.
-  std::atomic<uint32_t> g_brFrame   { 0xFFFFFFFFu };
-  std::atomic<uint32_t> g_brRescued { 0 };
-  std::atomic<uint32_t> g_brPaired  { 0 };
-  std::atomic<uint32_t> g_brMissed  { 0 };
-
-  // Emit and reset when the frame id changes. Called at the top of get(), so
-  // the line describes the frame that just ENDED (its f= is that frame).
-  void bucketRescueFlush(uint32_t currentFrame) {
-    const uint32_t prev = g_brFrame.load(std::memory_order_relaxed);
-    if (prev == currentFrame) {
-      return;
-    }
-    if (prev != 0xFFFFFFFFu) {
-      const uint32_t r = g_brRescued.exchange(0, std::memory_order_relaxed);
-      const uint32_t p = g_brPaired.exchange(0, std::memory_order_relaxed);
-      const uint32_t m = g_brMissed.exchange(0, std::memory_order_relaxed);
-      if (r || p || m) {
-        Logger::info(str::format(
-          "[BucketRescue] f=", prev,
-          " rescued=", r,          // would have been a spurious new BlasEntry
-          " paired=", p,
-          " missed=", m,
-          " scoredTotal=", (r + p + m)));
-      }
-    } else {
-      g_brRescued.store(0, std::memory_order_relaxed);
-      g_brPaired.store(0, std::memory_order_relaxed);
-      g_brMissed.store(0, std::memory_order_relaxed);
-    }
-    g_brFrame.store(currentFrame, std::memory_order_relaxed);
-  }
-
   bool isSky(CameraType::Enum t) {
     return t == CameraType::Sky;
   }
@@ -222,161 +176,16 @@ namespace {
     return true;
   }
 
-  // NV-DXVK [XMatch]: report WHICH exactMatch term failed, comparing the draw
-  // against the candidate entry.
-  //
-  // Every hash logged so far has been the DRAW's, and all of them are stable:
-  // geometry byte-identical across 542 frames, material single-valued since the
-  // hash-padding fix. Yet exactMatch still fails, which forces the fallback
-  // paths. The asymmetry is that exactMatch compares against blas.input -- the
-  // DrawCallState captured when the entry was ALLOCATED -- while the scoring
-  // loop compares against blas.modifiedGeometryData. Nothing has ever logged the
-  // entry side, so a stable draw hash proves nothing about the comparison.
-  //
-  // Gated on the probe VS list and on failure only.
-  void logExactMatchFailure(const DrawCallState& drawCall, BlasEntry& blas, uint32_t frameId) {
-    if (!lookupHash(RtxOptions::findSimilarProbeVsHashes(),
-                    drawCall.getTransformData().vertexShaderHash)) {
-      return;
-    }
-    const XXH64_hash_t dMat  = drawCall.getMaterialData().getHash();
-    const XXH64_hash_t eMat  = blas.input.getMaterialData().getHash();
-    const XXH64_hash_t dGeo  = drawCall.getGeometryData().getHashForRule<rules::FullGeometryHash>();
-    const XXH64_hash_t eGeo  = blas.input.getGeometryData().getHashForRule<rules::FullGeometryHash>();
-    // RaytraceGeometry carries the per-component `hashes` array only -- it has
-    // no getHashForRule -- so compare the components the scoring loop uses.
-    const XXH64_hash_t eModPos = blas.modifiedGeometryData.hashes[HashComponents::VertexPosition];
-    const XXH64_hash_t eInpPos = blas.input.getGeometryData().hashes[HashComponents::VertexPosition];
-    const XXH64_hash_t dPos    = drawCall.getGeometryData().hashes[HashComponents::VertexPosition];
-
-    const XXH64_hash_t dBone = drawCall.getSkinningState().boneHash;
-    const XXH64_hash_t eBone = blas.input.getSkinningState().boneHash;
-    Logger::info(str::format(
-      "[XMatch] f=", frameId,
-      " blasPtr=0x", std::hex, reinterpret_cast<uintptr_t>(&blas), std::dec,
-      " skyDraw=", (isSky(drawCall.cameraType) ? 1 : 0),
-      " skyBlas=", (isSky(blas.input.cameraType) ? 1 : 0),
-      // NV-DXVK: THE TERM THIS PROBE WAS MISSING, and it is the one deciding.
-      //
-      // exactMatch tests four things -- space, shader, and the three hashes.
-      // This probe reported the space check and all three hashes and never the
-      // shader, because sameShader was added after it (2026-07-29, the
-      // tree-versus-skybox pairing). So a rejection whose only failing term was
-      // the shader showed up here as every logged field passing, which reads as
-      // "no reason at all".
-      //
-      // Measured before this field existed: 9393 comparisons with
-      // matOK=1 geoOK=1 boneOK=1, skyDraw=skyBlas=0, and every raw hash
-      // byte-identical -- dMat==eMat, dGeo==eGeo, dPos==eInpPos==eModPos,
-      // dBone==eBone -- yet exactMatch returned false. By elimination that is
-      // sameShader, but a probe that forces its reader to reason by elimination
-      // is the same defect this file already recorded once, when two VS lists
-      // were compared across different hash spaces and declared disjoint.
-      // Print it, and print both hashes so it can be checked rather than
-      // inferred.
-      " shaderOK=", (sameShader(drawCall, blas) ? 1 : 0),
-      " matOK=",  (dMat == eMat ? 1 : 0),
-      " geoOK=",  (dGeo == eGeo ? 1 : 0),
-      " boneOK=", (dBone == eBone ? 1 : 0),
-      " posInpVsMod=", (eInpPos == eModPos ? 1 : 0),
-      " posDrawVsInp=", (dPos == eInpPos ? 1 : 0),
-      " dMat=0x",  std::hex, static_cast<uint64_t>(dMat),
-      " eMat=0x",  static_cast<uint64_t>(eMat),
-      " dGeo=0x",  static_cast<uint64_t>(dGeo),
-      " eGeo=0x",  static_cast<uint64_t>(eGeo),
-      " dPos=0x",  static_cast<uint64_t>(dPos),
-      " eInpPos=0x", static_cast<uint64_t>(eInpPos),
-      " eModPos=0x", static_cast<uint64_t>(eModPos),
-      " dBone=0x", static_cast<uint64_t>(dBone),
-      " eBone=0x", static_cast<uint64_t>(eBone),
-      // Both sides of the shader term, so shaderOK above can be checked rather
-      // than trusted. Same hash space on both -- getTransformData().vertexShaderHash
-      // is DxvkShader::getHash() on the draw AND on the entry, so these two are
-      // directly comparable to each other and to [FindSim] vs=, but NOT to the
-      // GetCurrentVsPsHashes values that [RtxTcNone] and friends print.
-      " dVs=0x", static_cast<uint64_t>(drawCall.getTransformData().vertexShaderHash),
-      " eVs=0x", static_cast<uint64_t>(blas.input.getTransformData().vertexShaderHash),
-      // NV-DXVK [MatBind identity]: engine-truth IMaterial* on both sides.
-      // engOK=1 means the engine bound the same material for the draw and
-      // for the entry's allocation-time draw — the class test the matcher
-      // now decides on when both are non-zero.
-      " dEng=0x", static_cast<uint64_t>(drawCall.engineMaterialPtr),
-      " eEng=0x", static_cast<uint64_t>(blas.input.engineMaterialPtr), std::dec,
-      " engOK=", (drawCall.engineMaterialPtr != 0 && drawCall.engineMaterialPtr == blas.input.engineMaterialPtr ? 1 : 0),
-      " entryFrameCreated=", blas.frameCreated,
-      " entryFrameLastTouched=", blas.frameLastTouched));
-  }
-}
-
-namespace {
-  // NV-DXVK [MatBind identity]: key for the engine-class index — the engine's
-  // IMaterial* plus the vertex shader hash. Both are session-stable for a
-  // living material ([DrawName] 2026-08-02: the churn VS's two material
-  // pointers recurred unchanged across the whole run), unlike every
-  // content-derived hash for re-batched geometry.
-  XXH64_hash_t makeEngineClassKey(uint64_t engineMaterialPtr, XXH64_hash_t vertexShaderHash) {
-    const uint64_t data[2] = { engineMaterialPtr, static_cast<uint64_t>(vertexShaderHash) };
-    return XXH3_64bits(data, sizeof(data));
-  }
 }
 
 DrawCallCache::DrawCallCache(DxvkDevice* device) : CommonDeviceObject(device) {
   m_entries.reserve(1024);
-  m_liveEntries.reserve(1024);
 }
 DrawCallCache::~DrawCallCache() {}
-
-// NV-DXVK [MatBind identity]: enumerate all living entries registered under
-// one engine-class key. Consumed by InstanceManager::findSimilarInstance to
-// search sibling entries' SpatialMaps when a re-batched draw allocated a new
-// entry (topology changed => new BlasEntry by design) but the OBJECT — the
-// instance — still exists on last frame's entry.
-void DrawCallCache::forEachEngineClassSibling(XXH64_hash_t engineClassKey,
-                                              const std::function<void(BlasEntry&)>& fn) {
-  auto range = m_engineClassIndex.equal_range(engineClassKey);
-  for (auto it = range.first; it != range.second; ) {
-    auto current = it++;
-    BlasEntry* entry = current->second;
-    const bool dead = m_liveEntries.find(entry) == m_liveEntries.end();
-    // An erased node may have been recycled at the same address. Membership
-    // alone then succeeds, but its allocation-time class identifies it as a
-    // different object and prevents a cross-class SpatialMap lookup.
-    const bool recycled = !dead && entry->engineClassKey != engineClassKey;
-    if (dead || recycled) {
-      static uint32_t s_pruned = 0;
-      if (s_pruned < 8 || (s_pruned & 0x3FFu) == 0) {
-        Logger::warn(str::format(
-          "[EngineClassIndex] pruned stale entry #", s_pruned,
-          " ptr=0x", std::hex, reinterpret_cast<uintptr_t>(entry),
-          " requestedClass=0x", engineClassKey,
-          " recycled=", recycled ? 1 : 0, std::dec));
-      }
-      ++s_pruned;
-      m_engineClassIndex.erase(current);
-      continue;
-    }
-    fn(*entry);
-  }
-}
-
-void DrawCallCache::removeFromEngineClassIndex(BlasEntry& entry) {
-  m_liveEntries.erase(&entry);
-  if (entry.engineClassKey == 0) {
-    return;
-  }
-  auto range = m_engineClassIndex.equal_range(entry.engineClassKey);
-  for (auto it = range.first; it != range.second; ) {
-    auto current = it++;
-    if (current->second == &entry) {
-      m_engineClassIndex.erase(current);
-    }
-  }
-}
 
 DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, BlasEntry** out) {
   // NV-DXVK [BucketRescue]: flush the previous frame's tallies. Cheap — one
   // relaxed load per draw on the common path.
-  bucketRescueFlush(m_device->getCurrentFrameId());
 
   // A draw that matched an entry exactly before finds it without the bucket walk.
   // The key hashes the fields exactMatch always compares; its shader test is run on the hit below.
@@ -434,9 +243,7 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     // "an existing entry's topology never changes" (the KBuildBVH stomp assert
     // in processGeometryInfo, the kUpdateBVH refit path, the assert in
     // onSceneObjectUpdated), and violating it produced VK_ERROR_DEVICE_LOST on
-    // gameplay start. The cross-bucket continuity lives at the INSTANCE layer
-    // instead: findSimilarInstance searches engine-class sibling entries
-    // (m_engineClassIndex) and relinks the live instance to the new entry.
+    // gameplay start.
     // New bucket
     *out = allocateEntry(hash, drawCall);
     return CacheState::kNew;
@@ -457,18 +264,7 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     // sameSpace() gates the FALLBACK only; exactMatch() already checks it.
     // Without it, materialHashesMatch alone pairs a main-world draw with a
     // sky-space BlasEntry (the twins share a material).
-    if (!exactMatch(drawCall, entry)) {
-      logExactMatchFailure(drawCall, entry, m_device->getCurrentFrameId());
-    }
-
-    // NV-DXVK [MatBind identity]: engine-truth class test, same precedence as
-    // the multi-entry loop — when both sides carry the matsys IMaterial*
-    // captured at submit, IT decides similarity; derived hashes only rule
-    // when engine identity is absent on either side.
-    const bool haveEngineIds = drawCall.engineMaterialPtr != 0 && entry.input.engineMaterialPtr != 0;
-    const bool similarIdentity = haveEngineIds
-      ? (drawCall.engineMaterialPtr == entry.input.engineMaterialPtr)
-      : (vertexDataMatches && boneHashesMatch || materialHashesMatch);
+    const bool similarIdentity = vertexDataMatches && boneHashesMatch || materialHashesMatch;
 
     if (exactMatch(drawCall, entry)
         || sameSpace(drawCall, entry) && sameShader(drawCall, entry)
@@ -552,34 +348,13 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
   };
   const Vector3 newWorldPosition = pairingCentroid(drawCall);
 
-  // NV-DXVK [EntryReject]: per-clause rejection census for this lookup, so a
-  // freshly allocated entry below can be ATTRIBUTED rather than guessed at.
-  //
-  // The measurement that motivated it: VS 0x2af9b90d63850ec3 burned 307 distinct
-  // BlasEntry addresses over 255 frames, 153 of which existed for exactly ONE
-  // frame. A one-frame entry has an empty SpatialMap, so findSimilarInstance
-  // cannot match into it, the instance respawns and the previous one is reaped.
-  // That is the reaping, and it originates here rather than in the matcher --
-  // [FindSim] measured 1 to 2 queries against maps holding 3 to 45 instances, so
-  // the matcher is not starved of candidates, it is handed the wrong map.
-  uint32_t dbgSiblings = 0;
-  uint32_t dbgEngReject = 0;
-  uint32_t dbgEngRejectWouldHashMatch = 0;
-  uint32_t dbgHashReject = 0;
-  uint32_t dbgTouchedReject = 0;
-  uint32_t dbgSpaceReject = 0;
-  uint32_t dbgShaderReject = 0;
-
   for (auto bucketIter = first; isInBucket(bucketIter); bucketIter++) {
     BlasEntry& blas  = bucketIter->second;
-    ++dbgSiblings;
     if (exactMatch(drawCall, blas)) {
       *out = &blas;
       return CacheState::kExisted;
     }
-    logExactMatchFailure(drawCall, blas, m_device->getCurrentFrameId());
     if (blas.frameLastTouched == m_device->getCurrentFrameId()) {
-      ++dbgTouchedReject;
       continue;
     }
     // Never score a candidate from the other space. exactMatch() above rejects
@@ -591,7 +366,6 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     // if no same-space candidate exists, allocateEntry() below makes one, which
     // is what should happen for geometry appearing in a space for the first time.
     if (!sameSpace(drawCall, blas)) {
-      ++dbgSpaceReject;
       continue;
     }
     // Same reasoning as sameSpace: never score a candidate produced by a
@@ -599,7 +373,6 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     // tree with its 3D-skybox copy -- all three scoring bonuses tie, because the
     // mesh and material really are identical.
     if (!sameShader(drawCall, blas)) {
-      ++dbgShaderReject;
       continue;
     }
     // NV-DXVK [XMatch fix 2026-08-02]: eligibility gate + stable assignment.
@@ -621,42 +394,11 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     //    single-entry path above already refuses that pairing — it requires
     //    (vertexDataMatches && boneHashesMatch || materialHashesMatch).
     //    Enforce the same eligibility here.
-    //    ENGINE-TRUTH upgrade: when both the draw and the entry carry the
-    //    matsys IMaterial* captured at submit ([MatBind] hook ->
-    //    DrawCallState::engineMaterialPtr), that pointer DECIDES the class —
-    //    equal means the engine itself bound the same material for both
-    //    draws, different means they are different objects no matter what
-    //    any derived hash says. The hash clauses below only rule when at
-    //    least one side has no engine identity (non-matsys draw).
     const bool vertexDataMatches = blas.input.getGeometryData().getHashForRule<rules::VertexDataHash>()
                                 == drawCall.getGeometryData().getHashForRule<rules::VertexDataHash>();
     const bool boneHashesMatch = blas.input.getSkinningState().boneHash == drawCall.getSkinningState().boneHash;
     const bool materialHashesMatch = blas.input.getMaterialData().getHash() == drawCall.getMaterialData().getHash();
-    if (drawCall.engineMaterialPtr != 0 && blas.input.engineMaterialPtr != 0) {
-      if (drawCall.engineMaterialPtr != blas.input.engineMaterialPtr) {
-        // NV-DXVK [EntryReject]: this clause is the suspect, and the counter
-        // beside it is what convicts or clears it.
-        //
-        // The comment above treats engineMaterialPtr as engine truth about
-        // OBJECT identity -- "different means they are different objects no
-        // matter what any derived hash says". That inference only holds one
-        // way. Two distinct objects sharing one material carry the SAME
-        // pointer, and one object whose material binding is re-created between
-        // frames carries a DIFFERENT one. Because this is a hard `continue`,
-        // the vertex/bone/material fallback that would still have paired them
-        // never runs.
-        //
-        // engRejWouldHash counts exactly the rejections where those hash
-        // clauses WOULD have accepted the pairing. If it tracks engRej, this
-        // gate is manufacturing the one-frame entries.
-        ++dbgEngReject;
-        if ((vertexDataMatches && boneHashesMatch) || materialHashesMatch) {
-          ++dbgEngRejectWouldHashMatch;
-        }
-        continue;
-      }
-    } else if (!(vertexDataMatches && boneHashesMatch || materialHashesMatch)) {
-      ++dbgHashReject;
+    if (!(vertexDataMatches && boneHashesMatch || materialHashesMatch)) {
       continue;
     }
     // TODO these heuristics could use more refinement.
@@ -700,72 +442,7 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     }
   }
   if (*out == nullptr) {
-    // NV-DXVK [BucketMiss]: no candidate in the bucket was accepted, so this
-    // draw gets a brand-new BlasEntry with an EMPTY SpatialMap -- which forces
-    // findSimilarInstance to miss and respawn the instance. bestScore is logged
-    // because acceptance is `score > bestScore` seeded with
-    // numeric_limits<float>::min(), the smallest POSITIVE float rather than
-    // lowest(): a candidate is only ever taken when its score is positive, and
-    // score is (up to 3000 in bonuses) minus SQUARED centroid distance. A
-    // correct match therefore loses once it is ~55 units away. Props sharing a
-    // mesh share a bucket, and the entry's stored position is wherever the
-    // FIRST instance stood, so every other instance of that mesh is far enough
-    // to score negative.
-    //
-    // bucketN vs examined tells whether the bucket even held a same-space,
-    // not-yet-touched candidate to score.
-    if (lookupHash(RtxOptions::findSimilarProbeVsHashes(),
-                   drawCall.getTransformData().vertexShaderHash)) {
-      const size_t bucketN = m_entries.count(hash);
-      Logger::info(str::format(
-        "[BucketMiss] f=", m_device->getCurrentFrameId(),
-        " vs=0x", std::hex,
-          static_cast<uint64_t>(drawCall.getTransformData().vertexShaderHash), std::dec,
-        " topoHash=0x", std::hex, static_cast<uint64_t>(hash), std::dec,
-        " bucketN=", bucketN,
-        " bestScore=", bestScore,
-        " seededMin=", std::numeric_limits<float>::min(),
-        " newPos=(", newWorldPosition.x, ",", newWorldPosition.y, ",", newWorldPosition.z, ")"));
-    }
-    // NV-DXVK [EntryReject]: one line per allocation, naming which clause turned
-    // every sibling away. A fresh entry has an empty SpatialMap, so this line is
-    // the direct cause of an instance respawn and of the reap that follows.
-    //
-    // Read engRej against engRejWouldHash. Equal means the engine-pointer gate
-    // rejected pairings that the hash clauses would have accepted, and the gate
-    // is the defect. engRejWouldHash near zero means the siblings genuinely were
-    // different objects and the allocation is correct -- then the churn is
-    // upstream of here, in whatever makes the bucket multi-entry.
-    //
-    // Gated on the probe VS list so it stays scoped to the shader being chased,
-    // and hard-capped because an allocation storm would otherwise be a firehose.
-    if (lookupHash(RtxOptions::findSimilarProbeVsHashes(),
-                   drawCall.getTransformData().vertexShaderHash)) {
-      static std::atomic<uint32_t> sEntryRejectLines { 0 };
-      constexpr uint32_t kMaxEntryRejectLines = 3000;
-      // Local: the [BucketMiss] block above scopes its own copy.
-      const size_t entryRejBucketN = m_entries.count(hash);
-      if (sEntryRejectLines.fetch_add(1, std::memory_order_relaxed) < kMaxEntryRejectLines) {
-        Logger::info(str::format(
-          "[EntryReject] f=", m_device->getCurrentFrameId(),
-          " vs=0x", std::hex,
-          static_cast<uint64_t>(drawCall.getTransformData().vertexShaderHash),
-          " dEng=0x", static_cast<uint64_t>(drawCall.engineMaterialPtr), std::dec,
-          " siblings=", dbgSiblings,
-          " engRej=", dbgEngReject,
-          " engRejWouldHash=", dbgEngRejectWouldHashMatch,
-          " hashRej=", dbgHashReject,
-          " touchedRej=", dbgTouchedReject,
-          " spaceRej=", dbgSpaceReject,
-          " shaderRej=", dbgShaderReject,
-          " bucketN=", entryRejBucketN,
-          " | engRej~=engRejWouldHash => the engineMaterialPtr gate is"
-          " manufacturing this entry"));
-      }
-    }
-
     // Failed to find similar blas, so allocate a new one
-    g_brMissed.fetch_add(1, std::memory_order_relaxed);
     *out = allocateEntry(hash, drawCall);
     // NV-DXVK [MvRaw]: stamp the pairing decision onto the entry. A fresh entry
     // has an EMPTY SpatialMap, so findSimilarInstance is guaranteed to miss and
@@ -783,11 +460,6 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
   // score <= 0 means the old std::numeric_limits<float>::min() seed would have
   // rejected this pairing and allocated a duplicate BlasEntry instead — so
   // `rescued` is a direct, per-frame measurement of the bug's former rate.
-  if (bestScore > 0.0f) {
-    g_brPaired.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    g_brRescued.fetch_add(1, std::memory_order_relaxed);
-  }
   // NV-DXVK [MvRaw]: record WHICH pairing produced this entry, for the motion
   // probe to read. bestTouched is captured before the caller touches the entry
   // again, so it is the staleness that actually decided the ranking.
@@ -802,18 +474,8 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
 BlasEntry* DrawCallCache::allocateEntry(XXH64_hash_t hash, const DrawCallState& drawCall) {
   auto iter = m_entries.emplace(hash, drawCall);
   BlasEntry* result = &iter->second;
-  m_liveEntries.emplace(result);
   result->frameCreated = m_device->getCurrentFrameId();
 
-  // NV-DXVK [MatBind identity]: register under engine identity so future
-  // frames can find this entry even after the content-derived bucket key
-  // goes stale (re-batched geometry). Key stored on the entry so GC removal
-  // uses the registration key (see BlasEntry::engineClassKey).
-  if (drawCall.engineMaterialPtr != 0) {
-    result->engineClassKey = makeEngineClassKey(
-        drawCall.engineMaterialPtr, drawCall.getTransformData().vertexShaderHash);
-    m_engineClassIndex.emplace(result->engineClassKey, result);
-  }
 
   // NV-DXVK [BlasNew]: log BlasEntry creation. The sky-mountain BLASes
   // (VS_2904d2 path-13, plus VS_1baf/VS_2094 path-10) ALWAYS log — and

@@ -82,7 +82,6 @@
 #include "rtx_restir_gi_rayquery.h"
 #include "rtx_composite.h"
 #include "rtx_debug_view.h"
-#include "rtx_debug_probes.h"
 
 #include "rtx/pass/sparse_rendering/sparse_rendering.h"
 
@@ -120,129 +119,9 @@
 
 #include "rtx_matrix_helpers.h"
 #include "../util/util_fastops.h"
-#include "rtx_geometry_source.h"
 
 // Destructor requires the struct definitions
 #include "rtx_sky.h"
-
-namespace dxvk::geometrysource {
-
-  struct Pending {
-    Range range;   // holds the buffer, so its address cannot be handed out again
-    std::weak_ptr<RasterGeometry::GeometryCapture> draw;
-  };
-
-  // The lock is for isProtected(), which the uploads of new buffers call from other threads.
-  static std::mutex s_mutex;
-  static std::unordered_map<const DxvkBuffer*, std::vector<Pending>> s_pending;
-  static uint32_t s_frameId = UINT32_MAX;
-  static uint32_t s_readableFrameId = UINT32_MAX;
-  static uint64_t s_bytesRead = 0;    // read from the game's buffers, or saved out of them
-  static uint64_t s_bytesSaved = 0;
-  static uint32_t s_frames = 0;
-
-  // Copies the ranges to buffers of their own. Draws that read the same range share the copy.
-  static void save(DxvkContext* ctx, const std::vector<Pending>& ranges) {
-    auto& pool = ctx->getDevice()->getCommon()->getSceneManager().getIndexStashPool();
-    std::vector<std::pair<const Range*, std::shared_ptr<RasterGeometry::IndexGpuStash>>> copies;
-    for (const Pending& pending : ranges) {
-      const auto draw = pending.draw.lock();
-      if (draw == nullptr)
-        continue;
-      const Range& range = pending.range;
-      std::shared_ptr<RasterGeometry::IndexGpuStash> copy;
-      for (const auto& done : copies) {
-        if (done.first->buf == range.buf && done.first->off == range.off && done.first->len == range.len)
-          copy = done.second;
-      }
-      if (copy == nullptr) {
-        copy = pool.acquire(range.len);
-        if (copy == nullptr) {
-          draw->valid = false;   // the bake reads the live buffer and retries
-          ONCE(Logger::warn("[GeometrySource] no memory to save a mesh the game is overwriting"));
-          continue;
-        }
-        if (copies.empty())
-          ctx->emitMemoryBarrier(0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-        ctx->copyBuffer(copy->buffer, 0, range.buf, range.off, range.len);
-        copies.emplace_back(&range, copy);
-        s_bytesSaved += range.len;
-      }
-      (range.vtxGroup < 0 ? draw->index : draw->vertex[range.vtxGroup]) = std::move(copy);
-    }
-  }
-
-  void protect(DxvkContext* ctx, uint32_t frameId, const std::shared_ptr<RasterGeometry::GeometryCapture>& draw, const Range& range) {
-    if (s_frameId != frameId) {
-      release();   // a frame that was not ray traced
-      s_frameId = frameId;
-      ++s_frames;
-    }
-    draw->valid = true;
-    s_bytesRead += range.len;
-    // Shaders can write these without a call that names them.
-    if (range.buf->info().usage & (VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) {
-      save(ctx, { Pending { range, draw } });
-      return;
-    }
-    std::lock_guard<std::mutex> lock(s_mutex);
-    s_pending[range.buf.ptr()].push_back(Pending { range, draw });
-  }
-
-  bool isProtected(const Rc<DxvkBuffer>& buffer) {
-    std::lock_guard<std::mutex> lock(s_mutex);
-    return s_pending.find(buffer.ptr()) != s_pending.end();
-  }
-
-  void saveBeforeWrite(DxvkContext* ctx, const Rc<DxvkBuffer>& buffer, VkDeviceSize offset, VkDeviceSize size) {
-    std::vector<Pending> overwritten;
-    {
-      std::lock_guard<std::mutex> lock(s_mutex);
-      const auto it = s_pending.find(buffer.ptr());
-      if (it == s_pending.end())
-        return;
-      auto& ranges = it->second;
-      const auto kept = std::stable_partition(ranges.begin(), ranges.end(), [&](const Pending& p) {
-        return p.range.off >= offset + size || offset >= p.range.off + p.range.len;
-      });
-      overwritten.assign(std::make_move_iterator(kept), std::make_move_iterator(ranges.end()));
-      ranges.erase(kept, ranges.end());
-      if (ranges.empty())
-        s_pending.erase(it);
-    }
-    save(ctx, overwritten);
-  }
-
-  void makeUploadsReadable(DxvkContext* ctx, uint32_t frameId) {
-    if (s_readableFrameId == frameId)
-      return;
-    s_readableFrameId = frameId;
-    ctx->emitMemoryBarrier(0,
-      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-  }
-
-  void release() {
-    std::unordered_map<const DxvkBuffer*, std::vector<Pending>> done;
-    {
-      std::lock_guard<std::mutex> lock(s_mutex);
-      done.swap(s_pending);
-    }
-    if (s_frames >= 30) {
-      Logger::info(str::format("[GeometrySource] per frame: readMB=", s_bytesRead / s_frames >> 20,
-        " savedMB=", s_bytesSaved / s_frames >> 20));
-      s_bytesRead = s_bytesSaved = 0;
-      s_frames = 0;
-    }
-  }
-
-}
 
 namespace dxvk {
 
@@ -266,8 +145,6 @@ namespace dxvk {
     std::vector<Draw> draws;
   };
 
-  // Remix API sky layers are linear HDR, so they use a float format for the sky matte and probe.
-  constexpr VkFormat kApiSkyFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
   Metrics Metrics::s_instance;
 
@@ -2557,7 +2434,6 @@ namespace dxvk {
     }
 
     getSceneManager().onFrameEnd(this, rayTracedThisFrame);
-    geometrysource::release();
   }
   
 #ifdef REMIX_DEVELOPMENT
@@ -2628,43 +2504,6 @@ namespace dxvk {
   void RtxContext::injectRTX(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targetImage, bool skipBackbufferBlit) {
     ScopedCpuProfileZone();
 
-    // [SkyTrace.matteClear] removed — per-frame white-clear of the matte
-    // was a diagnostic to test whether the matte content was the yellow-sky
-    // source. The [SkyTrace.matteContent] readback combined with
-    // [SkyTrace.primaryMiss]=0 proved the matte is essentially never sampled
-    // for visible-sky pixels in our test scenes (those pixels go through the
-    // world-hit IBL path which samples the SkyProbe cubemap, not the matte).
-    // Force-clearing the matte was nuking TF2's actual sky output for the
-    // few frames/pixels that DO take the primary-miss branch, so it's gone.
-    // [mainCamSnapshot] Log the RtCamera::Main world position the path
-    // tracer is about to render from. This is the camera *as the path
-    // tracer sees it*, after all upstream extraction / cache / snap
-    // logic. The frozen-screen-with-correct-camera state shows a
-    // specific value here on the frame the freeze starts; comparing it
-    // to live-render values from later frames is how we find what's
-    // changing.
-    {
-      auto& cm = getSceneManager().getCameraManager();
-      const auto& mainCam = cm.getCamera(CameraType::Main);
-      const uint32_t fid = m_device->getCurrentFrameId();
-      const bool isValid = mainCam.isValid(fid);
-      const Vector3 pos = isValid ? mainCam.getPosition(false /*non-freecam*/)
-                                  : Vector3{ 0.f, 0.f, 0.f };
-      // Throttled: log only on Z-change > 1 unit to avoid spamming, plus
-      // every 60th frame as a heartbeat so we always have an anchor.
-      static float sLastZ = 1e30f;
-      static uint32_t sLastFid = 0;
-      const bool zChanged = std::abs(pos.z - sLastZ) > 1.0f;
-      const bool heartbeat = (fid != sLastFid) && ((fid % 60) == 0);
-      if (isValid && (zChanged || heartbeat)) {
-        sLastZ = pos.z;
-        sLastFid = fid;
-        Logger::info(str::format(
-          "[mainCamSnapshot] frame=", fid,
-          " pos=(", pos.x, ",", pos.y, ",", pos.z, ")",
-          " valid=1"));
-      }
-    }
     // NV-DXVK [BlitDiag]: total injectRTX wall time. Gated off now that
     // the skip-blit stall is understood. Set RTX_BLIT_DIAG=1 to re-enable.
     static const bool s_blitDiagEnabledOuter = []() {
@@ -4042,208 +3881,6 @@ namespace dxvk {
     }
   }
 
-  void RtxContext::recordVisibleSurfacesReadback(const Resources::RaytracingOutput& rtOutput) {
-    if constexpr (!kEnableRtxDebugProbes) {
-      return;
-    }
-    const uint32_t curFrame = m_device->getCurrentFrameId();
-
-    // Gate: only run during actual gameplay frames.
-    //  - camera must be valid
-    //  - throttle to one readback per kReadbackPeriod frames (avoids 14 MB/frame staging churn)
-    constexpr uint32_t kReadbackPeriod = 3;
-    if ((curFrame % kReadbackPeriod) != 0) {
-      return;
-    }
-    if (!getSceneManager().getCamera().isValid(curFrame)) {
-      // Diag: surface why we skipped, throttled to once per ~17s
-      static uint32_t s_lastDiag = 0;
-      if (curFrame - s_lastDiag > 1000 || curFrame < s_lastDiag) {
-        s_lastDiag = curFrame;
-        // [SpawnGeomDiag] renamed from [VisibleSurf] to bypass log.cpp's
-        // "[VisibleSurf]" filter.
-        Logger::info(str::format("[SpawnGeomDiag.VisibleSurf] frame=", curFrame, " skipped: camera invalid"));
-      }
-      return;
-    }
-
-    Rc<DxvkImage> srcImage = rtOutput.m_downscaled.sharedSurfaceIndex.image(Resources::AccessType::Read);
-    if (srcImage == nullptr) {
-      return;
-    }
-
-    // Reap completed async tasks
-    {
-      auto& tasks = m_visibleSurfacesReadback.asyncTasks;
-      tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [](std::future<void>& f) {
-        return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-      }), tasks.end());
-    }
-
-    const VkExtent3D extent = srcImage->info().extent;
-    constexpr VkDeviceSize kBytesPerPixel = sizeof(uint32_t);
-    const VkDeviceSize totalBytes = kBytesPerPixel * extent.width * extent.height;
-
-    DxvkBufferCreateInfo bufInfo {};
-    bufInfo.size    = totalBytes;
-    bufInfo.usage   = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    bufInfo.stages  = VK_PIPELINE_STAGE_TRANSFER_BIT  | VK_PIPELINE_STAGE_HOST_BIT;
-    bufInfo.access  = VK_ACCESS_TRANSFER_WRITE_BIT    | VK_ACCESS_HOST_READ_BIT;
-    const VkMemoryPropertyFlags memType =
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-    Rc<DxvkBuffer> readbackDst = m_device->createBuffer(
-      bufInfo, memType, DxvkMemoryStats::Category::RTXBuffer, "Visible Surfaces Readback");
-
-    VkImageSubresourceLayers subres {};
-    subres.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    subres.mipLevel       = 0;
-    subres.baseArrayLayer = 0;
-    subres.layerCount     = 1;
-
-    copyImageToBuffer(
-      readbackDst, 0, kBytesPerPixel, kBytesPerPixel * extent.width,
-      srcImage, subres, VkOffset3D { 0, 0, 0 }, extent);
-
-    this->emitMemoryBarrier(0,
-      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_PIPELINE_STAGE_HOST_BIT,     VK_ACCESS_HOST_READ_BIT);
-
-    const uint64_t syncValue = ++m_visibleSurfacesReadback.signalValue;
-    this->signal(m_visibleSurfacesReadback.signal, syncValue);
-
-    const uint32_t frameIdx   = m_device->getCurrentFrameId();
-    const uint32_t pixelCount = extent.width * extent.height;
-    Rc<sync::Fence> signalRef = m_visibleSurfacesReadback.signal;
-
-    m_visibleSurfacesReadback.asyncTasks.push_back(std::async(std::launch::async,
-      [cReadbackDst = std::move(readbackDst), syncValue, signalRef, frameIdx, pixelCount,
-       w = extent.width, h = extent.height]() mutable {
-        signalRef->wait(syncValue);
-        const uint32_t* p = reinterpret_cast<const uint32_t*>(cReadbackDst->mapPtr(0));
-        if (p == nullptr) {
-          return;
-        }
-        std::map<uint32_t, uint32_t> counts;
-        uint32_t invalidPixels = 0;
-        for (uint32_t i = 0; i < pixelCount; ++i) {
-          const uint32_t v = p[i];
-          if (v == SURFACE_INDEX_INVALID) { ++invalidPixels; continue; }
-          counts[v]++;
-        }
-        // Build "id:count" pairs sorted by count desc, top 32
-        std::vector<std::pair<uint32_t, uint32_t>> sorted(counts.begin(), counts.end());
-        std::sort(sorted.begin(), sorted.end(),
-          [](const auto& a, const auto& b) { return a.second > b.second; });
-        std::string ids;
-        ids.reserve(sorted.size() * 12);
-        size_t shown = 0;
-        for (auto& kv : sorted) {
-          if (shown++ >= 32) { ids += "..."; break; }
-          ids += std::to_string(kv.first);
-          ids += ':';
-          ids += std::to_string(kv.second);
-          ids += ' ';
-        }
-        // [SpawnGeomDiag.VisibleSurf] also dump the FULL set of visible
-        // surface IDs as a sorted comma-separated list. The "top=" field
-        // only covers the 32 highest-count IDs; without the full list we
-        // can't tell whether a low-count surface (e.g. distant floor
-        // tile) is actually visible or completely missed. This is the
-        // diagnostic that resolves the floor question definitively: if
-        // the PI batch's surfRange is fully absent from this list, those
-        // instances are not being intersected by any primary ray.
-        std::string allIds;
-        allIds.reserve(sorted.size() * 6);
-        std::vector<uint32_t> sortedById;
-        sortedById.reserve(counts.size());
-        for (auto& kv : counts) sortedById.push_back(kv.first);
-        std::sort(sortedById.begin(), sortedById.end());
-        for (uint32_t id : sortedById) {
-          allIds += std::to_string(id);
-          allIds += ',';
-        }
-        if (!allIds.empty() && allIds.back() == ',') allIds.pop_back();
-        // [SpawnGeomDiag] renamed from [VisibleSurf] so log.cpp's filter
-        // doesn't drop it. This is the diagnostic that answers "which
-        // surface IDs do primary rays actually hit?" — for the missing-
-        // floor debug, if the floor's surface IDs (from PI batch
-        // baseSurfaceIndex + offset) don't appear here, the floor BLAS
-        // is in TLAS but rays don't intersect it (mask=0, transform
-        // wrong, or back-face culled). If they DO appear, the bug is in
-        // material/shading after intersection.
-        Logger::info(str::format(
-          "[SpawnGeomDiag.VisibleSurf] frame=", frameIdx,
-          " res=", w, "x", h,
-          " unique=", counts.size(),
-          " invalidPx=", invalidPixels,
-          " top=[", ids, "]",
-          " all=[", allIds, "]"));
-
-        // NV-DXVK [SkyTrace.topHitSurf]: top-band (upward-ray) surface-index
-        // split, read PRE-ALIAS. This readback runs at line ~5510, BEFORE the
-        // disocclusion pass reuses m_sharedSurfaceIndex storage — so it sees the
-        // real primary-gbuffer surface indices. (The composite-time copy in
-        // recordPrimaryMissCountReadback reads the ALIASED buffer and is
-        // meaningless — see [SkyTrace.topHitSurfAliased] for the broken control.)
-        // Replicates primaryMiss's 512x512 center tile; TOP band = first third
-        // of the rows (topPx ~= 512*170 = 87040). RAW dump, no single-sentinel
-        // guess: the genuine miss value is SURFACE_INDEX_INVALID=0x1FFFFF (NOT
-        // 0xFFFF). In a BLACK frame (primaryMiss top=100%): band ~all 0x1FFFFF =>
-        // TRUE geometric miss (trims absent from / mis-placed in the traversed
-        // TLAS — see [TlasMember]); small valid indices => rays HIT a surface
-        // that shades black (shading/material). rawSamples[] are for eyeballing.
-        {
-          constexpr uint32_t kTile = 512u;
-          const uint32_t tileW = std::min(kTile, w);
-          const uint32_t tileH = std::min(kTile, h);
-          if (tileW > 0u && tileH > 0u) {
-            const uint32_t offX  = (w - tileW) / 2u;
-            const uint32_t offY  = (h - tileH) / 2u;
-            const uint32_t bandH = std::max(1u, tileH / 3u);  // top band rows [offY, offY+bandH)
-            uint32_t topPx = 0u;
-            uint32_t nInvalidReal = 0u;   // == SURFACE_INDEX_INVALID (0x1FFFFF)
-            uint32_t nInvalidFF = 0u;     // == 0xFFFF or 0xFFFFFFFF
-            uint32_t nValid = 0u;         // anything else (a real hit surface)
-            uint32_t vMin = 0xFFFFFFFFu, vMax = 0u, vSample = 0xFFFFFFFFu;
-            for (uint32_t yy = 0u; yy < bandH; ++yy) {
-              const uint32_t y = offY + yy;
-              for (uint32_t xx = 0u; xx < tileW; ++xx) {
-                const uint32_t si = p[y * w + (offX + xx)];
-                ++topPx;
-                if (si == SURFACE_INDEX_INVALID) {
-                  ++nInvalidReal;
-                } else if (si == 0xFFFFu || si == 0xFFFFFFFFu) {
-                  ++nInvalidFF;
-                } else {
-                  ++nValid;
-                  if (si < vMin) vMin = si;
-                  if (si > vMax) vMax = si;
-                  vSample = si;
-                }
-              }
-            }
-            // 4 raw samples at fixed band positions (corners + center) to eyeball.
-            const uint32_t s0 = p[(offY)              * w + (offX)];
-            const uint32_t s1 = p[(offY)              * w + (offX + tileW - 1u)];
-            const uint32_t s2 = p[(offY + bandH / 2u) * w + (offX + tileW / 2u)];
-            const uint32_t s3 = p[(offY + bandH - 1u) * w + (offX + tileW - 1u)];
-            Logger::info(str::format(
-              "[SkyTrace.topHitSurf] frame=", frameIdx,
-              " topPx=", topPx,
-              " invReal(0x1FFFFF)=", nInvalidReal,
-              " invFF=", nInvalidFF,
-              " valid=", nValid,
-              " validRange=[", (nValid ? vMin : 0u), ",", vMax, "]",
-              " validSample=", (nValid ? vSample : 0xFFFFFFFFu),
-              " rawSamples=[", s0, ",", s1, ",", s2, ",", s3, "]"));
-          }
-        }
-      }));
-  }
-
   // NV-DXVK [Atmosphere.lut readback]: copy three Z-slices of the
   // AerialPerspective LUT (near-camera, mid, far) to a HOST_VISIBLE
   // staging buffer, decode RGBA16F on a worker, and log min/max/avg
@@ -5235,7 +4872,7 @@ namespace dxvk {
     // Decode supported formats only. Matte is one of: R8G8B8A8_SRGB (43)
     // / R8G8B8A8_UNORM (37) / B10G11R11_UFLOAT_PACK32 (122) /
     // R16G16B16A16_UNORM (91) / R16G16B16A16_SFLOAT (97), depending on
-    // skyForceHDR() and the per-game format choice.
+    // the sky format.
     uint32_t bytesPerTexel = 0;
     if (matteFormat == VK_FORMAT_R8G8B8A8_SRGB
      || matteFormat == VK_FORMAT_R8G8B8A8_UNORM) {
@@ -5583,9 +5220,7 @@ namespace dxvk {
   }
 
   void RtxContext::addLights(const RtxLegacyLight* pLights, const uint32_t numLights) {
-    for (uint32_t i = 0; i < numLights; i++) {
-      getSceneManager().addLight(pLights[i]);
-    }
+    getSceneManager().queueLights(pLights, numLights);
   }
 
   void RtxContext::commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState, ShardedDrawInfo* shardInfo){
@@ -5602,8 +5237,7 @@ namespace dxvk {
     // NV-DXVK slice 7: SERVED AT FLUSH, so there is nothing left to do here.
     // The pre-pass registered its fog, classified its camera and touched its
     // record in arena order (SceneManager::processDeferredDrawBatch). Everything
-    // below is for a draw that will be committed -- including the index stash
-    // copy, which for a served draw would be GPU work whose result nothing reads.
+    // below is for a draw that will be committed.
     //
     // Nor for a sky draw handed over at its own place in the frame, which carries
     // the camera buffer it was issued with: it only draws the sky background. Its
@@ -5613,247 +5247,17 @@ namespace dxvk {
       return;
     }
 
-    // NV-DXVK [perf, GPU index stash]: record the dynamic-IB stash copy HERE —
-    // this lambda replays IN-ORDER on the CS stream, after this draw's bindings
-    // and before any later Map(DISCARD) rename replay, so the logical buffer
-    // still resolves to the physical slice the rasterized draw consumed. A
-    // GPU->GPU copy at this point captures exactly the bytes the draw used,
-    // with zero CPU reads of write-combined memory (replaces the per-draw CPU
-    // index snapshot — see rtx_types.h indexDataGpuStash). The stash is read
-    // back out at prepScene time by cacheIndexDataOnGPU / the kUpdateBVH
-    // refresh, behind a transfer->transfer barrier.
-    {
-      auto& g = drawCallState.geometryData;
-      if (g.indexNeedsGpuStash) {
-        g.indexNeedsGpuStash = false;
-        if (g.indexBuffer.defined() && g.indexBuffer.buffer() != nullptr && g.indexCount > 0) {
-          const VkDeviceSize stashLen =
-            VkDeviceSize(g.indexCount) * g.indexBuffer.stride();
-          // POOLED: this used to createBuffer() per draw — ~600 device-local
-          // allocations per frame on the CS thread, each holding the memory
-          // allocator lock, each retained for the referencing BlasEntry's
-          // lifetime. acquire() serves them from a size-classed free list and
-          // the handle's deleter checks the buffer back in, so steady state
-          // allocates nothing. See IndexStashPool in rtx_scene_manager.h.
-          g.indexDataGpuStash = getSceneManager().getIndexStashPool().acquire(stashLen);
-          if (g.indexDataGpuStash != nullptr) {
-            copyBuffer(g.indexDataGpuStash->buffer, 0,
-                       g.indexBuffer.buffer(),
-                       g.indexBuffer.offset() + g.indexBuffer.offsetFromSlice(),
-                       stashLen);
-          }
-        }
-      }
-    }
-
-    // NV-DXVK [flicker V8: SubmitDraw-ordered geometry capture — consume side].
-    // The capture lambda (emitted by SubmitDraw at the draw's own position in
-    // the CS stream, so it ran strictly BEFORE this tail-emitted commit) filled
-    // gpuCapture with pooled copies of the draw's exact VB/IB windows. Rebind
-    // the geometry's source RasterBuffers onto those copies so every bake
-    // consumer downstream (cacheIndexDataOnGPU, interleaveGeometry,
-    // generateTriangleList) reads bytes that cannot be torn by the engine's
-    // next upload. Strides, formats and offsetFromSlice are preserved, and all
-    // streams of a group share one DxvkBufferSlice, so the interleaved-layout
-    // detection and the fast/slow bake path choice are unchanged.
-    // See RasterGeometry::GeometryCapture in rtx_types.h for the full story.
-    {
-      auto& g = drawCallState.geometryData;
-      const auto& cap = g.gpuCapture;
-      if (cap != nullptr && cap->valid) {
-        if (cap->wantIndex && cap->index != nullptr && g.indexBuffer.defined()) {
-          g.indexBuffer = RasterBuffer(
-            DxvkBufferSlice(cap->index->buffer), 0,
-            g.indexBuffer.stride(), g.indexBuffer.indexType());
-        }
-        // One shared slice per vertex group keeps matches() true between
-        // streams that shared a source slice (isVertexDataInterleaved).
-        DxvkBufferSlice groupSlice[RasterGeometry::GeometryCapture::kMaxVertexGroups];
-        for (uint32_t i = 0; i < RasterGeometry::GeometryCapture::kMaxVertexGroups; ++i) {
-          if (cap->vertex[i] != nullptr) {
-            groupSlice[i] = DxvkBufferSlice(cap->vertex[i]->buffer);
-          }
-        }
-        const auto rebindStream = [&](RasterBuffer& rb, uint32_t streamIdx) {
-          const uint8_t grp = cap->streamGroup[streamIdx];
-          if (grp == RasterGeometry::GeometryCapture::kStreamNotCaptured
-              || grp >= RasterGeometry::GeometryCapture::kMaxVertexGroups
-              || cap->vertex[grp] == nullptr
-              || !rb.defined()) {
-            return;
-          }
-          rb = RasterBuffer(groupSlice[grp], rb.offsetFromSlice(), rb.stride(), rb.vertexFormat());
-        };
-        rebindStream(g.positionBuffer,  0);
-        rebindStream(g.normalBuffer,    1);
-        rebindStream(g.texcoordBuffer,  2);
-        rebindStream(g.texcoord1Buffer, 3);
-        rebindStream(g.color0Buffer,    4);
-        g.sourceIsGpuCapture = true;
-        // What was not copied is still as the draw saw it, and is read where it is.
-        this->spillRenderPass(true);
-        geometrysource::makeUploadsReadable(this, m_device->getCurrentFrameId());
-      }
-    }
-
-    // NV-DXVK [perf][CommitRT]: CS-thread cost probe. This runs per-draw on the dxvk
-    // CS thread — the consumer that SubmitDraw's EmitCs feeds. The game (d3d11) thread
-    // spends ~half its wall time STALLED (wall >> cpuCycles) on a system with CPU
-    // headroom, which points to it blocking on THIS thread via command-stream
-    // backpressure. Accumulate wall time + draw count + distinct frames, emit per ~3s
-    // window. If totalMs/frames ≈ the frame time, the CS thread is the real bottleneck
-    // and commitGeometryToRT (not the game-thread injection) is what to optimize.
-    static thread_local int64_t  s_commitAccNs   = 0;
-    static thread_local int64_t  s_commitFinalizeNs = 0; // finalizePendingFutures (future sync / stall)
-    static thread_local int64_t  s_commitSubmitNs   = 0; // submitDrawState (scene geometry build)
-    static thread_local uint64_t s_commitCount   = 0;
-    static thread_local uint32_t s_commitFrames  = 0;
-    static thread_local uint32_t s_commitLastFid = UINT32_MAX;
-    static thread_local std::chrono::steady_clock::time_point s_commitLastLog{};
-    static thread_local bool s_commitInit = false;
-    const auto tCommit0 = std::chrono::steady_clock::now();
-    if (!s_commitInit) { s_commitLastLog = tCommit0; s_commitInit = true; }
-    {
-      const uint32_t fidNow = m_device->getCurrentFrameId();
-      if (fidNow != s_commitLastFid) { s_commitLastFid = fidNow; ++s_commitFrames; }
-    }
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(tCommit0 - s_commitLastLog).count() >= 3000) {
-      // perFrameMs split: finalize (waiting on geometry-hash/skinning worker futures)
-      // vs submit (SceneManager::submitDrawState — instance + BLAS-input build) vs the
-      // remainder (entry diagnostics + camera classification). Tells us whether the CS
-      // thread is COMPUTING geometry or STALLED waiting on worker threads.
-      const int64_t fr = s_commitFrames ? int64_t(s_commitFrames) : 1;
-
-      // NV-DXVK [Perf.Report]: top of the dxvk-cs per-draw chain. Everything
-      // under it ([ProcDCS], [Perf.SceneObj]) is NESTED inside this number and
-      // must never be added to it -- see PERF_INSTRUMENTATION_MAP section 2.
-      perfreport::publishWindow(perfreport::Slot::CommitRtMs,
-        double(s_commitAccNs) / 1.0e6, uint64_t(fr));
-      perfreport::publishWindow(perfreport::Slot::CommitSubmitMs,
-        double(s_commitSubmitNs) / 1.0e6, uint64_t(fr));
-      perfreport::publishWindow(perfreport::Slot::CommitFinalizeMs,
-        double(s_commitFinalizeNs) / 1.0e6, uint64_t(fr));
-      perfreport::publishWindow(perfreport::Slot::HygDrawsCommitted,
-        double(s_commitCount), uint64_t(fr));
-
-      Logger::info(str::format(
-        "[CommitRT] window draws=", s_commitCount,
-        " frames=", s_commitFrames,
-        " perFrameMs=", s_commitAccNs / 1000000 / fr,
-        " finalizeMs=", s_commitFinalizeNs / 1000000 / fr,
-        " submitMs=", s_commitSubmitNs / 1000000 / fr,
-        " otherMs=", (s_commitAccNs - s_commitFinalizeNs - s_commitSubmitNs) / 1000000 / fr,
-        " avgUsPerDraw=", (s_commitCount ? (s_commitAccNs / 1000 / int64_t(s_commitCount)) : 0)));
-      s_commitLastLog = tCommit0;
-      s_commitAccNs = 0; s_commitFinalizeNs = 0; s_commitSubmitNs = 0;
-      s_commitCount = 0; s_commitFrames = 0;
-    }
-    struct CommitTimerGuard {
-      std::chrono::steady_clock::time_point t0;
-      int64_t& acc; uint64_t& cnt;
-      ~CommitTimerGuard() {
-        acc += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        ++cnt;
-      }
-    } commitGuard{ tCommit0, s_commitAccNs, s_commitCount };
 
     RasterGeometry& geoData = drawCallState.geometryData;
     DrawCallTransforms& transformData = drawCallState.transformData;
 
-    // NV-DXVK [FlagTrace.P3]: point 3 of three — at the entry to
-    // commitGeometryToRT, inside the EmitCs lambda on the CS thread.
-    // This is the LAST observation point before updateInstance runs.
-    // If P2 (pre-EmitCs in SubmitDraw) shows ignAC=1 but P3 shows
-    // ignAC=0, the flag is being lost in the lambda capture or the
-    // DxvkContext command-stream replay. Scoped to VS_2904d2, first
-    // 4/frame — matching P1/P2 so the three lines can be diffed.
-    {
-      const auto vsHashP3 = transformData.vertexShaderHash;
-      if (vsHashP3 == 0x2904d2163ef31a17ull) {
-        thread_local uint32_t sP3Frame = UINT32_MAX;
-        thread_local uint32_t sP3Count = 0;
-        const uint32_t curFP3 = m_device->getCurrentFrameId();
-        if (sP3Frame != curFP3) { sP3Frame = curFP3; sP3Count = 0; }
-        if (sP3Count < 4u) {
-          sP3Count += 1;
-          Logger::info(str::format(
-            "[FlagTrace.P3.CommitEntry] vs=0x", std::hex, vsHashP3, std::dec,
-            " f=", curFP3,
-            " ignAC=", (drawCallState.getCategoryFlags().test(
-                          InstanceCategories::IgnoreAntiCulling) ? 1 : 0),
-            " propId=0x", std::hex, transformData.stablePropId, std::dec,
-            " catRaw=0x", std::hex,
-              static_cast<uint64_t>(drawCallState.getCategoryFlags().raw()), std::dec));
-        }
-      }
-    }
 
-    // NV-DXVK [CommitVsTrace]: log EVERY distinct VS hash that reaches
-    // commitGeometryToRT once per session. Goal: identify which sub-
-    // view VS hashes (visible in d3d11_rtx [PropIdTrace] log but absent
-    // from instance manager's [InstCounts] log) actually arrive here
-    // vs. which get dropped earlier inside d3d11_rtx::SubmitDraw.
-    //
-    // Each VS hash logs ONCE per session. Pair this with the existing
-    // [PropIdTrace] (3340 hits for VS_1baf78e08c4e8fed) and [InstCounts]
-    // (0 hits for the same) — if VS_1baf78 appears in [CommitVsTrace],
-    // the rejection is downstream in commitGeometryToRT or
-    // processDrawCallState. If it doesn't appear, the rejection is
-    // upstream in d3d11_rtx::SubmitDraw (the EmitCs/lambda block at
-    // d3d11_rtx.cpp:15208 may be conditionally skipped, OR the draw
-    // gets routed through a non-RT path entirely).
-    //
-    // Also captures the IgnoreAntiCulling flag and the categoryFlags
-    // bitset, so we can verify the reproject-branch's setCategory
-    // applied to this drawcall.
-    {
-      static std::mutex sCommitVsMu;
-      static std::unordered_set<uint64_t> sCommitVsSeen;
-      const uint64_t vsH = static_cast<uint64_t>(transformData.vertexShaderHash);
-      bool first = false;
-      {
-        std::lock_guard<std::mutex> lk(sCommitVsMu);
-        first = sCommitVsSeen.insert(vsH).second;
-      }
-      if (first) {
-        const bool hasIAC = drawCallState.getCategoryFlags().test(
-          InstanceCategories::IgnoreAntiCulling);
-        Logger::info(str::format(
-          "[CommitVsTrace] vs=0x", std::hex, vsH, std::dec,
-          " camType=", static_cast<uint32_t>(drawCallState.cameraType),
-          " ignAntiCull=", (hasIAC ? 1 : 0),
-          " catFlags=0x", std::hex,
-            static_cast<uint64_t>(drawCallState.getCategoryFlags().raw()),
-            std::dec,
-          " stablePropId=0x", std::hex, transformData.stablePropId, std::dec,
-          " verts=", geoData.vertexCount,
-          " — first sighting at commitGeometryToRT"));
-      }
-    }
 
-    // NV-DXVK: UV-transform pipeline diag — did the non-identity matrix set
-    // by D3D11Rtx survive the EmitCs lambda-capture boundary?
-    {
-      static uint32_t sCommitUVx = 0;
-      if (sCommitUVx < 20) {
-        const auto& m = transformData.textureTransform;
-        if (m != Matrix4()) {
-          ++sCommitUVx;
-          Logger::info(str::format(
-            "[RtxCtx.UVx] commitGeometryToRT received non-identity xform "
-            "col0=(", m.data[0].x, ",", m.data[0].y, ") ",
-            "col1=(", m.data[1].x, ",", m.data[1].y, ") ",
-            "col3=(", m.data[3].x, ",", m.data[3].y, ")"));
-        }
-      }
-    }
 
     // NV-DXVK [BatchSubmitDraw]: with rtx.batchHashes the hashes are pre-computed in the
     // frame-end parallel-for (no future). Accept either a pending future OR already-filled
     // hashes; finalizeGeometryHashes handles both.
-    assert(geoData.futureGeometryHashes.valid()
-           || geoData.hashes[HashComponents::VertexPosition] != kEmptyHash);
+    assert(geoData.hashes[HashComponents::VertexPosition] != kEmptyHash);
     assert(geoData.positionBuffer.defined());
 
 
@@ -5879,42 +5283,10 @@ namespace dxvk {
         ? &cameraManager.getCamera(cameraManager.getLastSetCameraType())
         : nullptr;
 
-    // NV-DXVK [WidowCam]: WHY pLastCamera is the wrong camera. finalizeSkinning
-    // (in finalizePendingFutures below) rebuilds the Widow's o2w from
-    // `lastCamera` = the LAST-SET camera type — a global last-wins state (see
-    // the TODO above), NOT the draw's own camera. [WidowBake] showed that
-    // camera's w2v=(7107,-6387,2797) teleports the ship while the draw's own
-    // w2v=(-15189,...) is correct. Dump: which type is last-set, the draw's own
-    // w2v (captured BEFORE finalize overwrites it), and every valid camera's
-    // w2v — so we can see which camera type actually matches the draw (= the
-    // one the Widow SHOULD be finalized against). Raw, capped, by-model gated.
-    if (drawCallState.isWidowModel) {
-      static uint32_t s_widowCamN = 0;
-      if (s_widowCamN < 160u) {
-        ++s_widowCamN;
-        const Matrix4& drawW2v = drawCallState.getTransformData().worldToView;
-        const CameraType::Enum lastType = cameraManager.getLastSetCameraType();
-        std::string camDump;
-        for (uint32_t ci = 0; ci < CameraType::Count; ++ci) {
-          const CameraType::Enum ct = static_cast<CameraType::Enum>(ci);
-          if (!cameraManager.isCameraValid(ct)) continue;
-          const Matrix4 w2v = cameraManager.getCamera(ct).getWorldToView(false);
-          camDump += str::format(" [", ci, "]=(", w2v[3][0], ",", w2v[3][1], ",", w2v[3][2], ")");
-        }
-        Logger::info(str::format(
-          "[WidowCam] n=", s_widowCamN,
-          " lastSetType=", uint32_t(lastType),
-          " lastCamValid=", (lastCamera != nullptr ? 1 : 0),
-          " drawW2vT=(", drawW2v[3][0], ",", drawW2v[3][1], ",", drawW2v[3][2], ")",
-          " validCamsW2vT:", camDump));
-      }
-    }
 
-    // Sync any pending work with geometry processing threads
-    const auto tCommitFin0 = std::chrono::steady_clock::now();
-    const bool futuresReady = drawCallState.finalizePendingFutures(lastCamera);
-    s_commitFinalizeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - tCommitFin0).count();
+    // A sharded draw was made ready before it was placed (processDeferredDrawBatch).
+    const bool futuresReady = (shardInfo != nullptr && shardInfo->route == ShardedDrawInfo::Route::kSharded)
+      || drawCallState.finalizePendingFutures(lastCamera);
     if (futuresReady) {
       // Camera projection jitter must use the final DLSS/RR render resolution.
       prepareScreenResolution();
@@ -5926,75 +5298,6 @@ namespace dxvk {
         drawCallState.cameraType = cameraManager.processCameraData(drawCallState);
       }
 
-      // NV-DXVK [ShipDraw]: per-DRAW world AABB + camera classification for the hull shaders,
-      // logged BEFORE the Unknown-skip / sky / merge so it reflects each individual submission
-      // (the instance census only sees the post-merge batch AABB, which is useless for one ship).
-      // boundingBox here is the tight per-draw object-space box (finalized just above); transform
-      // it by this draw's objectToWorld for true world coords. cameraType is the classification
-      // this draw just got — if the hull draw flips to Sky/Unknown in the vanish direction, that
-      // reclassification IS the vanish. Diff visible vs vanished:
-      //   worldCen moves       -> ship geometry teleported.
-      //   worldCen same, camType flips (Main->Sky/Unknown) -> the draw is being rerouted/dropped.
-      //   worldCen same, camType Main, but still vanishes -> occlusion (skybox wins) downstream.
-      {
-        // NV-DXVK: these two [ShipDraw]/[ShipDraw.w2v] lines fire PER ship draw (~8-17x
-        // per frame each) via synchronous Logger::info disk writes — a major framerate
-        // sink. Their world AABB is also unreliable (samples a device-local VB whose
-        // mapPtr() is null => sampled=0 => +/-FLT_MAX). [ShipSubmit] (one aggregated line
-        // per frame in rtx_scene_manager.cpp) supersedes them for the vanish question, so
-        // they are gated OFF by default. Flip to true only if you need the per-draw w2v.
-        static const bool kEnableShipDrawPerDraw = false;
-        const uint64_t vsH = static_cast<uint64_t>(drawCallState.getTransformData().vertexShaderHash);
-        if (kEnableShipDrawPerDraw && (vsH == 0x292b6ba0d1854f28ull || vsH == 0x29146e1dd50b0314ull)) {
-          const Matrix4& o2wD = drawCallState.getTransformData().objectToWorld;
-          // SYNCHRONOUS per-draw world AABB from the actual vertex data (no async future, no
-          // batch merge). Sample up to 64 vertices, transform each by this draw's o2w, accumulate
-          // world min/max. This is the ground truth for "where is this draw in the world".
-          const RasterGeometry& geoD = drawCallState.getGeometryData();
-          Vector3 vMin( FLT_MAX,  FLT_MAX,  FLT_MAX);
-          Vector3 vMax(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-          uint32_t sampled = 0u;
-          const uint8_t* posBase = geoD.positionBuffer.defined()
-            ? reinterpret_cast<const uint8_t*>(geoD.positionBuffer.mapPtr()) : nullptr;
-          const uint32_t posStride = geoD.positionBuffer.defined() ? geoD.positionBuffer.stride() : 0u;
-          const uint32_t vCount = geoD.vertexCount;
-          if (posBase != nullptr && posStride >= sizeof(Vector3) && vCount > 0u) {
-            const uint32_t step = (vCount > 64u) ? (vCount / 64u) : 1u;
-            for (uint32_t vi = 0u; vi < vCount; vi += step) {
-              const Vector3 p = *reinterpret_cast<const Vector3*>(posBase + size_t(posStride) * vi);
-              const Vector3 pw = (o2wD * Vector4(p, 1.0f)).xyz();
-              vMin.x = std::min(vMin.x, pw.x); vMin.y = std::min(vMin.y, pw.y); vMin.z = std::min(vMin.z, pw.z);
-              vMax.x = std::max(vMax.x, pw.x); vMax.y = std::max(vMax.y, pw.y); vMax.z = std::max(vMax.z, pw.z);
-              ++sampled;
-            }
-          }
-          const Vector3 vCen = (sampled > 0u) ? ((vMin + vMax) * 0.5f) : Vector3(0.f);
-          Logger::info(str::format(
-            "[ShipDraw] f=", m_device->getCurrentFrameId(),
-            " vs=0x", std::hex, vsH, std::dec,
-            " camType=", uint32_t(drawCallState.cameraType),
-            " sampled=", sampled, " vtx=", vCount,
-            " worldCen=(", vCen.x, ",", vCen.y, ",", vCen.z, ")",
-            " worldMin=(", vMin.x, ",", vMin.y, ",", vMin.z, ")",
-            " worldMax=(", vMax.x, ",", vMax.y, ",", vMax.z, ")",
-            " o2w.t=(", float(o2wD[3][0]), ",", float(o2wD[3][1]), ",", float(o2wD[3][2]), ")"));
-          // NV-DXVK [ShipDraw.w2v]: 0x292b is class static_mesh_cb3_owns_transform — its placement
-          // comes from THIS draw's cb3-decomposed worldToView (not the bone palette, not the main
-          // camera). o2w is identity, so verts*worldToView*proj is what positions the ship. If the
-          // ship's draw worldToView is wrong/stale at the vanish yaw, the geometry projects behind
-          // the camera. Diff visible vs vanish: the translation row (r3 = view-space origin pos /
-          // implied camera) jumping is the cb3-decomposition bug. Compare to [ShipXform] w2v (the
-          // real Main camera) — if THIS differs from that during the vanish, cb3 decomposed wrong.
-          const Matrix4& w2vD = drawCallState.getTransformData().worldToView;
-          Logger::info(str::format(
-            "[ShipDraw.w2v] f=", m_device->getCurrentFrameId(),
-            " camType=", uint32_t(drawCallState.cameraType),
-            " r0=(", float(w2vD[0][0]), ",", float(w2vD[0][1]), ",", float(w2vD[0][2]), ")",
-            " r1=(", float(w2vD[1][0]), ",", float(w2vD[1][1]), ",", float(w2vD[1][2]), ")",
-            " r2=(", float(w2vD[2][0]), ",", float(w2vD[2][1]), ",", float(w2vD[2][2]), ")",
-            " t=(", float(w2vD[3][0]), ",", float(w2vD[3][1]), ",", float(w2vD[3][2]), ")"));
-        }
-      }
 
       if (drawCallState.cameraType == CameraType::Unknown) {
         if (RtxOptions::skipObjectsWithUnknownCamera()) {
@@ -6004,46 +5307,6 @@ namespace dxvk {
         drawCallState.cameraType = CameraType::Enum::Main;
       }
 
-      // NV-DXVK (fix 4): TLAS coord-space coherence gate — DIAGNOSTIC ONLY.
-      // The classifier hysteresis in CameraManager::processCameraData is the
-      // primary defense against the per-frame Main flicker. Once that's
-      // holding, a secondary rewrite here would only be useful for draws
-      // that the classifier demoted (Unknown) but the user has opted in to
-      // keeping via !skipObjectsWithUnknownCamera. Rewriting worldToView on
-      // legitimate Sky / ViewModel / RenderToTexture / Portal draws would
-      // break them, so we only LOG suspicious coord-space disagreements
-      // rather than mutating transforms. If the log shows persistent
-      // off-Main world draws coming through, the classifier's gates need to
-      // be tightened further upstream — not patched here.
-      if (drawCallState.cameraType != CameraType::Main
-          && drawCallState.cameraType != CameraType::Unknown
-          && cameraManager.isMainSetByClassifier()) {
-        const uint32_t frameIdNow = m_device->getCurrentFrameId();
-        const uint32_t latchFrame = cameraManager.getMainClassifierFrameId();
-        const bool mainFresh =
-          frameIdNow <= latchFrame || (frameIdNow - latchFrame) <= 5;
-        if (mainFresh) {
-          const RtCamera& mainCam = cameraManager.getMainCamera();
-          const Matrix4 v2w = inverse(transformData.worldToView);
-          const Vector3 drawPos(v2w[3][0], v2w[3][1], v2w[3][2]);
-          const Vector3 mainPos = mainCam.getPosition(/*freecam=*/false);
-          const float dx = drawPos.x - mainPos.x;
-          const float dy = drawPos.y - mainPos.y;
-          const float dz = drawPos.z - mainPos.z;
-          const float d2 = dx*dx + dy*dy + dz*dz;
-          constexpr float kEpsilon = 100.0f;
-          if (d2 < (kEpsilon * kEpsilon)) {
-            static uint32_t sSnapLog = 0;
-            if (sSnapLog < 20) {
-              ++sSnapLog;
-              Logger::info(str::format(
-                "[TLAS-coh] suspicious non-Main draw close to Main: cameraType=",
-                uint32_t(drawCallState.cameraType),
-                " |delta|=", std::sqrt(d2)));
-            }
-          }
-        }
-      }
 
       if (tryHandleSky(&params, &drawCallState) == TryHandleSkyResult::SkipSubmit) {
         return;
@@ -6097,90 +5360,16 @@ namespace dxvk {
         }
       }
 
-      // NV-DXVK [ResidentScene] slice 6: THE SKIP.
-      //
-      // WHY IT IS HERE AND NOT ON THE FRAME THREAD, which is where the verdict
-      // was reached. Two reasons, and the second is the one that decided it.
-      //
-      // 1. THIS IS WHERE THE MONEY IS. dxvk-cs is 99.6% of the frame, and of
-      //    commitGeometryToRT's ~52 ms/frame, submitDrawState is ~50 -- the
-      //    geometry decision, the BLAS input, the material resolution and the
-      //    instance resolve. Everything above this line is camera
-      //    classification, sky handling and transform fixups, and it is ~2 ms.
-      //    Cutting exactly here takes the 50 and keeps the 2.
-      //
-      // 2. THE RECORD'S EXISTENCE IS THE EVIDENCE, AND ONLY THIS THREAD HAS IT.
-      //    A record is built only by a draw that actually RESOLVED TO
-      //    INSTANCES. So a draw that commits for a side effect and produces
-      //    none -- a sky pass, a fog registration, a terrain bake -- has no
-      //    record, cannot be served, and falls through to the full path. The
-      //    frame thread cannot make that distinction: it would have to be told,
-      //    and telling it means a second shared map between the two threads,
-      //    which is the one thing this design does not have. Deciding where the
-      //    evidence already is costs nothing and removes the whole class of
-      //    "the draw existed for something other than its geometry".
-      //
-      // So the touch is not a hopeful stamp: it either finds a valid, non-empty
-      // record and keeps exactly those instances alive, or it reports a miss and
-      // this draw commits in full, which is the behaviour without residency.
-      // There is no third outcome and nothing is silently dropped.
-      //
-      // VERIFY FIRST, SKIP SECOND. While rtx.residentScene.verify is on the
-      // prediction is carried, scored in processDrawCallState and DISCARDED --
-      // the draw commits in full and NO DRAW IS SKIPPED.
-      //
-      // THAT IS NOT THE SAME AS "changes nothing on screen", which is what this
-      // comment used to claim, and the difference cost a long afternoon. verify
-      // disarms THE SKIP, here. It does not disarm THE KEEP: build() runs
-      // unconditionally and stamps RtInstance::m_residentKey, and the retention
-      // clause in rtx_instance_manager.cpp is guarded by
-      // ResidentScene::enable() ALONE -- see the note there, which chose that
-      // deliberately. So with enable=True and verify=True, instance LIFETIME is
-      // already a function of the residency key, and changing how that key is
-      // composed changes which instances are held alive and therefore what is
-      // on screen. Every key experiment run under verify is a live change, not
-      // a dry run. Read holdsInstance() before assuming otherwise.
-      //
-      // Nothing is skipped until [ResidentScene] reads realFail=0 with the
-      // record count plateaued across a pitch-and-yaw sweep. realFail excludes
-      // erased records because touch() safely falls back when one is absent.
-      // That ordering is what the
-      // [PropIdKeepLong attempt reverted] note exists to enforce: a long keep on
-      // an unstable identity made things measurably WORSE, not merely no better.
-      //
-      // NV-DXVK slice 7: NEVER A kSharded ITEM. The flush-side pre-pass serves
-      // every batched draw it can (kResidentServed, returned above), so a draw
-      // that reaches here kSharded was refused there and its shard has already
-      // run the instance work -- stamps, spatial ops, and the pendingOps this
-      // draw's consume replays. Skipping it would drop those ops on the floor;
-      // the consume below is the only correct continuation. What still takes
-      // this skip: legacy-routed and unbatched draws.
-      //
-      // Under verify, THOSE draws are audited here the way the flush-side
-      // pre-pass audits the batched ones: snapshot now, compare after the full
-      // path (SceneManager::residentCsAuditBefore, [ChangedSet] csAudit{}).
-      // Arming verify=False arms this skip too, so it needs its own zero.
       if (drawCallState.residentPredictHit
           && drawCallState.residentKey != 0ull
           && RtxOptions::ResidentScene::enable()
-          && RtxOptions::ResidentScene::verify()
-          && (shardInfo == nullptr || shardInfo->route != ShardedDrawInfo::Route::kSharded)) {
-        getSceneManager().residentCsAuditBefore(drawCallState, m_device->getCurrentFrameId());
-      }
-      if (drawCallState.residentPredictHit
-          && drawCallState.residentKey != 0ull
-          && RtxOptions::ResidentScene::enable()
-          && !RtxOptions::ResidentScene::verify()
           && (shardInfo == nullptr || shardInfo->route != ShardedDrawInfo::Route::kSharded)
           && getSceneManager().touchResidentRecord(drawCallState,
                                                    m_device->getCurrentFrameId())) {
         return;
       }
 
-      const auto tCommitSub0 = std::chrono::steady_clock::now();
       getSceneManager().submitDrawState(this, drawCallState, overrideMaterialData);
-      s_commitSubmitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - tCommitSub0).count();
     }
   }
 
@@ -6579,22 +5768,6 @@ namespace dxvk {
 
     m_common->metaNeeCache().setRaytraceArgs(constants, m_resetHistory);
     constants.surfaceCount = getSceneManager().getSurfaceCount();
-    // NV-DXVK [Coverage]: log cb.surfaceCount being uploaded each frame so
-    // we can detect when the GPU sees a stale (large) value vs what the
-    // coverage readback sees later in the same frame. If these diverge,
-    // the threshold check in opaque_surface_material_interaction.slangh
-    // is using the wrong frame's value — explaining how primary rays can
-    // hit surfaceIndex >> orderedSize without firing the per-site counter.
-    {
-      static uint32_t s_cbLogN = 0;
-      const uint32_t n = s_cbLogN++;
-      if (n < 200u || (n % 60u) == 0u) {
-        Logger::info(str::format(
-          "[SpawnGeomDiag.CbSurfaceCount] frame=", m_device->getCurrentFrameId(),
-          " cbUploadedSurfaceCount=", constants.surfaceCount,
-          " (set from getSurfaceCount() = m_reorderedSurfaces.size())"));
-      }
-    }
 
     m_common->metaSparseRendering().setSparseRenderingArgs(*this, constants.sparseRenderingArgs);
 
@@ -6873,35 +6046,14 @@ namespace dxvk {
         && (skyModeNow == SkyMode::PhysicalAtmosphere || skyModeNow == SkyMode::Hybrid)) ? 1u : 0u;
     }
     constants.skyProbePopulated = m_skyProbeCubemapPopulated ? 1u : 0u;
-    // [SkyTrace.constants] Per-gameplay-frame snapshot of the sky-pipeline
-    // constants the path tracer will consume. If yellow tracks with
-    // skyProbePopulated=1, the cube-render path is poisoning the LUT/PSR
-    // sample sites. If skyMode flipped unexpectedly (e.g. dxvk.conf not
-    // loading), this catches it without needing the dxgi.log effective-
-    // config dump. Throttled once per gameplay frame.
-    {
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      static std::atomic<uint32_t> sLastFrame{ UINT32_MAX };
-      const uint32_t lastLogged = sLastFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      if (cameraValid && tlasReady && lastLogged != frameId) {
-        sLastFrame.store(frameId, std::memory_order_relaxed);
-        Logger::info(str::format(
-          "[SkyTrace.constants] frame=", frameId,
-          " skyMode=", constants.skyMode,
-          " skyBrightness=", constants.skyBrightness,
-          " skyProbePopulated=", constants.skyProbePopulated));
-      }
-    }
     
     // Detect sky mode change and clear sky buffers when switching to Physical Atmosphere
     SkyMode currentSkyMode = RtxOptions::skyMode();
     if (currentSkyMode != m_lastSkyMode) {
       if (currentSkyMode == SkyMode::PhysicalAtmosphere) {
         // Clear the rasterized skybox buffers when switching to physical atmosphere
-        auto skyProbe = getResourceManager().getSkyProbe(this, m_skyColorFormat);
-        auto skyMatte = getResourceManager().getSkyMatte(this, m_skyRtColorFormat);
+        auto skyProbe = getResourceManager().getSkyProbe(this, kSkyFormat);
+        auto skyMatte = getResourceManager().getSkyMatte(this, kSkyFormat);
         
         VkClearValue clearValue = {};
         clearValue.color.float32[0] = 0.0f;
@@ -6954,80 +6106,6 @@ namespace dxvk {
         }
       }
 
-      // [Atmosphere.live] Gameplay-gated dump of the args being
-      // uploaded to the GPU, to diagnose the cyan/blue ghost on
-      // geometry. Suspect axes:
-      //   - sunDirection is in LUT Y-up space (good for LUT gen) but
-      //     the path-tracer consumer at geometry_resolver.slangh:2017
-      //     passes ray.direction in world space (Z-up for TF2). The
-      //     dot-product against the hardcoded vec3(0,1,0) zenith and
-      //     against sunDirection then samples the wrong LUT slice.
-      //   - rayleighScattering / mieScattering / ozoneAbsorption drive
-      //     the analytic-RGB transmittance in sampleAerialPerspective;
-      //     unreasonable values manifest as a uniform tint.
-      // Logs every gameplay frame (game is running at ~1 fps so a
-      // 60-frame throttle would mean one log per minute). Skipped on
-      // menu/loading frames via the camera+TLAS predicate.
-      {
-        const uint32_t frameId = m_device->getCurrentFrameId();
-        const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-        const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-        if (cameraValid && tlasReady) {
-          const AtmosphereArgs& a = constants.atmosphereArgs;
-          // Camera forward in world space (whatever the engine uses —
-          // Z-up for TF2). Consumer at geometry_resolver passes
-          // ray.direction in this same world frame, then dots it
-          // against sunDirection (LUT Y-up frame) and the hardcoded
-          // (0,1,0) zenith. If world is Z-up, the zenith dot reads
-          // the WRONG component → tY is constant across the scene
-          // and every shaded pixel samples the same LUT row. That
-          // would manifest as a uniform tint over geometry.
-          const Vector3 camFwd = getSceneManager().getCamera().getDirection(false);
-          const float dotForwardSun = camFwd.x * a.sunDirection.x
-                                    + camFwd.y * a.sunDirection.y
-                                    + camFwd.z * a.sunDirection.z;
-          const float dotForwardYupZenith = camFwd.y; // == dot(camFwd, (0,1,0))
-          const float dotForwardZupZenith = camFwd.z; // == dot(camFwd, (0,0,1))
-          Logger::info(str::format(
-            "[Atmosphere.live] frame=", frameId,
-            " skyMode=", static_cast<uint32_t>(skyModeForLut),
-            " isZUp=", (RtxOptions::zUp() ? "true" : "false"),
-            " sunDir=(", a.sunDirection.x, ",", a.sunDirection.y, ",", a.sunDirection.z, ")",
-            " camFwd=(", camFwd.x, ",", camFwd.y, ",", camFwd.z, ")",
-            " dot(camFwd,sunDir)=", dotForwardSun,
-            " dot(camFwd,Yup)=", dotForwardYupZenith,
-            " dot(camFwd,Zup)=", dotForwardZupZenith,
-            " sunIllum=(", a.sunIlluminance.x, ",", a.sunIlluminance.y, ",", a.sunIlluminance.z, ")",
-            " viewAltKm=", a.viewAltitude,
-            " apStrength=", a.aerialPerspectiveStrength,
-            " apWorldToKm=", a.aerialPerspectiveWorldToKm,
-            " rayleigh=(", a.rayleighScattering.x, ",", a.rayleighScattering.y, ",", a.rayleighScattering.z, ")",
-            " mie=(", a.mieScattering.x, ",", a.mieScattering.y, ",", a.mieScattering.z, ")",
-            " ozone=(", a.ozoneAbsorption.x, ",", a.ozoneAbsorption.y, ",", a.ozoneAbsorption.z, ")",
-            " mieAniso=", a.mieAnisotropy,
-            // [SkyTrace.fogColor] TF2's authored fog color, captured from cb2.
-            // composite.comp.slang L573 lerps Hillaire AP inscatter toward this
-            // when fogStrength > 0. If fogColor is yellow at low altitude and
-            // dim/zero at high altitude, the AP+fog block could be the source
-            // of the altitude-dependent yellow tint on world geometry.
-            " skyTint=(", a.skyTint.x, ",", a.skyTint.y, ",", a.skyTint.z, ")",
-            " fogColor=(", a.fogColor.x, ",", a.fogColor.y, ",", a.fogColor.z, ")",
-            " fogStrength=", a.fogStrength));
-
-          // [Atmosphere.lut] Same frame's GPU-side LUT readback.
-          // Heavy enough (24 KB copy + async decode) that we throttle
-          // to once per 4 gameplay frames at 1 fps that's ~once per
-          // 4 sec which is enough to track LUT evolution.
-          if ((frameId % 4u) == 0u) {
-            recordAerialPerspectiveLutReadback();
-          }
-          // [SkyTint.diag] removed — superseded by direct cbuffer
-          // capture of c_skyColor * c_envMapLightScale via
-          // EngineSunCapture (see rtx_engine_sun.h, d3d11_rtx.cpp).
-          // The captured tint is plumbed to atmosphereArgs.skyTint and
-          // applied at the IBL sample sites.
-        }
-      }
     }
 
     constants.isLastCompositeOutputValid = restirGI.isActive() && restirGI.getLastCompositeOutput().matchesWriteFrameIdx(frameIdx - 1);
@@ -8855,7 +7933,6 @@ namespace dxvk {
 
     // NV-DXVK: visible-surface readback. Must run before any later pass aliases
     // m_sharedSurfaceIndex storage (e.g. m_primaryDisocclusionMaskForRR).
-    recordVisibleSurfacesReadback(rtOutput);
     markGpuStage();
 
     // Reads the full GBuffer's guides, and next frame's importance pass reads its output.
@@ -9333,57 +8410,6 @@ namespace dxvk {
       bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CoverageCompactShader::getShader());
       dispatch(kGroups, 1, 1);
     };
-
-    // NV-DXVK [ScreenSpaceEmissive.SlangProbe]: read back the dedicated
-    // tail slot (kMaxFramesInFlight) of the GpuPrintBuffer that the opaque
-    // material slang writes when its screen-space-emissive branch executes.
-    // Confirms the cb.screenSpaceEmissiveTime value the slang actually
-    // observed matches what C++ uploaded — verifies the slang side of the
-    // c_gameTime plumb (the `[ScreenSpaceEmissive.GameTimeWatch]` log in
-    // d3d11_rtx.cpp only shows the C++ capture, not what reached the GPU).
-    // Throttled to ~1 Hz, gated on (a) screen-space-emissive ever having
-    // fired this run (engineGameTime != 0) so we don't spam before the
-    // holo character renders, and (b) the probe sentinel matching 999.0.
-    if (rtOutput.m_downscaled.gpuPrintBuffer.ptr() != nullptr) {
-      const float currentEngineGt = getSceneManager().getEngineGameTime();
-      if (currentEngineGt != 0.0f) {
-        using clk = std::chrono::steady_clock;
-        static auto sLastSseProbeLog = clk::now() - std::chrono::seconds(2);
-        const auto now = clk::now();
-        const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          now - sLastSseProbeLog).count();
-        if (sinceMs >= 1000) {
-          const VkDeviceSize sseProbeOffset =
-            kMaxFramesInFlight * sizeof(GpuPrintBufferElement);
-          GpuPrintBufferElement* sseProbe = reinterpret_cast<GpuPrintBufferElement*>(
-            rtOutput.m_downscaled.gpuPrintBuffer->mapPtr(sseProbeOffset));
-          if (sseProbe != nullptr) {
-            const Vector4& d = reinterpret_cast<Vector4&>(sseProbe->writtenData);
-            const bool tagOK = (d.w == 999.0f);
-            if (tagOK) {
-              sLastSseProbeLog = now;
-              const float slangSawTime = d.x;
-              const uint32_t slangFrameIdx = static_cast<uint32_t>(d.y);
-              const uint32_t packedThread  = static_cast<uint32_t>(d.z);
-              const uint32_t threadX = packedThread & 0xFFFFu;
-              const uint32_t threadY = packedThread >> 16;
-              const float deltaVsCpu = slangSawTime - currentEngineGt;
-              Logger::info(str::format(
-                "[ScreenSpaceEmissive.SlangProbe] slang.cb.screenSpaceEmissiveTime=",
-                slangSawTime,
-                " cpu.engineGameTime=", currentEngineGt,
-                " delta=", deltaVsCpu,
-                " (slang frameIdx=", slangFrameIdx,
-                " cpu frameIdx=", frameIdx,
-                " lastWriterPixel=(", threadX, ",", threadY, "))",
-                (std::abs(deltaVsCpu) < 0.4f
-                  ? " — MATCH (within 1 frame of capture)"
-                  : " — MISMATCH: slang sees a different value than CPU uploaded")));
-            }
-          }
-        }
-      }
-    }
 
     const bool pathCheckerForceLogReadback =
       debugView.debugViewIdx() == DEBUG_VIEW_GRADIENT_PATH_CHECKER
@@ -13535,26 +12561,6 @@ namespace dxvk {
     const bool haveJitterCB = drawCallState.usesVertexShader
       ? (m_rtState.vertexCaptureCB != nullptr)
       : (m_rtState.vsConstantsCB != nullptr);
-    {
-      static std::atomic<uint32_t> sLastLoggedFrame{ UINT32_MAX };
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      const uint32_t lastLogged = sLastLoggedFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      if (cameraValid && tlasReady && lastLogged != frameId) {
-        sLastLoggedFrame.store(frameId, std::memory_order_relaxed);
-        const Rc<DxvkBuffer>& vcCB = m_rtState.vertexCaptureCB;
-        const Rc<DxvkBuffer>& vsCB = m_rtState.vsConstantsCB;
-        Logger::info(str::format(
-          "[SkyMatte.diag.cb] frame=", frameId,
-          " usesVertexShader=", (drawCallState.usesVertexShader ? "true" : "false"),
-          " vertexCaptureCB=0x", std::hex,
-          reinterpret_cast<uint64_t>(vcCB.ptr()), std::dec,
-          " vsConstantsCB=0x", std::hex,
-          reinterpret_cast<uint64_t>(vsCB.ptr()), std::dec,
-          " haveJitterCB=", (haveJitterCB ? "true" : "false")));
-      }
-    }
 
     if (haveJitterCB) {
       if (drawCallState.usesVertexShader) {
@@ -13564,49 +12570,8 @@ namespace dxvk {
       }
     }
 
-    auto skyMatte = getResourceManager().getSkyMatte(this, m_skyColorFormat);
+    auto skyMatte = getResourceManager().getSkyMatte(this, kSkyFormat);
     auto skyMatteView = skyMatte.view;
-    // [SkyMatte.diag] Gameplay-gated and frame-coalesced: log exactly
-    // once per gameplay frame, where "gameplay" means camera valid +
-    // TLAS not near-empty (the project-standard predicate — menu and
-    // loading frames have an invalid camera or near-empty instance
-    // table even when sky draws happen). Multiple sky draws per frame
-    // produce a single log line. Falls through to the original deref —
-    // if skyMatteView is null the next line still crashes, but the
-    // log line immediately before pinpoints which pointer was null.
-    // We intentionally do NOT bypass the deref: silently skipping the
-    // raster would mask the bug as broken rendering rather than a
-    // clean crash.
-    {
-      static std::atomic<uint32_t> sLastLoggedFrame{ UINT32_MAX };
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      const uint32_t lastLogged = sLastLoggedFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      const bool isGameplay = cameraValid && tlasReady;
-      if (isGameplay && lastLogged != frameId) {
-        sLastLoggedFrame.store(frameId, std::memory_order_relaxed);
-        const Rc<DxvkImage> img = (skyMatteView != nullptr)
-          ? skyMatteView->image() : Rc<DxvkImage>{};
-        const VkImage imgHandle = (img != nullptr) ? img->handle() : VK_NULL_HANDLE;
-        const VkFormat actualFormat = (img != nullptr)
-          ? img->info().format : VK_FORMAT_UNDEFINED;
-        const VkExtent3D actualExtent = (img != nullptr)
-          ? img->info().extent : VkExtent3D{ 0, 0, 0 };
-        Logger::info(str::format(
-          "[SkyMatte.diag] frame=", frameId,
-          " viewPtr=0x", std::hex,
-          reinterpret_cast<uint64_t>(skyMatteView.ptr()), std::dec,
-          " imagePtr=0x", std::hex,
-          reinterpret_cast<uint64_t>(img.ptr()), std::dec,
-          " vkImage=0x", std::hex,
-          reinterpret_cast<uint64_t>(imgHandle), std::dec,
-          " requestedFormat=", static_cast<uint32_t>(m_skyColorFormat),
-          " actualFormat=", static_cast<uint32_t>(actualFormat),
-          " extent=", actualExtent.width, "x", actualExtent.height,
-          " skyMatteIsValid=", (skyMatte.isValid() ? "true" : "false")));
-      }
-    }
     const auto skyMatteExt = skyMatteView->mipLevelExtent(0);
 
     // Update spec constants
@@ -13676,7 +12641,7 @@ namespace dxvk {
     }
 
     DxvkRenderTargets skyRt;
-    skyRt.color[0].view = getResourceManager().getCompatibleViewForView(skyMatteView, m_skyRtColorFormat);
+    skyRt.color[0].view = getResourceManager().getCompatibleViewForView(skyMatteView, kSkyFormat);
     skyRt.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
     bindRenderTargets(skyRt);
 
@@ -13716,13 +12681,13 @@ namespace dxvk {
   }
 
   void RtxContext::initSkyProbe() {
-    auto skyProbeImage = getResourceManager().getSkyProbe(this, m_skyColorFormat).image;
+    auto skyProbeImage = getResourceManager().getSkyProbe(this, kSkyFormat).image;
 
     if (m_skyProbeImage == skyProbeImage)
       return;
 
     m_skyProbeImage = skyProbeImage;
-    createSkyProbePlaneViews(m_skyProbeImage, m_skyRtColorFormat, m_skyProbeCubePlanes);
+    createSkyProbePlaneViews(m_skyProbeImage, kSkyFormat, m_skyProbeCubePlanes);
   }
 
   void RtxContext::createSkyProbePlaneViews(const Rc<DxvkImage>& image, VkFormat format, std::array<Rc<DxvkImageView>, 6>& planes) {
@@ -13747,7 +12712,7 @@ namespace dxvk {
     // writes only landed on layer 0 in practice).
     DxvkImageViewCreateInfo storageViewInfo;
     storageViewInfo.type = VK_IMAGE_VIEW_TYPE_2D;
-    storageViewInfo.format = m_skyRtColorFormat;
+    storageViewInfo.format = kSkyFormat;
     storageViewInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
     storageViewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     storageViewInfo.minLevel = 0;
@@ -13797,25 +12762,6 @@ namespace dxvk {
       cb2InRange = true;
       cb2 = m_rc[cap.vsCb2DxvkSlot].bufferSlice.buffer();
     }
-    {
-      static std::atomic<uint32_t> sLastFrame { UINT32_MAX };
-      const uint32_t frameId = m_device->getCurrentFrameId();
-      const uint32_t lastLogged = sLastFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(frameId);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      if (cameraValid && tlasReady && lastLogged != frameId) {
-        sLastFrame.store(frameId, std::memory_order_relaxed);
-        Logger::info(str::format(
-          "[SkyProbe.cubeRender.entry] frame=", frameId,
-          " skyMode=", static_cast<uint32_t>(currentSkyMode),
-          " capValid=", (cap.valid ? "true" : "false"),
-          " capSlot=", cap.vsCb2DxvkSlot,
-          " slotInRange=", (cb2InRange ? "true" : "false"),
-          " cb2Buffer=", (cb2 != nullptr ? "non-null" : "NULL"),
-          " cb2ByteSize=", cap.cb2ByteSize,
-          " matOffset=", cap.cb2MatrixOffset));
-      }
-    }
 
     // [SkyProbe.cubeRender.skyModeGate] Cube render only makes sense in
     // Hybrid / PhysicalAtmosphere where the path tracer actually consumes
@@ -13857,29 +12803,6 @@ namespace dxvk {
     // below is now gated off when prefill ran — it would otherwise nuke
     // the prefill content immediately.
     bool prefillRan = false;
-    {
-      // [SkyTrace.probePrefill.gate] Log every gameplay-frame entry into
-      // rasterizeToSkyProbe so we can see why prefill does/doesn't fire.
-      static std::atomic<uint32_t> sLastFrame{ UINT32_MAX };
-      const uint32_t fid = m_device->getCurrentFrameId();
-      const uint32_t lastLogged = sLastFrame.load(std::memory_order_relaxed);
-      const bool cameraValid = getSceneManager().getCamera().isValid(fid);
-      const bool tlasReady = getSceneManager().getInstanceTable().size() >= 32u;
-      if (cameraValid && tlasReady && lastLogged != fid) {
-        sLastFrame.store(fid, std::memory_order_relaxed);
-        Logger::info(str::format(
-          "[SkyTrace.probePrefill.gate] frame=", fid,
-          " skyClearDirty=", (m_skyClearDirty ? 1 : 0),
-          " atmosphereNonNull=", (m_atmosphere != nullptr ? 1 : 0),
-          " plane0NonNull=", (m_skyProbeCubePlaneStorageViews[0] != nullptr ? 1 : 0),
-          " probeImageNonNull=", (m_skyProbeImage != nullptr ? 1 : 0),
-          " probeImageExtent=",
-            (m_skyProbeImage != nullptr ? m_skyProbeImage->info().extent.width : 0u),
-          " probeImageUsage=0x", std::hex,
-            (m_skyProbeImage != nullptr ? m_skyProbeImage->info().usage : 0u),
-          std::dec));
-      }
-    }
     if (m_skyClearDirty && m_atmosphere != nullptr
         && m_skyProbeCubePlaneStorageViews[0] != nullptr) {
       // NV-DXVK [sky-probe compute-in-renderpass crash fix]: the atmosphere prefill below does
@@ -13903,12 +12826,6 @@ namespace dxvk {
       m_atmosphere->dispatchCubeSkyPrefill(this, m_skyProbeCubePlaneStorageViews,
                                            m_skyProbeImage->info().extent.width,
                                            m_skyProbeImage);
-      // Note: [SkyTrace.*] is dropped by the emitMsg prefix filter (log.cpp:308),
-      // so this line never reaches the log. The per-window [Perf.SkyPrefill]
-      // counter inside dispatchCubeSkyPrefill is the one to read.
-      Logger::info(str::format(
-        "[SkyTrace.probePrefill.dispatch] frame=", m_device->getCurrentFrameId(),
-        " size=", m_skyProbeImage->info().extent.width));
       // Compute-write -> color-attachment-read barrier. The per-face draws
       // below blend into the cube as color attachments; we need the prefill
       // writes visible to the rasterizer.
@@ -14219,10 +13136,6 @@ namespace dxvk {
     // Save current RTs
     DxvkRenderTargets curRts = m_state.om.renderTargets;
 
-    if (!TextureUtils::isLDR(m_skyRtColorFormat) && (!replacementMaterial || replacemenIsLDR)) {
-      ONCE(Logger::warn("Sky may not appear correct: sky intermediate format has been forced to HDR "
-                        "while the original sky is LDR and no HDR sky replacement has been found!"));
-    }
 
     // Save viewports
     const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
@@ -14246,11 +13159,11 @@ namespace dxvk {
   }
 
   void RtxContext::prepareApiSkyTargets() {
-    const Rc<DxvkImageView> skyMatteView = getResourceManager().getSkyMatte(this, kApiSkyFormat).view;
-    const Rc<DxvkImage> skyProbeImage = getResourceManager().getSkyProbe(this, kApiSkyFormat).image;
+    const Rc<DxvkImageView> skyMatteView = getResourceManager().getSkyMatte(this, kSkyFormat).view;
+    const Rc<DxvkImage> skyProbeImage = getResourceManager().getSkyProbe(this, kSkyFormat).image;
     if (m_apiSkyProbeImage != skyProbeImage) {
       m_apiSkyProbeImage = skyProbeImage;
-      createSkyProbePlaneViews(m_apiSkyProbeImage, kApiSkyFormat, m_apiSkyProbeCubePlanes);
+      createSkyProbePlaneViews(m_apiSkyProbeImage, kSkyFormat, m_apiSkyProbeCubePlanes);
     }
 
     const uint32_t frame = m_device->getCurrentFrameId();

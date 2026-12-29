@@ -696,28 +696,8 @@ void RtxAtmosphere::dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
   const uint32_t groupsX = (cubeFaceSize + 15u) / 16u;
   const uint32_t groupsY = (cubeFaceSize + 15u) / 16u;
 
-  // [SkyTrace.probePrefill.face] Per-face dispatch logging to confirm each
-  // of the 6 faces actually fires (we got "all 6 dispatch but only face 0
-  // shows writes" with the multi-layer path; want to verify each iteration
-  // executes individually here). Throttled to once per frame at face 0 to
-  // avoid spam.
-  static std::atomic<uint32_t> sLastLogFrame{ UINT32_MAX };
-  const uint32_t fid = ctx->getDevice()->getCurrentFrameId();
-  const bool logThisFrame =
-    sLastLogFrame.load(std::memory_order_relaxed) != fid;
-  if (logThisFrame) {
-    sLastLogFrame.store(fid, std::memory_order_relaxed);
-  }
-
   for (uint32_t face = 0; face < 6u; ++face) {
     const bool viewNonNull = (cubePlaneStorageViews[face] != nullptr);
-    if (logThisFrame) {
-      Logger::info(str::format(
-        "[SkyTrace.probePrefill.face] frame=", fid,
-        " face=", face,
-        " viewNonNull=", (viewNonNull ? 1 : 0),
-        " probeFaceArg=", face));
-    }
     if (!viewNonNull) {
       continue;
     }

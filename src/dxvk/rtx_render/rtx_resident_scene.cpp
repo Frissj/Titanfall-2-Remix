@@ -107,7 +107,6 @@ namespace dxvk {
                             uint64_t srcIndexBuffer,
                             uint32_t frame,
                             const std::vector<RtInstance*>& instances,
-                            uint64_t engineHandle,
                             uint64_t xformHash) {
     if (key == 0ull) {
       // 0 is the "no record" sentinel on RtInstance::m_residentKey. A record under key 0 could never be
@@ -135,13 +134,6 @@ namespace dxvk {
     rec.frameLastSeen = frame;
     rec.frameLastBuilt = frame;
     rec.valid = true;
-    // NV-DXVK slice 2: the handle that gives invalidateAbsent() authority over
-    // this record. Only ever set, never cleared by a handle-less build -- see
-    // the declaration.
-    if (engineHandle != 0ull) {
-      rec.engineHandle = engineHandle;
-      m_handleKeys.insert(key);
-    }
 
     // Arm the death notice. Doing it here rather than at construction means a
     // run with residency off never pays for it, and a run with residency on
@@ -281,12 +273,6 @@ namespace dxvk {
                                       : kWhyBoneSkinned);
     }
 
-    m_stats.built += 1;
-  }
-
-  uint8_t ResidentScene::unsafeWhy(uint64_t key) const {
-    const Record* rec = find(key);
-    return rec != nullptr ? rec->unsafeWhy : 0u;
   }
 
   ResidentScene::ServeVerdict ResidentScene::judge(const Record* rec, uint32_t frame, const ServeDraw& draw) {
@@ -460,7 +446,8 @@ namespace dxvk {
         continue;
       }
       const BlasEntry* blas = inst->isUnlinkedForGC() ? nullptr : inst->getBlas();
-      if (blas != nullptr && blas->frameLastTouched == frame) {
+      // Unless it is held: then no draw can have taken it, and what holds it shows the same mesh as this does.
+      if (blas != nullptr && blas->frameLastTouched == frame && !blas->frameLastTouched.held()) {
         return ServeVerdict::kClaimed;
       }
     }
@@ -498,87 +485,11 @@ namespace dxvk {
     return pose ? ServeVerdict::kServablePose : ServeVerdict::kServable;
   }
 
-  ResidentScene::ServeVerdict ResidentScene::probe(uint64_t key, uint32_t frame, const ServeDraw& draw) const {
-    return judge(find(key), frame, draw);
-  }
-
-  uint64_t ResidentScene::ownerKey(const RtInstance* instance) {
-    return instance != nullptr ? instance->m_residentKey : 0ull;
-  }
-
-  ResidentScene::ServeAudit ResidentScene::audit(uint64_t key) const {
-    ServeAudit a;
-    const Record* rec = find(key);
-    if (rec == nullptr || !rec->valid) {
-      return a;
-    }
-    for (const RtInstance* inst : rec->instances) {
-      if (inst == nullptr) {
-        continue;
-      }
-      const RtSurface& s = inst->surface;
-      a.o2w = XXH64(&s.objectToWorld, sizeof(s.objectToWorld), a.o2w);
-      a.tex = XXH64(&s.textureTransform, sizeof(s.textureTransform), a.tex);
-      const uint32_t clipOn = s.isClipPlaneEnabled ? 1u : 0u;
-      a.clip = XXH64(&clipOn, sizeof(clipOn), a.clip);
-      a.clip = XXH64(&s.clipPlane, sizeof(s.clipPlane), a.clip);
-      a.mat = XXH64(&s.surfaceMaterialIndex, sizeof(s.surfaceMaterialIndex), a.mat);
-      const BlasEntry* blas = inst->isUnlinkedForGC() ? nullptr : inst->getBlas();
-      const uintptr_t blasAddr = reinterpret_cast<uintptr_t>(blas);
-      a.geo = XXH64(&blasAddr, sizeof(blasAddr), a.geo);
-      if (blas != nullptr) {
-        const uint64_t posHash = blas->modifiedGeometryData.hashes[HashComponents::VertexPosition];
-        const uint64_t boneHash = blas->modifiedGeometryData.lastBoneHash;
-        a.geo = XXH64(&posHash, sizeof(posHash), a.geo);
-        a.geo = XXH64(&boneHash, sizeof(boneHash), a.geo);
-      }
-      a.n += 1u;
-    }
-    return a;
-  }
-
   ResidentScene::ServeVerdict ResidentScene::touch(uint64_t key, uint32_t frame, const ServeDraw& draw) {
     Record* rec = find(key);
 
     const ServeVerdict verdict = judge(rec, frame, draw);
-    switch (verdict) {
-    case ServeVerdict::kServable:
-      break;
-    case ServeVerdict::kServablePose:
-      m_stats.touchedPose += 1;
-      break;
-    case ServeVerdict::kUnknown:
-      m_stats.touchMissUnknown += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kInvalid:
-      m_stats.touchMissInvalid += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kUnsafe:
-      m_stats.touchMissUnsafe += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kOmmPending:
-      m_stats.touchMissOmm += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kClaimed:
-      m_stats.touchMissClaimed += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kMoved:
-      m_stats.touchMissMoved += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kPendingBake:
-      m_stats.touchMissPending += 1;
-      m_stats.touchMiss += 1;
-      return verdict;
-    case ServeVerdict::kEffectLight:
-    case ServeVerdict::kCount:
-      // Not produced by judge(); here only so the switch is total.
-      m_stats.touchMiss += 1;
+    if (!served(verdict)) {
       return verdict;
     }
 
@@ -658,335 +569,7 @@ namespace dxvk {
     }
 
     rec->frameLastSeen = frame;
-    m_stats.touched += 1;
-    m_stats.instancesStamped += static_cast<uint32_t>(rec->instances.size());
     return verdict;
-  }
-
-  bool ResidentScene::score(uint64_t key, const std::vector<RtInstance*>& produced, uint32_t ordinal) {
-    m_stats.predicted += 1;
-
-    const Record* rec = find(key);
-    if (rec == nullptr || !rec->valid || rec->instances.empty()) {
-      // The gate said "serve from the record" and there is no record to serve.
-      // Counted apart because it is not the same finding as a record naming the
-      // wrong instances, and it has two quite different causes:
-      //
-      //   the draw resolves to no instance at all -- it commits for a side
-      //   effect rather than for geometry -- so nothing was ever filed. Benign,
-      //   and the live path handles it by construction: touch() finds nothing
-      //   and the draw commits in full.
-      //
-      //   the record was evicted or invalidated between the two frames. Read
-      //   evicted= and wiped= on the same line before concluding anything: if
-      //   those are moving, the cap is the story, not the key.
-      //
-      // Either way no amount of tightening the dirty test would change it, which
-      // is why it is not folded in with the FAILs that do want that response.
-      //
-      // AND THE TWO ARE TOLD APART BY WHAT THE FULL PATH JUST PRODUCED, which
-      // is the one piece of evidence that separates them and is already in hand.
-      // An empty produced list means the draw resolves to nothing, so nothing
-      // was ever filed and nothing ever will be -- processDrawCallState skips
-      // build() on an empty list by design. That case is permanent and cannot
-      // be driven to zero, so counting it inside the arming gate makes the gate
-      // unsatisfiable. A non-empty produced list means a record DID exist at
-      // some point and has gone missing, which is a real defect.
-      if (produced.empty()) {
-        m_stats.failNoRecEmpty += 1;
-      } else {
-        m_stats.failNoRecLost += 1;
-        // AND WHICH KIND OF MISSING, because the two want opposite responses and
-        // the difference is invisible from the count alone.
-        //
-        // A record that was FILED AND THEN ERASED cannot authorize a wrong
-        // skip: touch() looks the key up again on the CS side, finds nothing and
-        // returns false, so the draw commits in full. It therefore does not
-        // belong in the correctness gate. It is still a lifetime/coverage
-        // defect when it repeats in a held scene. The resident keep is active
-        // during verification, so verification itself cannot explain it;
-        // [ResidentInvalidate] and [RsLost] correlate the erased key with the
-        // instance-side invalidation that removed it.
-        //
-        // A key that NEVER had a record is a real disagreement: the frame thread
-        // says it judged this draw last frame, and the CS side never filed
-        // anything for it. That one no amount of arming would fix.
-        //
-        // The tombstone map is what tells them apart -- see recordTombstone.
-        const auto tomb = m_tombstones.find(key);
-        if (tomb != m_tombstones.end()) {
-          m_stats.failLostErased += 1;
-          if (tomb->second.skipUnsafe) {
-            m_stats.failLostErasedUnsafe += 1;
-          }
-        } else {
-          m_stats.failLostNever += 1;
-        }
-        if (RtxOptions::ResidentScene::logStats()) {
-          static std::atomic<uint32_t> sLostLines { 0u };
-          const uint32_t line = sLostLines.fetch_add(1u, std::memory_order_relaxed);
-          if (line < 512u || (line & 1023u) == 0u) {
-            Logger::info(str::format(
-              "[RsLost] key=0x", std::hex, key, std::dec,
-              " ord=", ordinal,
-              " prodN=", static_cast<uint32_t>(produced.size()),
-              " erased=", (tomb != m_tombstones.end() ? 1 : 0),
-              " unsafe=", (tomb != m_tombstones.end() && tomb->second.skipUnsafe ? 1 : 0),
-              " tombFrame=", (tomb != m_tombstones.end() ? tomb->second.frame : 0u)));
-          }
-        }
-      }
-      m_stats.fail += 1;
-      return false;
-    }
-
-    // ORDER MATTERS AND IS NOT INCIDENTAL. The list is the output of one
-    // resolution pass, and a fanout draw's placements are positional -- entry i
-    // is placement i. Two lists with the same members in a different order
-    // describe two different assignments of placements to instances, so an
-    // order-insensitive comparison would pass exactly the case that renders
-    // every copy of a mesh at another copy's transform.
-    //
-    // A COUNT MISMATCH AND A MEMBER MISMATCH ARE DIFFERENT FINDINGS. The count
-    // changing says this draw resolved to a different NUMBER of objects than the
-    // one that filed the record, which is what happens when the occurrence
-    // ordinal slides: engine culling removes copy 1 of a multi-copy identity and
-    // copies 2 and 3 shift down onto records built for their neighbours. The
-    // count matching while the members differ says the ordinal held and the
-    // resolution still landed elsewhere, which the ordinal was introduced to
-    // prevent and would mean it does not.
-    if (rec->instances.size() != produced.size()) {
-      m_stats.failSize += 1;
-      m_stats.fail += 1;
-      // WHICH WAY, because the two directions are different findings and only
-      // one of them is a defect. See Stats::failSizeOver / failSizeUnder.
-      if (rec->instances.size() > produced.size()) {
-        m_stats.failSizeOver += 1;
-      } else {
-        m_stats.failSizeUnder += 1;
-      }
-      // NV-DXVK [RsFailSize]: the counter says HOW MANY size failures, and the
-      // two things that decide what a size failure MEANS are not in it.
-      //
-      // THE SIGN. failSize covers both "the record names more than the draw
-      // produced" and "fewer", and those are opposite defects -- a record left
-      // holding objects that no longer resolve, versus a draw resolving to
-      // objects the record never had. Summed into one counter they are
-      // indistinguishable, and the comment above commits to a mechanism
-      // (culling removes a copy, later copies shift down) that predicts one
-      // sign and not the other.
-      //
-      // THE OVERLAP. The ordinal-slide story says the draw lands on a
-      // NEIGHBOUR's instances, so produced should still be mostly drawn from
-      // the same pool the record names. A resolution that went somewhere
-      // unrelated shares nothing with it. Same count, same failure, completely
-      // different cause, and overlap is what separates them. O(n*m) on a
-      // failure path only, over lists the file already documents as a handful
-      // of entries -- the same trade the permutation scan below makes.
-      if (RtxOptions::ResidentScene::logStats()) {
-        static std::atomic<uint32_t> sLines { 0 };
-        constexpr uint32_t kMaxLines = 400;
-        if (sLines.fetch_add(1, std::memory_order_relaxed) < kMaxLines) {
-          uint32_t shared = 0;
-          uint32_t fresh = 0;
-          for (RtInstance* p : produced) {
-            if (std::find(rec->instances.begin(), rec->instances.end(), p) != rec->instances.end()) {
-              ++shared;
-            }
-            // RESPAWNED SINCE THE RECORD WAS BUILT. ord= established that these
-            // failures are NOT key collisions -- 99% of them carry ord=0, so the
-            // draw's identity is already unique. A uniquely identified draw that
-            // resolves to instances the record does not name means the instance
-            // set underneath changed, not that the key picked the wrong record.
-            // An instance created after the record was last seen is exactly that:
-            // the object was reaped and respawned, so the record names pointers
-            // that no longer exist. High fresh= makes these failures entry churn
-            // surfacing in residency rather than a residency defect.
-            if (p->m_frameCreated > rec->frameLastSeen) {
-              ++fresh;
-            }
-          }
-          Logger::info(str::format(
-            "[RsFailSize] key=0x", std::hex, key, std::dec,
-            " ord=", ordinal,
-            " recN=", static_cast<uint32_t>(rec->instances.size()),
-            " prodN=", static_cast<uint32_t>(produced.size()),
-            " delta=", static_cast<int32_t>(produced.size()) - static_cast<int32_t>(rec->instances.size()),
-            " shared=", shared,
-            " fresh=", fresh,
-            " recLastSeen=", rec->frameLastSeen));
-        }
-      }
-      return false;
-    }
-    for (size_t i = 0; i < produced.size(); ++i) {
-      if (rec->instances[i] != produced[i]) {
-        // A PERMUTATION AND A DIFFERENT SET ARE DIFFERENT FINDINGS, and only one
-        // of them is a failure.
-        //
-        // Same instances in a different order means resolution is not
-        // order-stable: two draws sharing one identity claimed each other's
-        // instances this frame. A genuinely different set means the draw
-        // resolved to objects the record never named, which is the serious
-        // reading and the one that would keep the wrong geometry resident.
-        //
-        // O(n^2), and deliberately: this runs only on a failure, the lists are
-        // a handful of entries, and a set allocation per failure would cost more
-        // than the scan it replaces.
-        bool permutation = true;
-        for (RtInstance* p : produced) {
-          if (std::find(rec->instances.begin(), rec->instances.end(), p) == rec->instances.end()) {
-            permutation = false;
-            break;
-          }
-        }
-        if (permutation) {
-          // A PERMUTATION IS NOT A FAILURE, BECAUSE OF WHAT touch() DOES WITH
-          // THE LIST. It walks every entry and stamps it -- setFrameLastUpdated,
-          // the camera replay, the BLAS frameLastTouched -- and reads position i
-          // for nothing. The list is consumed as a SET, so a record naming the
-          // same instances in a different order keeps exactly the right objects
-          // alive.
-          //
-          // The comment above about placements being positional describes how
-          // the list was PRODUCED, not how it is used, and applying it here made
-          // score() stricter than the only consumer requires. Measured cost of
-          // that strictness: 113 of 730 failures, 15%, none of which would have
-          // kept a wrong object.
-          //
-          // STILL COUNTED, because the day a consumer does become positional
-          // this is the number that says how often it would be wrong -- and
-          // because unstable resolution order is worth knowing about on its own.
-          m_stats.memberPerm += 1;
-          return true;
-        }
-        m_stats.failMember += 1;
-        m_stats.fail += 1;
-        // NV-DXVK [RsFailMember]: same count, not a permutation -- so the draw
-        // resolved to instances the record does not name. The counter cannot
-        // say HOW far off, and the two ends of that range are different bugs.
-        //
-        // shared=0 means the resolution landed on a completely different set:
-        // the key collided, or the identity behind it is not the one the record
-        // was built for. 0<shared<n means the lists PARTIALLY agree, which is
-        // the neighbour-bleed the ordinal was introduced to prevent and points
-        // at the same mechanism [RsFailSize] is testing. firstBad says where
-        // the two lists first diverge, so a list that agrees on a prefix and
-        // then slides is visible as such rather than as a flat mismatch.
-        if (RtxOptions::ResidentScene::logStats()) {
-          static std::atomic<uint32_t> sLines { 0 };
-          constexpr uint32_t kMaxLines = 400;
-          if (sLines.fetch_add(1, std::memory_order_relaxed) < kMaxLines) {
-            uint32_t shared = 0;
-            uint32_t fresh = 0;
-            for (RtInstance* p : produced) {
-              if (std::find(rec->instances.begin(), rec->instances.end(), p) != rec->instances.end()) {
-                ++shared;
-              }
-              // See the same field on [RsFailSize]: an instance created after
-              // the record was last seen was respawned since, so the record
-              // names pointers that are gone. That is entry churn showing up
-              // here, not the residency key choosing wrongly.
-              if (p->m_frameCreated > rec->frameLastSeen) {
-                ++fresh;
-              }
-            }
-            // WAS THE RECORD'S INSTANCE TAKEN, OR LEFT BEHIND? The two are
-            // opposite findings and shared=/fresh= cannot tell them apart.
-            //
-            // Every one of these failures reaches here with the record VALID,
-            // and invalidateFor is total -- an instance cannot be destroyed
-            // without going through removeInstance, which invalidates in the
-            // same call. So the instances the record names are all still ALIVE
-            // while the draw resolved to different ones, and the question is
-            // what happened to them this frame:
-            //
-            //   claimed   another draw updated it this frame. The record's
-            //             instances still belong to something, so this is a
-            //             re-batching or a key naming another object's record.
-            //   unclaimed nothing updated it. The draw that owned it spent its
-            //             resolution on a NEW instance instead -- a dedup miss
-            //             in findSimilarInstance -- and this one now ages out
-            //             while its replacement renders. That is the respawn
-            //             verdict the reap census already names, arriving here
-            //             through a different door.
-            //
-            // The current frame is taken off a produced instance rather than
-            // passed in: those were resolved by the full path moments ago, so
-            // their stamp IS this frame, and reading it costs no signature
-            // change through a header three files include.
-            const uint32_t curFrame = produced.empty()
-              ? rec->frameLastSeen
-              : produced[0]->getFrameLastUpdated();
-            uint32_t recClaimed = 0;
-            uint32_t recUnclaimed = 0;
-            uint32_t recAgeMax = 0;
-            for (const RtInstance* r : rec->instances) {
-              if (r == nullptr) {
-                continue;
-              }
-              const uint32_t upd = r->getFrameLastUpdated();
-              if (upd == curFrame) {
-                ++recClaimed;
-              } else {
-                ++recUnclaimed;
-                if (curFrame > upd && (curFrame - upd) > recAgeMax) {
-                  recAgeMax = curFrame - upd;
-                }
-              }
-            }
-            // WHICH DRAW, so the failing shaders can be named. Taken off a
-            // PRODUCED instance: those were resolved by the full path moments
-            // ago, so their entry is live -- unlike the record's, which is what
-            // isUnlinkedForGC guards against elsewhere in this file. Guarded
-            // anyway, because "freshly resolved" is an argument and the flag is
-            // evidence.
-            uint64_t vsHash = 0ull;
-            // DID THE GEOMETRY ENTRY CHANGE UNDER THE DRAW? This is the test
-            // that decides where the fix goes, and the record already carries
-            // the evidence.
-            //
-            // A predictHit requires o2wMatch, so the transform behind these
-            // draws is byte-identical to last frame's, and the material fold
-            // matched too. A stable transform and a stable material that still
-            // resolve to a DIFFERENT instance leaves the BlasEntry: if the draw
-            // was re-batched onto a new entry, findSimilarInstance searches that
-            // entry's linked instances, finds none, and mints a fresh one --
-            // while the old instance sits unclaimed on the old entry and ages
-            // out. That is entry churn arriving here rather than a residency
-            // fault, and blasSame=0 is what says so.
-            //
-            // builtBlas is compared as a raw address and never dereferenced,
-            // which is the contract it was stored under.
-            int blasSame = -1;
-            if (!produced.empty() && produced[0] != nullptr
-                && !produced[0]->isUnlinkedForGC()) {
-              if (const BlasEntry* pb = produced[0]->getBlas()) {
-                vsHash = static_cast<uint64_t>(
-                  pb->input.getTransformData().vertexShaderHash);
-                blasSame = (rec->builtBlas == static_cast<const void*>(pb)) ? 1 : 0;
-              }
-            }
-            Logger::info(str::format(
-              "[RsFailMember] key=0x", std::hex, key,
-              " vs=0x", vsHash, std::dec,
-              " blasSame=", blasSame,
-              " ord=", ordinal,
-              " n=", static_cast<uint32_t>(produced.size()),
-              " firstBad=", static_cast<uint32_t>(i),
-              " shared=", shared,
-              " fresh=", fresh,
-              " curF=", curFrame,
-              " recClaimed=", recClaimed,
-              " recUnclaimed=", recUnclaimed,
-              " recAgeMax=", recAgeMax,
-              " recLastSeen=", rec->frameLastSeen));
-          }
-        }
-        return false;
-      }
-    }
-    return true;
   }
 
   bool ResidentScene::holdsInstance(const RtInstance* instance) const {
@@ -1108,163 +691,10 @@ namespace dxvk {
   // NV-DXVK [ExistenceSource] slice 5b. See the block comment in the header.
   // ==========================================================================
 
-  void EnumerationSource::beginFrame(uint32_t frame) {
-    // Cleared, never accumulated. A union across frames would make "absent"
-    // unreachable, and absent is the only question the list exists to answer.
-    m_listed.clear();   // keeps capacity: no allocation in steady state
-    m_sorted = true;
-    m_frame = frame;
-  }
-
-  void EnumerationSource::note(uint64_t handle) {
-    if (handle != 0ull) {
-      m_listed.push_back(handle);
-      m_sorted = false;
-    }
-  }
-
-  void EnumerationSource::endFrame() {
-    if (!m_sorted) {
-      std::sort(m_listed.begin(), m_listed.end());
-      m_listed.erase(std::unique(m_listed.begin(), m_listed.end()), m_listed.end());
-      m_sorted = true;
-    }
-  }
-
-  bool EnumerationSource::listed(uint64_t handle) const {
-    if (handle == 0ull)
-      return false;
-    // A producer that skipped endFrame() still gets a correct answer.
-    return m_sorted
-      ? std::binary_search(m_listed.begin(), m_listed.end(), handle)
-      : std::find(m_listed.begin(), m_listed.end(), handle) != m_listed.end();
-  }
-
-  void ExistenceSourcePromotion::observe(uint32_t listedCount) {
-    if (m_lastCount == ~0u) {
-      m_lastCount = listedCount;
-      m_flatFrames = 1u;
-      return;
-    }
-
-    if (listedCount == m_lastCount) {
-      ++m_flatFrames;
-      return;
-    }
-
-    // ANY movement resets the run to zero rather than decaying it. The camera
-    // is fixed, so the true population cannot change; a count that moves is
-    // culling leaking into the list, and one leak is enough to disqualify the
-    // source. A decay would let a list that is mostly-flat accumulate its way
-    // to promotion, which is exactly the "we believe it is pre-cull" judgement
-    // this class exists to refuse.
-    m_lastCount = listedCount;
-    m_flatFrames = 0u;
-    ++m_breaks;
-  }
-
-  void ExistenceSourcePromotion::reset() {
-    m_lastCount = ~0u;
-    m_flatFrames = 0u;
-    m_breaks = 0u;
-  }
-
-  std::unique_ptr<ExistenceSource> ExistenceSourcePromotion::promote(const char* name) const {
-    if (!flat()) {
-      // No source rather than an unproven one. A caller that forgets to check
-      // gets a null dereference on its own line instead of a silent scene
-      // drain three subsystems away.
-      Logger::warn(str::format(
-        "[ExistenceSource] REFUSED to promote '", name,
-        "' -- flatFrames=", m_flatFrames, "/", kRequiredFlatFrames,
-        " breaks=", m_breaks,
-        "  <- listed= is not flat under a fixed-position sweep, so this list is"
-        " post-cull or unproven and may NOT be wired to invalidation"));
-      return nullptr;
-    }
-
-    Logger::info(str::format(
-      "[ExistenceSource] promoted '", name, "' after ", m_flatFrames,
-      " flat frames, breaks=", m_breaks));
-    return std::unique_ptr<ExistenceSource>(new ExistenceSource(name));
-  }
-
-  uint32_t ResidentScene::invalidateAbsent(const ExistenceSource& source, uint32_t frame) {
-    uint32_t retired = 0u;
-    uint32_t withHandle = 0u;
-
-    // NV-DXVK I4: WALK THE RECORDS THAT CARRY A HANDLE, NOT EVERY RECORD. This
-    // used to visit the whole store every frame to skip ~99% of it -- measured
-    // absentSkipped=10765 of records=10835 -- which is O(scene) work that
-    // decides nothing. m_handleKeys is exactly the set this source can name.
-    for (auto hk = m_handleKeys.begin(); hk != m_handleKeys.end(); ) {
-      const auto it = m_records.find(*hk);
-      // Stale entry: the record was erased, or its handle was dropped.
-      if (it == m_records.end() || it->second.engineHandle == 0ull) {
-        hk = m_handleKeys.erase(hk);
-        continue;
-      }
-      Record& rec = it->second;
-      if (!rec.valid) {
-        ++hk;
-        continue;
-      }
-
-      // NO HANDLE, NO AUTHORITY. Not a retirement, not even a candidate --
-      // this source cannot name the record, so it cannot have an opinion about
-      // whether it is gone. Those records are no longer visited at all; the
-      // no-op case stays visible AS a no-op through absentSkipped below, which
-      // tracks the record count while this function provably has not touched
-      // the scene.
-      ++withHandle;
-
-      if (source.listed(rec.engineHandle)) {
-        // Present. sec 1.4: an enumeration is an ASSERTION that the object
-        // exists, so this is a positive liveness statement and the record's
-        // instances may be kept on it without a draw.
-        rec.frameLastSeen = frame;
-        ++hk;
-        continue;
-      }
-
-      // Absent from a PROVEN pre-cull list. This is the only place in this file
-      // where absence is allowed to mean death, and the parameter's type is
-      // what makes that legal.
-      rec.valid = false;
-      m_invalidKeys.push_back(it->first);
-      // The handle died with the object. A rebuild of this key is a new claim
-      // and must bring its own handle; keeping the dead one would re-retire
-      // every rebuild of a key the latch then misses.
-      rec.engineHandle = 0ull;
-      hk = m_handleKeys.erase(hk);
-
-      detachRecord(it->first, rec);
-
-      // Counted in BOTH places on purpose. invalidated= is "records that went
-      // invalid this window, whatever did it" and is what the eviction and
-      // churn columns are read against; absentRetired= is "records this path
-      // killed" and is cumulative. Folding them would make it impossible to ask
-      // whether a drain came from here or from instance destruction, which is
-      // the first question to ask if the scene ever empties.
-      m_stats.invalidated += 1;
-      ++retired;
-    }
-
-    m_stats.absentRetired += retired;
-    // Every valid record without a handle. onFrameEnd ran earlier in this same
-    // GC pass and erased the invalid ones, so the store less the handle-bearing
-    // valid records is that count without walking it.
-    const uint32_t storeSize = static_cast<uint32_t>(m_records.size());
-    m_stats.absentSkipped = storeSize > withHandle ? storeSize - withHandle : 0u;
-
-    return retired;
-  }
-
   void ResidentScene::invalidateFor(const RtInstance* instance) {
     if (instance == nullptr) {
       return;
     }
-    const uint64_t lastKey = instance->m_residentKey;
     instance->m_residentKey = 0ull;
     const auto refs = m_instanceRecords.find(instance);
     if (refs == m_instanceRecords.end()) {
@@ -1279,39 +709,6 @@ namespace dxvk {
       const auto it = m_records.find(key);
       if (it != m_records.end()) {
         if (it->second.valid) {
-          if (RtxOptions::ResidentScene::logStats()) {
-            static std::atomic<uint32_t> sInvalidateLines { 0u };
-            const uint32_t line = sInvalidateLines.fetch_add(1u, std::memory_order_relaxed);
-            if (line < 512u || (line & 1023u) == 0u) {
-              const Record& rec = it->second;
-              const bool unlinked = instance->isUnlinkedForGC();
-              const BlasEntry* blas = unlinked ? nullptr : instance->getBlas();
-              const bool blasSame = blas != nullptr
-                && rec.builtBlas == static_cast<const void*>(blas);
-              const bool posSame = blas != nullptr && rec.builtPosHash != 0ull
-                && blas->modifiedGeometryData.hashes[HashComponents::VertexPosition]
-                    == rec.builtPosHash;
-              Logger::info(str::format(
-                "[ResidentInvalidate] key=0x", std::hex, key, std::dec,
-                " owner=0x", std::hex, lastKey, std::dec,
-                " instId=", instance->getId(),
-                " currentKey=", key == lastKey ? 1 : 0,
-                " refs=", static_cast<uint32_t>(keys.size()),
-                " skipUnsafe=", rec.skipUnsafe ? 1 : 0,
-                " noBaseline=", rec.builtPosHash == 0ull ? 1 : 0,
-                " unlinked=", unlinked ? 1 : 0,
-                " marked=", instance->m_isMarkedForGC ? 1 : 0,
-                " blasSame=", blasSame ? 1 : 0,
-                " posSame=", posSame ? 1 : 0,
-                " lastUpd=", instance->getFrameLastUpdated(),
-                " recSeen=", rec.frameLastSeen,
-                " recBuilt=", rec.frameLastBuilt));
-            }
-          }
-          ++m_stats.invalidated;
-          if (key != lastKey) {
-            ++m_stats.invalidatedOtherKey;
-          }
         }
         // A partial draw output cannot be replayed: retire the whole record.
         if (it->second.valid) {
@@ -1343,6 +740,10 @@ namespace dxvk {
       }
     }
     return true;
+  }
+
+  uint64_t ResidentScene::ownerKey(const RtInstance* instance) {
+    return instance != nullptr ? instance->m_residentKey : 0ull;
   }
 
   // Whoever calls it: the owner learns of it through takeLost(), and has forgotten the hold already if it asked itself.
@@ -1389,7 +790,6 @@ namespace dxvk {
   }
 
   void ResidentScene::onFrameEnd(uint32_t frame) {
-    m_stats.live = static_cast<uint32_t>(m_records.size());
 
     const uint32_t maxRecords = RtxOptions::ResidentScene::maxRecords();
     const uint32_t keepFrames = RtxOptions::ResidentScene::keepFrames();
@@ -1428,16 +828,11 @@ namespace dxvk {
     // cannot be read from different windows: notices ever received, buffers
     // drained this frame, and (below, as sourceDestroyed) records those buffers
     // actually matched.
-    m_stats.srcNotices = g_srcDeathNotices.load(std::memory_order_relaxed);
-    m_stats.srcDrained += static_cast<uint32_t>(dead.size());
 
     // Every way a record leaves the store: detach its back-pointers, remember
     // that it was filed, and drop it from the handle set.
     auto eraseRecord = [&](std::unordered_map<uint64_t, Record>::iterator it) {
       detachRecord(it->first, it->second);
-      recordTombstone(it->first, frame, it->second.skipUnsafe);
-      m_handleKeys.erase(it->first);
-      m_stats.evicted += 1;
       return m_records.erase(it);
     };
 
@@ -1464,7 +859,6 @@ namespace dxvk {
         }
       }
     } else {
-      ++m_stats.sweepFull;
     }
     m_invalidKeys.clear();
 
@@ -1480,7 +874,6 @@ namespace dxvk {
         const bool ibDead = rec.srcIndexBuffer != 0ull && dead.count(rec.srcIndexBuffer) != 0;
         if (vbDead || ibDead) {
           it->second.valid = false;
-          m_stats.sourceDestroyed += 1;
         }
       }
 
@@ -1598,10 +991,7 @@ namespace dxvk {
         for (auto it = m_records.begin(); it != m_records.end(); ++it) {
           detachRecord(it->first, it->second);
         }
-        m_stats.evicted += static_cast<uint32_t>(m_records.size());
         m_records.clear();
-        m_handleKeys.clear();
-        m_stats.wiped += 1;
         // NOT TOMBSTONED, and wiped= is what says so. A wipe erases the whole
         // store at once, so tombstoning it would mint one entry per record and
         // then answer "erased" for every key in the scene for the next few
@@ -1609,30 +999,6 @@ namespace dxvk {
         // report. Read wiped= alongside failLostNever instead: a non-zero wipe
         // is the reason for the burst that follows it.
       }
-    }
-
-    // THE FALSIFIER for the queued sweep -- see Stats::invalidLeft. Every queued
-    // key has just been processed, so no invalid record may remain. A full walk,
-    // so it runs at the log cadence rather than every frame.
-    if (RtxOptions::ResidentScene::logStats() && (frame % 300u) == 0u) {
-      uint32_t left = 0u;
-      for (const auto& kv : m_records) {
-        if (!kv.second.valid) {
-          ++left;
-        }
-      }
-      m_stats.invalidLeft = left;
-    }
-  }
-
-  void ResidentScene::recordTombstone(uint64_t key, uint32_t frame, bool skipUnsafe) {
-    // Bounded for the same reason the buffer-death queue is: this fills fastest
-    // in exactly the churning scene where it would hurt most, and dropping a
-    // tombstone only costs the diagnostic its precision -- a dropped entry reads
-    // as failLostNever, which is the conservative direction because it reports
-    // the more serious of the two findings rather than the excusable one.
-    if (m_tombstones.size() < 131072u) {
-      m_tombstones[key] = Tombstone { frame, skipUnsafe };
     }
   }
 
@@ -1642,9 +1008,7 @@ namespace dxvk {
     }
     assert(m_instanceRecords.empty());
     m_records.clear();
-    m_tombstones.clear();
     m_invalidKeys.clear();
-    m_handleKeys.clear();
   }
 
 }

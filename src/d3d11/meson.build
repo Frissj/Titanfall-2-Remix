@@ -49,7 +49,7 @@ d3d11_dll_src = [
   'd3d11_enums.cpp',
   'd3d11_main.cpp',
   'd3d11_multithread.cpp',
-  'tf2_decal_hook.cpp',
+  'tf2_engine_cvars.cpp',
 ]
 
 d3d11_shaders = files([

@@ -204,6 +204,7 @@ template<typename BufferType, class HashFn, class KeyEqual = std::equal_to<Buffe
 struct BufferSlotTable {
   void clear() {
     m_table.clear();
+    m_retiredSlots.clear();
     m_retired.clear();
     m_lastRefFrame.clear();
     m_freeSlots.clear();
@@ -285,6 +286,7 @@ struct BufferSlotTable {
     const uint32_t idx = it->second;
     if (m_retired[idx] == 0) {
       m_retired[idx] = 1;
+      m_retiredSlots.push_back(idx);
       ++m_retiredCount;
       ++m_retireCount;
     }
@@ -307,11 +309,15 @@ struct BufferSlotTable {
   // quietFrames frames. Returns how many were freed.
   uint32_t reclaim(uint32_t frameId, uint32_t quietFrames) {
     if (m_retiredCount == 0) {
+      m_retiredSlots.clear();
       return 0;
     }
 
     uint32_t freed = 0;
-    for (uint32_t idx = 0; idx < static_cast<uint32_t>(m_table.size()); ++idx) {
+    // Only what was retired, because the table keeps the size of its busiest frame. A slot that was used again drops out
+    // here; one that was then retired once more is listed twice, and the second finds it freed.
+    size_t kept = 0;
+    for (const uint32_t idx : m_retiredSlots) {
       if (m_retired[idx] == 0) {
         continue;
       }
@@ -319,6 +325,7 @@ struct BufferSlotTable {
       // that has not advanced (or has gone backwards across a device reset)
       // cannot wrap into a very large age and free a slot that is still in use.
       if (frameId <= m_lastRefFrame[idx] || (frameId - m_lastRefFrame[idx]) <= quietFrames) {
+        m_retiredSlots[kept++] = idx;
         continue;
       }
 
@@ -332,6 +339,7 @@ struct BufferSlotTable {
       ++m_freeCount;
       ++freed;
     }
+    m_retiredSlots.resize(kept);
     return freed;
   }
 
@@ -342,8 +350,8 @@ struct BufferSlotTable {
   // slice without changing the DxvkBuffer object, so its slot never changes hands
   // and the table would keep serving the text of an earlier frame.
   const std::vector<uint32_t>& getUpdatedSlots() {
-    for (uint32_t idx = 0; idx < static_cast<uint32_t>(m_table.size()); ++idx) {
-      const DxvkBufferSliceHandle slice = m_table[idx].getSliceHandle();
+    for (const auto& [buffer, idx] : m_map) {
+      const DxvkBufferSliceHandle slice = buffer.getSliceHandle();
       if (!(slice == m_writtenSlices[idx])) {
         m_writtenSlices[idx] = slice;
         m_updatedSlots.push_back(idx);
@@ -392,6 +400,7 @@ private:
   // the reclaim sweep walks a byte per slot in the common case where nothing is
   // retired.
   std::vector<uint8_t> m_retired;
+  std::vector<uint32_t> m_retiredSlots;
   std::vector<uint32_t> m_lastRefFrame;
   std::vector<uint32_t> m_freeSlots;
   // See getUpdatedSlots(). m_updatedSlots may name a slot twice.

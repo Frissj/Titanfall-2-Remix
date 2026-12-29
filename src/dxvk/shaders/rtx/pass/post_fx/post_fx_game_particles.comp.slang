@@ -38,7 +38,12 @@ void main(uint2 pixelPos : SV_DispatchThreadID)
     const float2 uv = (float2(pixelPos) + 0.5f) / float2(cb.imageSize);
     const float4 particles = ParticleLayer.Load(int3(int2(uv * float2(cb.layerSize)), 0));
 
-    InOutColor[pixelPos] = float4(InOutColor[pixelPos].rgb * particles.a + particles.rgb, InOutColor[pixelPos].a);
+    // The game's outline shader divides by the game's exposure. That is 0 until its clock has run, so a level that
+    // starts paused gives black / 0 here: it blacked out every tile an outline touched.
+    if (!any(isnan(particles)) && !any(isinf(particles)))
+    {
+      InOutColor[pixelPos] = float4(InOutColor[pixelPos].rgb * particles.a + particles.rgb, InOutColor[pixelPos].a);
+    }
   }
 
   if ((cb.gunFlash > 0.0f || cb.gunSmokeDistance > 0.0f) && all(pixelPos < cb.imageSize))

@@ -41,7 +41,8 @@ namespace dxvk {
           UINT                    ByteStrideForArgs) {
     D3D11DeviceLock lock = m_ctx->LockContext();
     m_ctx->SetDrawBuffers(pBufferForArgs, nullptr);
-    
+    m_ctx->FlushDrawState();
+
     m_ctx->EmitCs([
       cCount  = DrawCount,
       cOffset = ByteOffsetForArgs,
@@ -59,7 +60,8 @@ namespace dxvk {
           UINT                    ByteStrideForArgs) {
     D3D11DeviceLock lock = m_ctx->LockContext();
     m_ctx->SetDrawBuffers(pBufferForArgs, nullptr);
-    
+    m_ctx->FlushDrawState();
+
     m_ctx->EmitCs([
       cCount  = DrawCount,
       cOffset = ByteOffsetForArgs,
@@ -79,6 +81,7 @@ namespace dxvk {
           UINT                    ByteStrideForArgs) {
     D3D11DeviceLock lock = m_ctx->LockContext();
     m_ctx->SetDrawBuffers(pBufferForArgs, pBufferForCount);
+    m_ctx->FlushDrawState();
 
     m_ctx->EmitCs([
       cMaxCount  = MaxDrawCount,
@@ -100,6 +103,7 @@ namespace dxvk {
           UINT                    ByteStrideForArgs) {
     D3D11DeviceLock lock = m_ctx->LockContext();
     m_ctx->SetDrawBuffers(pBufferForArgs, pBufferForCount);
+    m_ctx->FlushDrawState();
 
     m_ctx->EmitCs([
       cMaxCount  = MaxDrawCount,

@@ -34,7 +34,6 @@
 #include "rtx_option.h"
 #include "rtx_point_instancer_system.h"
 #include "rtx_gpu_scene.h"
-#include "rtx_scene_cull.h"
 #include "../util/util_vector.h"
 #include "../util/util_matrix.h"
 #include "../util/util_struct_hash.h"
@@ -310,14 +309,6 @@ public:
   const TlasRefitStats& getTlasRefitStats() const { return m_tlasRefitStats; }
   void resetGpuSceneStats();
 
-  // NV-DXVK [SceneCull] slice 9: the buffer the TLAS is built from this frame.
-  // With the GPU scene cull running it is the cull pass's output (the instance
-  // table with the verdict's masks, PointInstancer entries written into it by
-  // the PI pass); otherwise the instance table itself.
-  const Rc<DxvkBuffer>& tlasInstanceBuffer() const {
-    return m_sceneCull.used() ? m_sceneCull.culledBuffer() : m_vkInstanceBuffer;
-  }
-
   // Returns true if the last mergeInstancesIntoBlas call took the fast-skip
   // path (scene generation unchanged).  When true, m_reorderedSurfaces and
   // all BLAS/surface data are identical to the previous frame, so callers
@@ -485,23 +476,6 @@ private:
   std::unordered_map<uint64_t, MergedBucketBlas> m_mergedBucketBlas;
   MergedBlasStats m_mergedBlasStats;
 
-  // NV-DXVK [SceneCull] slice 9 -- see rtx_scene_cull.h. m_mergedSources[t][i]
-  // is what produced m_mergedInstances[t][i], so the entry's cull record can be
-  // derived: a dynamic-BLAS instance (the entry carries the instance's
-  // transform; the record is its BLAS's object box), a merged bucket (identity
-  // transform; the record is the union of its members' world boxes), or
-  // neither (a billboard: never tested). Pushed beside every m_mergedInstances
-  // push, cleared and truncated with it. Valid for the frame it was pushed in:
-  // the bucket lives in m_persistBuckets until the next merge.
-  struct MergedEntrySource {
-    RtInstance* instance = nullptr;
-    const BlasEntry* blas = nullptr;
-    const BlasBucket* bucket = nullptr;
-  };
-  std::vector<MergedEntrySource> m_mergedSources[Tlas::Count];
-  SceneCullPass m_sceneCull;
-  void packSceneCullRecord(const MergedEntrySource& src, SceneCullRecord& record);
-
   // The primitive-ID prefix sum is double-buffered by SWAPPING the two device
   // buffers rather than re-uploading last frame's array into the second one:
   // after the swap the "last frame" buffer already holds last frame's data.
@@ -538,8 +512,8 @@ private:
   std::vector<uint32_t> m_reorderedSurfacesFirstIndexOffset;
   // NV-DXVK [Perf.MergeP] 2026-08-08f: persistent-bucket cache. The buckets
   // themselves persist in m_persistBuckets (aliased as `blasBuckets` inside
-  // mergeInstancesIntoBlas); m_persistMembers is the ordered merged-instance
-  // sequence (+ per-instance fingerprint of every bucket-shaping input) they
+  // mergeInstancesIntoBlas); m_persistMembers is the ordered sequence of
+  // merged instances that stand still (+ per-instance fingerprint of every bucket-shaping input) they
   // were built from. A frame whose sequence matches reuses the buckets
   // verbatim; any difference rebuilds them exactly like the legacy path.
   // See the [Perf.MergeP] block in mergeInstancesIntoBlas for the contract.
@@ -555,7 +529,7 @@ private:
   uint64_t m_persistEpoch = 0;        // option/global fingerprint at capture
   bool m_persistValid = false;
   bool m_persistQuarantined = false;  // verify failure: off for the session
-  uint32_t m_persistReuseN = 0, m_persistRebuildN = 0;
+  uint32_t m_persistReuseN = 0, m_persistRebuildN = 0, m_persistStillN = 0;
   uint32_t m_persistWhyCount = 0, m_persistWhySeq = 0, m_persistWhyEpoch = 0;
   uint32_t m_persistVerifyN = 0, m_persistVerifyFailN = 0;
   // NV-DXVK [CamProbe prevSurf]: see getProbePrevSurfaceSlots().
@@ -573,33 +547,6 @@ private:
   // the GPU culling shader fills them directly in the instance buffer.
   uint32_t m_pointInstancerSlotsPerType[Tlas::Count] = {};
 
-  // NV-DXVK debug (BLAS-BUILD-INPUT probe): parallel arrays to blasToBuild/blasRangesToBuild,
-  // populated at each push_back. Used by the inline dump right before vkCmdBuildAccelerationStructuresKHR
-  // so we can look up the source vertex/index DxvkBuffer and the owning PooledBlas per BLAS entry.
-  // Cleared at start of buildBlases. nullptr entry means "no side info available" (e.g. merged bucket path).
-  std::vector<struct BlasEntry*>  m_debugBlasBuildEntries;
-  std::vector<struct PooledBlas*> m_debugBlasBuildDstBlas;
-
-  // NV-DXVK (debug probe B): per-frame routing counters, reset at frame start.
-  static inline uint32_t s_probeB_addBlasCount = 0;
-  static inline uint32_t s_probeB_addPICount = 0;
-  static inline uint32_t s_probeB_addPIInstances = 0;
-
-  // NV-DXVK (debug probe E): handoff of the first PI batch's interleaved BLAS
-  // position buffer ref + meta from addPointInstancerBlas to dispatchPointInstancerCulling
-  // for GPU readback. Reset each frame at the start of mergeInstancesIntoBlas.
-  static inline Rc<DxvkBuffer> s_probeE_posBuffer;
-  static inline VkDeviceSize   s_probeE_posSliceOff = 0; // base offset of the slice
-  static inline uint32_t       s_probeE_posElemOff  = 0; // offsetFromSlice
-  static inline uint32_t       s_probeE_posStride   = 0;
-  static inline uint32_t       s_probeE_vertexCount = 0;
-  static inline VkFormat       s_probeE_posFormat   = VK_FORMAT_UNDEFINED;
-  static inline uint64_t       s_probeE_blasRef     = 0; // for cross-referencing with PI-batch logs
-
-  // NV-DXVK (debug probe F): baseSurfaceIndex of the probeE batch, so we can
-  // read back the corresponding surface template from m_surfaceBuffer.
-  static inline uint32_t       s_probeF_baseSurfaceIndex = 0;
-  static inline bool           s_probeF_valid = false;
   // --- Incremental BLAS build caching ---
   // Scene generation from InstanceManager when the BLAS was last built.
   uint64_t m_lastProcessedGeneration = UINT64_MAX;

@@ -83,93 +83,13 @@ namespace dxvk {
     uint32_t firstIndexInType;                     // Index of first placeholder within its TLAS type array
     uint32_t tlasType;                             // Tlas::Type (Opaque, Unordered, SSS)
     uint32_t instanceBufferByteOffset;             // Absolute byte offset in m_vkInstanceBuffer (resolved before dispatch)
-    // NV-DXVK [SceneCull] slice 9: the scene cull's per-instance inputs -- the
-    // template BLAS's object box and SCENE_CULL_RECORD_* flags (0 = never
-    // tested) -- and this batch's first slot in the scene cull's verdict
-    // buffer (resolved before dispatch, like instanceBufferByteOffset).
-    Vector3 cullBoxMin;
-    Vector3 cullBoxMax;
-    uint32_t cullRecordFlags;
-    uint32_t cullVerdictBase;
-    // NV-DXVK debug: hold a strong ref to the BLAS so we can validate at TLAS build
-    // that the captured `blasReference` still matches a live AS handle.
-    Rc<PooledBlas> debugBlasRef;
-    bool debugAsBuiltAtCapture;                    // was scheduled in blasToBuild before addPI?
-    // NV-DXVK [SpawnGeomDiag.PIBatchInventory]: source-side fingerprint
-    // captured in addPointInstancerBlas. We use these at dispatch time to
-    // detect cases where batch.blasReference resolves to a BLAS whose
-    // primitive/vertex counts don't match the source — i.e. a stale or
-    // mis-pooled handle (suspected for the 81-instance "floor" batch
-    // currently pointing to a 16-prim BLAS).
     uint64_t debugVsHash;
     uint32_t debugSourcePrimCount;
     uint32_t debugSourceVertexCount;
-    // NV-DXVK [PIWatch]: the geometry this batch was BUILT FROM, captured by
-    // value at addPointInstancerBlas time.
-    //
-    // WHY BY VALUE. These are the exact expressions the BLAS builder assigns
-    // into VkAccelerationStructureGeometryTrianglesDataKHR (accel_manager:388
-    // and :428), so at dispatch time they can be compared directly against
-    // what the LIVE BLAS at blasReference says it was built from. If the two
-    // disagree, the batch is pointing at some other mesh's BLAS — which is the
-    // failure that would corrupt every instance in the batch at once. Copying
-    // the addresses rather than following debugSourceBlasEntry later also
-    // keeps this off the raw-BlasEntry-pointer path, which is recycled
-    // aggressively and has produced use-after-free crashes in other probes.
-    //
-    // NOTE the old debugSourcePrimCount check (primMatch) could never work:
-    // PooledBlas::primitiveCounts is only ever assigned on the merged-bucket
-    // path (accel_manager:2261), and PI batches use blasEntry->dynamicBlas,
-    // so it is always empty and livePrim always reads 0.
-    uint64_t debugSrcVtxAddr;
-    uint64_t debugSrcIdxAddr;
-    uint32_t debugSrcVertexStride;
-    uint32_t debugCaptureFrame;
-    // NV-DXVK [PIWatch]: STABLE cross-frame identity for this batch —
-    // FullGeometryHash combined with an order-independent sum over the
-    // per-instance transform multiset. Already computed in
-    // addPointInstancerBlas for the duplicate-batch dedup; stored here so the
-    // frame-to-frame watch can key on content instead of on list position.
-    //
-    // The watch originally keyed on (vsHash, srcPrim, srcVtx) plus an ordinal
-    // to break ties between duplicate meshes. That ordinal is assigned from
-    // the batch's position in m_pointInstancerBatches, so when the batch list
-    // reorders — which is the very thing being measured — the ordinal can
-    // hand key K to a different physical batch and manufacture a "change"
-    // that never happened. It could only ever affect the duplicate tuples (2
-    // of 86 batches when checked), but a probe whose identity is corrupted by
-    // the effect it is measuring cannot be trusted at any rate. This key does
-    // not depend on ordering at all.
-    //
-    // Plain uint64_t rather than XXH64_hash_t so this header need not pull in
-    // xxHash; the value is an XXH64_hash_t and the types are identical.
-    //
-    // *** NOT USABLE AS A CROSS-FRAME KEY. *** Measured 18:28: keying [PIWatch]
-    // on it produced appeared=86 vanished=86 on EVERY frame with batches=86
-    // and totalInst=889 unchanged — i.e. this value differs every frame for
-    // what is demonstrably the same batch. It is still exactly right for its
-    // original purpose (within-frame duplicate rejection). Kept, and now split
-    // into the two components below so the watch can report WHICH half moves
-    // instead of just failing to match.
-    uint64_t debugBatchKey;
-    // The two halves of debugBatchKey, stored separately as WATCHED VALUES.
-    //   debugGeoHash  — FullGeometryHash (VertexDataHash | TopologicalHash) of
-    //                   the source geometry. Should be constant for static
-    //                   replacement assets; if this is what moves, the vertex
-    //                   data itself is being re-hashed differently per frame.
-    //   debugXformSum — order-independent sum over XXH64 of each per-instance
-    //                   Matrix4. If this is what moves, the PLACEMENTS are
-    //                   changing frame to frame, which would be a direct
-    //                   visual mechanism rather than a bookkeeping one.
-    uint64_t debugGeoHash;
-    uint64_t debugXformSum;
     // THE cross-frame identity for this batch, and the only one that should be
     // used as a map key: (vsHash, srcPrim, srcVtx, objectToWorld translation
     // bits). Computed once in addPointInstancerBlas so every consumer agrees.
     //
-    // Do NOT substitute debugBatchKey — it is measurably unstable frame to
-    // frame (see its comment) and using it as a key produces a total match
-    // failure that looks like every batch being replaced every frame.
     // objectToWorld is in here because it never changed across any of the
     // 18606 change events of the 17:51 run, and it separates duplicate meshes
     // placed at different points — which is what the old ordinal failed at.
@@ -178,22 +98,6 @@ namespace dxvk {
     // xformSum can be read as jitter vs a wholesale change without another
     // build. Zero when the batch has no transforms.
     float debugFirstXform[3];
-    // [SpawnGeomDiag.FloorObjDump]: raw BlasEntry pointer so the OBJ-dump
-    // path in dispatchPointInstancerCulling can reach the post-interleave
-    // position+index buffer without searching m_debugBlasBuildEntries.
-    // Diagnostic only; lifetime tracked elsewhere (BlasEntry lives in
-    // SceneManager's BLAS map, longer than a single frame).
-    BlasEntry* debugSourceBlasEntry;
-  };
-
-  // NV-DXVK [SceneCull] slice 9: the scene cull pass's constants, light list,
-  // stats and verdict buffers (SceneCullPass::pointInstancerBindings), bound by
-  // the culling dispatch so every PI instance gets the scene cull's verdict.
-  struct PointInstancerSceneCullBindings {
-    DxvkBufferSlice constants;
-    DxvkBufferSlice lights;
-    DxvkBufferSlice stats;
-    DxvkBufferSlice verdicts;
   };
 
   class RtxPointInstancerSystem : public CommonDeviceObject {
@@ -223,8 +127,7 @@ namespace dxvk {
                          const Rc<DxvkBuffer>& surfaceBuffer,
                          const std::vector<PointInstancerBatch>& batches,
                          const Vector3& cameraPosition,
-                         const Rc<DxvkBuffer>& coverageBuffer,
-                         const PointInstancerSceneCullBindings& sceneCull);
+                         const Rc<DxvkBuffer>& coverageBuffer);
 
     // If the source array is gone then release the transform buffers for it
     void garbageCollect();

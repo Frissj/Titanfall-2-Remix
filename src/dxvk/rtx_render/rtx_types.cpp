@@ -305,90 +305,11 @@ namespace dxvk {
     // Geometry hashes are vital, and cannot be disabled, so its important we get valid data (hence the return type)
     const bool valid = finalizeGeometryHashes();
     if (valid) {
-      // NV-DXVK [MatDefer]: resolve the deferred material compute BEFORE anything
-      // consumer-side reads materialData. setupCategoriesForGeometry (below) and the
-      // [SpawnGeomDiag.FinalCats] log both read getMaterialData().getColorTexture()/
-      // getHash(); scene_manager::processDrawCallState reads the full material next.
-      // No-op when the compute ran synchronously (invalid future).
-      finalizeMaterialData();
-
-      // Bounding boxes (if enabled) will be finalized here, default is FLT_MAX bounds
-      finalizeGeometryBoundingBox();
-
       // Skinning processing will be finalized here, if object requires skinning
       finalizeSkinningData(pLastCamera);
 
       // Update any categories that require geometry hash
       setupCategoriesForGeometry();
-
-      // [SpawnGeomDiag.FinalCats] At the end of finalisation, log the
-      // category flags actually set on this DrawCallState along with
-      // the source texture/material hash + vsHash so we can identify
-      // every draw (especially the floor's draw) and see what
-      // routing-altering tags it has BEFORE it reaches submitDrawState
-      // / addBlas. Throttled to one log per (textureHash, vsHash)
-      // tuple so log volume stays bounded.
-      // NOTE: I'm intentionally NOT calling setupCategoriesForTexture()
-      // here — that function is dead code in this branch (zero call
-      // sites) and re-enabling it would change runtime semantics, not
-      // just diagnostics. We surface the existing state instead.
-      //
-      // NV-DXVK [perf] slice 0 (2026-09-13): gated on rtx.logGeomDiag with the
-      // rest of the [SpawnGeomDiag] family. Ungated it took a process-global
-      // mutex, an unordered_set insert and a texture image hash on EVERY
-      // finalize, forever, to decide whether to print a one-shot line -- and
-      // since slice 6 finalize runs in the flush pre-pass on the frame thread,
-      // the pole. Same defect class as the merged DrawOut probe.
-      if (RtxOptions::logGeomDiag()) {
-        const uint64_t textureHash = static_cast<uint64_t>(
-          getMaterialData().getColorTexture().getImageHash());
-        const uint64_t vsHi = static_cast<uint64_t>(
-          getTransformData().vertexShaderHash);
-        static std::mutex sFinalCatLogMu;
-        static std::unordered_set<uint64_t> sFinalCatLogSeen;
-        const uint64_t key = textureHash ^ (vsHi + 0x9e3779b97f4a7c15ull);
-        bool first = false;
-        {
-          std::lock_guard<std::mutex> lk(sFinalCatLogMu);
-          first = sFinalCatLogSeen.insert(key).second;
-        }
-        if (first) {
-          std::string tags;
-          auto add = [&](InstanceCategories c, const char* name) {
-            if (categories.test(c)) { tags += name; tags += ","; }
-          };
-          add(InstanceCategories::Hidden,           "Hidden");
-          add(InstanceCategories::Ignore,           "Ignore");
-          add(InstanceCategories::Sky,              "Sky");
-          add(InstanceCategories::Terrain,          "Terrain");
-          add(InstanceCategories::Particle,         "Particle");
-          add(InstanceCategories::WorldUI,          "WorldUI");
-          add(InstanceCategories::WorldMatte,       "WorldMatte");
-          add(InstanceCategories::DecalStatic,      "DecalStatic");
-          add(InstanceCategories::DecalDynamic,     "DecalDynamic");
-          add(InstanceCategories::DecalSingleOffset,"DecalSingleOffset");
-          add(InstanceCategories::DecalNoOffset,    "DecalNoOffset");
-          add(InstanceCategories::ThirdPersonPlayerModel, "PlayerModel");
-          add(InstanceCategories::ThirdPersonPlayerBody,  "PlayerBody");
-          add(InstanceCategories::Beam,             "Beam");
-          add(InstanceCategories::ParticleEmitter,  "Emitter");
-          add(InstanceCategories::AnimatedWater,    "AnimWater");
-          add(InstanceCategories::IgnoreLights,         "IgnoreLights");
-          add(InstanceCategories::IgnoreAlphaChannel,   "IgnoreAlpha");
-          add(InstanceCategories::IgnoreBakedLighting,  "IgnoreBaked");
-          add(InstanceCategories::IgnoreAntiCulling,    "IgnoreAntiCull");
-          add(InstanceCategories::IgnoreMotionBlur,     "IgnoreMotionBlur");
-          add(InstanceCategories::IgnoreOpacityMicromap,"IgnoreOMM");
-          if (tags.empty()) tags = "none";
-          else tags.pop_back();
-          Logger::info(str::format(
-            "[SpawnGeomDiag.FinalCats] textureHash=0x", std::hex, textureHash, std::dec,
-            " vsHash=0x", std::hex, vsHi, std::dec,
-            " primaryHash=0x", std::hex,
-            static_cast<uint64_t>(getMaterialData().getHash()), std::dec,
-            " cats=", tags));
-        }
-      }
 
       return true;
     }
@@ -404,19 +325,8 @@ namespace dxvk {
   }
 
   bool DrawCallState::finalizeGeometryHashes() {
-    // NV-DXVK [BatchSubmitDraw]: with rtx.batchHashes the hashes are computed in the
-    // frame-end parallel-for (flushGeometryBatch) and written straight into
-    // geometryData.hashes — there is no future to resolve. Accept that pre-computed
-    // case; otherwise the future must be present (unchanged non-batch behaviour: an
-    // absent future with an empty position hash means the hash job never ran → invalid).
-    if (geometryData.futureGeometryHashes.valid()) {
-      geometryData.hashes = geometryData.futureGeometryHashes.get();
-    } else if (geometryData.hashes[HashComponents::VertexPosition] == kEmptyHash) {
-      return false;
-    }
-
     if (geometryData.hashes[HashComponents::VertexPosition] == kEmptyHash) {
-      throw DxvkError("Position hash should never be empty");
+      return false;
     }
 
     // NV-DXVK [perf + correctness] 2026-08-07: build the precombined rule cache HERE.
@@ -442,57 +352,9 @@ namespace dxvk {
     return true;
   }
 
-  void DrawCallState::finalizeGeometryBoundingBox() {
-    if (geometryData.futureBoundingBox.valid())
-      geometryData.boundingBox = geometryData.futureBoundingBox.get();
-
-    // [SpikeBBox] s2s hull-trim "spikes": the bbox future resolves HERE, AFTER
-    // SubmitDraw — which is why d3d11_rtx's [SpikeGeo]/[PickGeo] saw it invalid.
-    // dxvk computes this OBJECT-space bbox by reading the draw's actual verts, so
-    // a spike vertex blows it out. Gated on the two spike VS hashes (0x29566a60
-    // s2s_metal_trims_01, 0x29a262 s2s_wall_trim_03); deduped per drawCallID
-    // (cap 64). bbExt huge => a spike vertex IS in the geometry; bbExt normal
-    // (trim-piece sized) => the "spike" is shading, not geometry.
-    {
-      const uint64_t vs = static_cast<uint64_t>(transformData.vertexShaderHash);
-      if ((vs == 0x29566a60d473af50ull || vs == 0x29a262d2e574b21cull)
-          && geometryData.boundingBox.isValid()) {
-        static std::mutex s_sbMu; static std::unordered_set<uint32_t> s_sbSeen;
-        bool fresh = false;
-        { std::lock_guard<std::mutex> g(s_sbMu);
-          if (s_sbSeen.size() < 64u && s_sbSeen.insert(drawCallID).second) fresh = true; }
-        if (fresh) {
-          const auto& bb = geometryData.boundingBox;
-          const Vector3 ext = bb.maxPos - bb.minPos;
-          Logger::warn(str::format(
-            "[SpikeBBox] drawId=", drawCallID, " VS=0x", std::hex, vs, std::dec,
-            " verts=", geometryData.vertexCount,
-            " bbExt=", (ext.x + ext.y + ext.z),
-            " bbMin=(", bb.minPos.x, ",", bb.minPos.y, ",", bb.minPos.z, ")",
-            " bbMax=(", bb.maxPos.x, ",", bb.maxPos.y, ",", bb.maxPos.z, ")"));
-        }
-      }
-    }
-  }
-
-  void DrawCallState::finalizeMaterialData() {
-    // NV-DXVK [MatDefer]: the worker started from a COPY of the synchronously
-    // resolved materialData (textures/samplers/sourceIsUnlitUI/blendMode already
-    // set) and filled in the compute-only fields, so overwriting the whole struct
-    // is correct — the resolved fields round-trip unchanged. Nothing on the game
-    // thread writes materialData between the resolve and EmitCs (audited: only
-    // sourceIsUnlitUI/blendMode/colorTextures[0] are READ), so no write is lost.
-    if (futureMaterialData.valid()) {
-      materialData = *futureMaterialData.get();
-    }
-  }
-
   void DrawCallState::finalizeSkinningData(const RtCamera* pLastCamera) {
     // NV-DXVK start: Support both async (futureSkinningData) and pre-populated skinningData paths.
     // The D3D11 layer populates skinningData directly when capturing per-vertex bone data.
-    if (futureSkinningData.valid()) {
-      skinningData = futureSkinningData.get();
-    }
 
     // NV-DXVK [SkinPlace]: the SAME 811-vtx mesh reaches the TLAS with
     // o2wT=(0,0,0) under one VS permutation and o2wT=camPos under another —
@@ -551,7 +413,6 @@ namespace dxvk {
         // pLastCamera, which on camera-motion frames is a STALE/WRONG camera.
         // This probe dumps the draw's own w2v vs pLastCamera's w2v vs the
         // resulting o2w, so we can confirm the mismatch at its injection point.
-        const Matrix4 widowBakeDrawW2v = transformData.worldToView;
         // NV-DXVK [SkinDecomposeRevive] (b): when matrices are NOT fused,
         // objectToView already holds worldToView * objectToWorld (computed at
         // d3d11_rtx.cpp:13911-13913) and is correct. Overwriting it with
@@ -651,26 +512,6 @@ namespace dxvk {
           }
         }
 
-        // NV-DXVK [WidowBake] consumer: raw per-call dump for the Widow
-        // (by-model tag), capped to bound volume. drawW2vT = the draw's own
-        // (correct) camera; camW2vT = pLastCamera (the camera actually used);
-        // a mismatch IS the teleport. Requires rtx.tf2DetectWidow.
-        if (isWidowModel) {
-          static uint32_t s_widowBakeN = 0;
-          if (s_widowBakeN < 240u) {
-            ++s_widowBakeN;
-            const Matrix4& o2w = transformData.objectToWorld;
-            const Matrix4& o2v = transformData.objectToView;
-            Logger::info(str::format(
-              "[WidowBake] n=", s_widowBakeN,
-              " name=", (studioModelName[0] ? studioModelName : "(none)"),
-              " numBones=", skinningData.numBones,
-              " drawW2vT=(", widowBakeDrawW2v[3][0], ",", widowBakeDrawW2v[3][1], ",", widowBakeDrawW2v[3][2], ")",
-              " camW2vT=(", transformData.worldToView[3][0], ",", transformData.worldToView[3][1], ",", transformData.worldToView[3][2], ")",
-              " o2vT=(", o2v[3][0], ",", o2v[3][1], ",", o2v[3][2], ")",
-              " o2wT=(", o2w[3][0], ",", o2w[3][1], ",", o2w[3][2], ")"));
-          }
-        }
       } else {
         ONCE(Logger::warn("[RTX-Compatibility-Warn] Cannot decompose the matrices for a skinned mesh because the camera is not set."));
       }
@@ -1110,7 +951,7 @@ namespace dxvk {
   void DrawCallState::setupCategoriesForHeuristics(uint32_t prevFrameSeenCamerasCount,
                                                    std::vector<Vector3>& seenCameraPositions) {
     const SkyDetectionSource skySource = shouldBakeSky(*this,
-                                                       futureSkinningData.valid() || skinningData.numBones > 0,
+                                                       skinningData.numBones > 0,
                                                        prevFrameSeenCamerasCount,
                                                        seenCameraPositions);
     setCategory(InstanceCategories::Sky, skySource != SkyDetectionSource::None);

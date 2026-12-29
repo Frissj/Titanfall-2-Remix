@@ -580,47 +580,6 @@ namespace dxvk
   }
 
   void RtCamera::updateAntiCulling(float fov, float aspectRatio, float nearPlane, float farPlane, bool isLHS) {
-    // [InfFar.diag] Comprehensive entry log for the anti-culling frustum
-    // setup. Wall-clock throttled per-camera-type so a low-FPS session
-    // surfaces at least the first few hits for each camera type
-    // (Main / ViewModel / Sky / etc.) without flooding when steady-state.
-    {
-      static thread_local uint64_t sN[8] = {0,0,0,0,0,0,0,0};
-      static thread_local std::chrono::steady_clock::time_point sLastT[8] = {
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-        std::chrono::steady_clock::time_point::min(),
-      };
-      const int idx = std::min<int>(static_cast<int>(m_type), 7);
-      ++sN[idx];
-      const auto now = std::chrono::steady_clock::now();
-      const bool firstFew = sN[idx] <= 5;
-      const bool dueByClock =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - sLastT[idx]).count() >= 500;
-      if (firstFew || dueByClock) {
-        sLastT[idx] = now;
-        const bool farInf  = !std::isfinite(farPlane);
-        const bool optOn   = RtxOptions::AntiCulling::Object::enableInfinityFarFrustum();
-        const bool acEnabled = RtxOptions::AntiCulling::isObjectAntiCullingEnabled();
-        Logger::warn(str::format(
-          "[InfFar.diag.updateAntiCulling] camType=", static_cast<int>(m_type),
-          " n=", sN[idx],
-          " fov=", fov,
-          " aspect=", aspectRatio,
-          " near=", nearPlane,
-          " far=", farPlane,
-          " farIsInf=", (farInf ? 1 : 0),
-          " isLHS=", (isLHS ? 1 : 0),
-          " objectAntiCullingEnabled=", (acEnabled ? 1 : 0),
-          " optEnableInfFar=", (optOn ? 1 : 0),
-          " willUseInfFarBranch=", ((farInf || optOn) ? 1 : 0)));
-      }
-    }
     // Create Anti-Culling frustum
     if (RtxOptions::AntiCulling::isObjectAntiCullingEnabled()) {
       const float fovScale = RtxOptions::AntiCulling::Object::fovScale();
@@ -1461,33 +1420,6 @@ namespace dxvk
       }
     }
 
-    // [InfFar.diag] Log the resulting geometry once per camera type +
-    // every 500ms to surface NaN/Inf if any slip through.
-    {
-      static thread_local uint64_t sN = 0;
-      static thread_local std::chrono::steady_clock::time_point sLastT
-        = std::chrono::steady_clock::time_point::min();
-      ++sN;
-      const auto now = std::chrono::steady_clock::now();
-      const bool firstFew = sN <= 5;
-      const bool dueByClock =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - sLastT).count() >= 500;
-      const bool anyNaN =
-        std::isnan(frustumEdgeVectors[0].x) || std::isnan(frustumEdgeVectors[1].x)
-       || std::isnan(frustumEdgeVectors[2].x) || std::isnan(frustumEdgeVectors[3].x);
-      if (firstFew || dueByClock || anyNaN) {
-        sLastT = now;
-        Logger::warn(str::format(
-          "[InfFar.diag.calcFrustum] n=", sN,
-          " near=", nearPlane, " far=", farPlane,
-          " fov=", fov, " aspect=", aspectRatio, " isLHS=", (isLHS ? 1 : 0),
-          " edge0=(", frustumEdgeVectors[0].x, ",", frustumEdgeVectors[0].y, ",", frustumEdgeVectors[0].z, ")",
-          " edge1=(", frustumEdgeVectors[1].x, ",", frustumEdgeVectors[1].y, ",", frustumEdgeVectors[1].z, ")",
-          " edge2=(", frustumEdgeVectors[2].x, ",", frustumEdgeVectors[2].y, ",", frustumEdgeVectors[2].z, ")",
-          " edge3=(", frustumEdgeVectors[3].x, ",", frustumEdgeVectors[3].y, ",", frustumEdgeVectors[3].z, ")",
-          " anyNaN=", (anyNaN ? 1 : 0)));
-      }
-    }
   }
 
   void RtCameraSequence::startPlay() {

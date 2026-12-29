@@ -749,8 +749,6 @@ namespace dxvk
 
     Resources::Resource m_skyProbe;
     Resources::Resource m_skyMatte;
-    Resources::Resource m_previousSkyProbe;
-    Resources::Resource m_previousSkyMatte;
 
     Resources::Resource m_atmosphereTransmittanceLut;
     Resources::Resource m_atmosphereMultiscatteringLut;

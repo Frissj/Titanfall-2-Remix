@@ -1088,6 +1088,7 @@ namespace dxvk {
   }
 
   void RtxOptionImpl::publishResolvedValue() {
+    s_changeCount.fetch_add(1, std::memory_order_relaxed);
     switch (m_type) {
     case OptionType::Bool:
     case OptionType::Int:
@@ -1105,6 +1106,12 @@ namespace dxvk {
       break;
     case OptionType::Vector2i:
       m_publishedValue.write(m_resolvedValue.v2i, sizeof(Vector2i));
+      break;
+    case OptionType::HashSet:
+      m_resolvedListEmpty.store(m_resolvedValue.hashSet->size() == 0, std::memory_order_release);
+      break;
+    case OptionType::HashVector:
+      m_resolvedListEmpty.store(m_resolvedValue.hashVector->empty(), std::memory_order_release);
       break;
     default:
       // Other types are not trivially copyable: getters read them under the mutex.

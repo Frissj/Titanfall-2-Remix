@@ -1316,20 +1316,6 @@ namespace dxvk {
         : (bindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) ? 1u
         :                                                                2u;
       vanish_diag::noteMapBuffer(uint32_t(MapType), sz, bindRole);
-
-      if (tf2::boneDiagEnabled() && sz == 393216) {
-        static uint32_t sMapBoneLog = 0;
-        if (sMapBoneLog < 20) {
-          ++sMapBoneLog;
-          Logger::info(str::format(
-            "[BoneMap.diag] Map t30-sized buffer",
-            " ptr=", reinterpret_cast<uintptr_t>(b),
-            " mapType=", uint32_t(MapType),
-            " usage=", uint32_t(b->Desc()->Usage),
-            " bindFlags=", uint32_t(b->Desc()->BindFlags),
-            " mapPtrResult=", reinterpret_cast<uintptr_t>(pMappedResource ? pMappedResource->pData : nullptr)));
-        }
-      }
     } else {
       // [Perf.EntryMap]: counted separately and WITHOUT bytes. An image map
       // has no single byte width (it is a mip footprint), and MapImage is a

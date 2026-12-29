@@ -115,26 +115,6 @@ namespace dxvk {
     pushArgs.numTaps = static_cast<uint32_t>(std::clamp(numTaps(), 4, 64));
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
 
-    // Verification: log the c_dof actually driving the CoC + the resulting ramp.
-    // Change-triggered (active flips) plus a sparse heartbeat.
-    {
-      static int s_lastActive = -1;
-      static uint64_t s_beat = 0;
-      const uint64_t fr = eps.writtenFrame.load(std::memory_order_relaxed);
-      if ((active ? 1 : 0) != s_lastActive || fr - s_beat >= 30) {
-        s_lastActive = active ? 1 : 0;
-        s_beat = fr;
-        Logger::info(str::format(
-          "[DoF] f=", fr, " active=", active ? 1 : 0,
-          " depthScale=", pushArgs.depthScale,
-          " blurSmallW=", eps.dofBlurSmallWidth.load(std::memory_order_relaxed),
-          " -> radiusPx=", pushArgs.maxBlurRadius,
-          " strength=", pushArgs.strength, " taps=", pushArgs.numTaps,
-          " | c_dof: nearDepthEnd=", eps.dof[0],
-          " worldParams=(", eps.dof[4], ",", eps.dof[5], ",", eps.dof[6], ",", eps.dof[7], ")"));
-      }
-    }
-
     const VkExtent3D workgroups = util::computeBlockCount(ext, VkExtent3D { 16, 16, 1 });
 
     ctx->bindResourceView(DOF_COLOR_INPUT, m_dofScratch.view, nullptr);

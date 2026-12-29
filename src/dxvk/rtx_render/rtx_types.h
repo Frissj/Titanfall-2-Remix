@@ -28,7 +28,6 @@
 #include "rtx_camera.h"
 #include "vulkan/vulkan_core.h"
 #include "../../util/util_bounding_box.h"
-#include "../../util/util_threadpool.h"
 #include "../../util/util_spatial_map.h"
 
 #include <inttypes.h>
@@ -523,13 +522,6 @@ struct RaytraceGeometry {
   // kUpdateInstance freeze the bad bake, until a bake lands with the source
   // ready (then it clears). See [TrimCache] srcIdxPend/srcPosPend.
   bool pendingSrcBake = false;
-  // NV-DXVK [flicker V8 follow-up: capture feedback]: how many consecutive
-  // recovery re-bakes ran without a captured source landing. Safety valve —
-  // if the capture feedback loop cannot deliver (pool exhaustion, feature
-  // off mid-run), give up after a few attempts instead of reinstating the
-  // unbounded per-frame re-bake storm FIX B's termination fix removed.
-  // Reset to 0 by the first captured bake.
-  uint8_t pendingSrcBakeAttempts = 0;
 
   bool usesIndices() const {
     return indexBuffer.defined();
@@ -545,7 +537,6 @@ struct RaytraceGeometry {
 //          generated from has finished executing on the GPU
 struct RasterGeometry {
   GeometryHashes hashes;
-  Future<GeometryHashes> futureGeometryHashes;
 
   // Actual vertex/index count (when applicable) as calculated by geo-engine
   uint32_t vertexCount = 0;
@@ -677,162 +668,8 @@ struct RasterGeometry {
   RasterBuffer vguiStylesBuffer;
 
   AxisAlignedBoundingBox boundingBox;
-  Future<AxisAlignedBoundingBox> futureBoundingBox;
 
   remixapi_MaterialHandle externalMaterial = nullptr;
-
-  // NV-DXVK: CPU snapshot of index data captured on the main/deferred context
-  // thread at SubmitDraw time (before any subsequent Map/DISCARD can rename
-  // the source D3D11 buffer's physical slice). When populated,
-  // cacheIndexDataOnGPU uploads from this instead of doing a racy GPU→GPU
-  // copy from the (possibly renamed) source.
-  // shared_ptr so copying RasterGeometry into EmitCs lambda captures is cheap.
-  std::shared_ptr<std::vector<uint8_t>> indexDataSnapshot;
-
-  // NV-DXVK [perf, GPU index stash]: replacement for the CPU snapshot above on
-  // the default path. The CPU snapshot streaming-read every dynamic IB range
-  // out of write-combined memory on the game thread (~20 ms/frame in TF2),
-  // then the CS side scanned + re-uploaded the same bytes. Instead, SubmitDraw
-  // sets indexNeedsGpuStash and commitGeometryToRT records a GPU->GPU copy of
-  // the draw's index range into this per-draw stash buffer. That record point
-  // is IN-ORDER on the CS stream relative to the draw and any later
-  // Map(DISCARD) rename replays, so the logical->physical slice resolution is
-  // exactly the one the rasterized draw used — the same correctness argument
-  // as the draw itself. (The prepScene-time copy the snapshot guarded against
-  // was racy precisely because it ran at END of frame, after later rename
-  // replays.) Consumers (cacheIndexDataOnGPU, the kUpdateBVH index refresh)
-  // copy stash -> indexCacheBuffer with a transfer barrier instead of
-  // uploading CPU bytes. The handle keeps the stash alive as long as the
-  // BlasEntry input references this geometry (pendingSrcBake re-caches
-  // included). RTX_IDX_CPU_SNAPSHOT=1 restores the old CPU snapshot path.
-  //
-  // POOLED (see IndexStashPool in rtx_scene_manager.h). The first version of
-  // this allocated a fresh device-local VkBuffer per stashed draw — ~600
-  // createBuffer calls per frame, each taking the memory-allocator lock on the
-  // CS thread, each kept alive by the BlasEntry that referenced it. That is a
-  // VRAM-churn engine, not a cache. Buffers now come from a size-classed free
-  // list and return to it when the last RasterGeometry copy referencing them
-  // dies, so steady state performs ZERO allocations.
-  //
-  // Why shared_ptr rather than a bare Rc: the pool needs to know when a buffer
-  // is no longer referenced so it can hand it out again, and Rc/RcObject
-  // exposes no refcount accessor. The shared_ptr's deleter is the check-in
-  // hook. Reuse is safe because every stash write and every stash read is a
-  // TRANSFER-stage copy on the one CS stream, ordered by the barriers the
-  // consumers already emit — a recycled buffer cannot be rewritten before an
-  // earlier reader has consumed it, and a buffer is only recycled once no
-  // geometry references it at all (so nothing can still be waiting to read).
-  struct IndexGpuStash {
-    Rc<DxvkBuffer> buffer;    // pooled; capacity >= size (rounded to a class)
-    VkDeviceSize   size = 0;  // valid bytes actually stashed for this draw
-  };
-  std::shared_ptr<IndexGpuStash> indexDataGpuStash;
-  bool indexNeedsGpuStash = false;
-
-  // NV-DXVK [flicker V8: SubmitDraw-ordered geometry capture].
-  //
-  // Fixes the world-prop flicker (VS 0x29d5f7de class): the BLAS bake runs at
-  // END-OF-FRAME position in the CS stream (commitGeometryToRT is emitted by
-  // flushGeometryBatch at EndFrame), while the engine's upload of a
-  // DEVICE_LOCAL source buffer (UpdateSubresource staging copy, or the
-  // initializer upload of a freshly re-batched buffer) has no ordering
-  // guarantee against that read — a bake that loses reads mid-upload bytes:
-  // zeroed indices collapse the mesh (invisible), garbage positions explode it.
-  //
-  // The ONLY stream position where "after this frame's upload, before next
-  // frame's" is guaranteed is the draw's own position in the CS stream — the
-  // engine recorded its upload immediately before its draw. So SubmitDraw
-  // EmitCs's a lambda AT THAT POSITION that copies the draw's exact VB/IB
-  // windows into pooled RTX-owned buffers (same IndexStashPool as the dynamic
-  // index stash above — the struct holds any byte range, not just indices).
-  // commitGeometryToRT later REBINDS this geometry's RasterBuffers onto the
-  // filled captures, so every bake consumer (cacheIndexDataOnGPU fast copy,
-  // interleaveGeometry dispatch, generateTriangleList) reads stable bytes with
-  // no per-consumer changes. Same idea as the bone-palette CS-time copy that
-  // keeps characters flicker-free, extended to VB/IB ranges.
-  //
-  // Lifetime mirrors indexDataGpuStash: shared_ptr'd stash handles return to
-  // the pool when the last RasterGeometry copy referencing them dies.
-  // Thread contract: the game thread creates the set and fills the plan
-  // fields; the CS thread fills the stash handles (capture lambda) and reads
-  // them (commitGeometryToRT) — strictly ordered by EmitCs FIFO, no locking.
-  struct GeometryCapture {
-    // Vertex streams captured per distinct (buffer, bind offset, stride)
-    // group; streams sharing a D3D11 slot share one capture window of
-    // vertexCount * stride bytes starting at the slice offset, so each
-    // stream's offsetFromSlice stays valid inside the capture.
-    //
-    // Sized to the STREAM COUNT (5) on purpose: with groups < streams, a
-    // mesh binding every stream from a distinct slot overflowed the group
-    // table, the overflow stream was left on the LIVE racy source, and the
-    // rebind still stamped sourceIsGpuCapture=true — suppressing both
-    // srcPending detection and the recovery latch for a stream that could
-    // tear. 5 streams can never need more than 5 groups, so the overflow
-    // branch at the SubmitDraw plan site is now structurally unreachable
-    // (and defends itself anyway — see captureIncomplete there).
-    static constexpr uint32_t kMaxVertexGroups = 5;
-    static constexpr uint8_t  kStreamNotCaptured = 0xFF;
-    // Stream index -> vertex group: 0=position 1=normal 2=texcoord
-    // 3=texcoord1 4=color0.
-    uint8_t streamGroup[5] = { kStreamNotCaptured, kStreamNotCaptured,
-                               kStreamNotCaptured, kStreamNotCaptured,
-                               kStreamNotCaptured };
-    bool wantIndex = false;   // plan: capture the index window too
-    // Filled on the CS thread by the capture lambda:
-    std::shared_ptr<IndexGpuStash> index;
-    std::shared_ptr<IndexGpuStash> vertex[kMaxVertexGroups];
-    // False if any pool acquire failed — commitGeometryToRT then leaves the
-    // geometry on the live source (pre-capture behavior) instead of mixing
-    // stable and racy ranges.
-    bool valid = false;
-  };
-  std::shared_ptr<GeometryCapture> gpuCapture;
-  // Set by commitGeometryToRT after a successful rebind. processGeometryInfo
-  // treats a captured source as never-pending: the capture is stable by
-  // construction, and the stash's own in-flight transfer write would otherwise
-  // read as srcPending and re-arm the FIX B recovery forever.
-  bool sourceIsGpuCapture = false;
-  // NV-DXVK [capture stability contract]: source-identity key computed ONCE
-  // at the SubmitDraw capture site (fold of every captured range's buffer
-  // pointer/offset/len/stride + vs hash + vertexCount — the predictor key)
-  // and carried on the geometry so the CS thread can publish stability
-  // verdicts under the SAME key the game thread will check. Computing it on
-  // the CS side instead would diverge after the capture rebind replaces the
-  // buffers. 0 = draw never passed the capture site.
-  uint64_t captureIdentityKey = 0;
-  // Set by D3D11Rtx::SubmitDraw when this geometry has device-local source
-  // ranges the capture machinery COULD stash (whether or not it chose to this
-  // frame). The capture-feedback latch requires it: geometry that never passes
-  // the SubmitDraw capture site (particle-system quads, external API meshes —
-  // RTX-generated in-stream, no engine upload to race) would otherwise latch
-  // pendingSrcBake and publish wanted-keys forever, pinning the feedback ring
-  // and burning capture bandwidth on draws that can never converge.
-  bool captureEligible = false;
-
-  // NV-DXVK [flicker V8 follow-up: capture feedback]. The 2026-08-02 20:28 run
-  // proved the SubmitDraw-side warm-window predictor alone cannot cover the
-  // flicker's bakes: steady-state re-batches create a new BlasEntry every few
-  // frames from the SAME source buffers ([MtnDedup] foundSimilar=0 creates
-  // with unchanged hashes), so the predictor key is long past its warm window
-  // and those bakes run uncaptured — then foundSimilar=1 reuse serves the one
-  // torn bake to the whole prop group indefinitely. The game thread cannot
-  // know the CS-side cache decision in advance, so close the loop from the
-  // other side: when a bake consumes an uncaptured device-local source,
-  // processGeometryInfo latches pendingSrcBake (forcing a re-bake) AND
-  // publishes the draw's coarse identity to a lock-free ring the game thread
-  // snapshots each frame — the next submits of that draw get captured, and the
-  // recovery terminates only when a CAPTURED bake lands.
-  //
-  // Both sides must derive the identical key from what each has at hand:
-  // vsHash + vertexCount + indexCount. Coarse on purpose — over-capture is a
-  // wasted copy, under-capture is the bug.
-  static inline uint64_t captureFeedbackKey(uint64_t vsHash, uint32_t vertexCount, uint32_t indexCount) {
-    uint64_t k = vsHash;
-    k = (k * 0x100000001b3ull) ^ vertexCount;
-    k = (k * 0x100000001b3ull) ^ indexCount;
-    return k != 0ull ? k : 1ull;  // 0 = empty ring slot
-  }
-  static constexpr uint32_t kCaptureFeedbackSlots = 64;
 
   template<uint32_t rule>
   const XXH64_hash_t getHashForRule() const {
@@ -1725,17 +1562,6 @@ struct DrawCallState {
   // filled when a tf2*Widow / tf2DumpStudioNames option is active.
   char studioModelName[64] = {};
 
-  // NV-DXVK [MatBind identity]: the engine's matsys IMaterial* bound right
-  // before this draw (thread-local from the [MatBind] slot-0x80 hook,
-  // captured in D3D11Rtx::SubmitDraw on the same thread that issued the
-  // draw). This is ENGINE-TRUTH material identity — stable for the
-  // material's lifetime, independent of every Remix-derived hash. Used by
-  // DrawCallCache::get as the primary same-object-class test for draws
-  // whose vertex data is rewritten per frame (re-batched world-space
-  // geometry), where FullGeometryHash can never match and derived material
-  // hashes are one padding bug away from lying. 0 = no matsys bind seen on
-  // this thread (non-matsys draw) — callers must then fall back to hashes.
-  uint64_t engineMaterialPtr = 0;
 
   // NV-DXVK [ResidentScene]: the frame thread's record key for this draw, and
   // the dirty fold it was judged against. See RESIDENT_SCENE_PLAN.md.
@@ -1891,11 +1717,7 @@ private:
   friend struct RemixAPIPrivateAccessor;
 
   bool finalizeGeometryHashes();
-  void finalizeGeometryBoundingBox();
   void finalizeSkinningData(const RtCamera* pLastCamera);
-  // NV-DXVK [MatDefer]: resolve the deferred material-compute future into
-  // materialData. No-op when the future is invalid (synchronous fill).
-  void finalizeMaterialData();
 
   // NOTE: 'setCategory' can only add a category, it will not unset a bit
   void setCategory(InstanceCategories category, bool set);
@@ -1911,20 +1733,7 @@ private:
 
   // Note: Set these pointers to nullptr when not used
   SkinningData skinningData;
-  Future<SkinningData> futureSkinningData;
 
-  // NV-DXVK [MatDefer]: async material-compute future. When rtx.deferMaterialCompute
-  // is set, D3D11Rtx::SubmitDraw runs the cheap material RESOLVE (texture/sampler
-  // binding + sourceIsUnlitUI + blendMode — the only material fields the game thread
-  // reads before EmitCs) synchronously into materialData, then schedules the
-  // expensive COMPUTE (PS-cbuffer value reads, emissive/fog/alpha flags, tail) on a
-  // geometry worker, which returns a fully-populated LegacyMaterialData here. It is
-  // finalized on the consumer thread in finalizeMaterialData() (before
-  // setupCategoriesForGeometry, which reads the color-texture hash). An invalid
-  // future means materialData was filled synchronously (deferral off, or the worker
-  // queue was full and the compute ran inline). Held via shared_ptr because a
-  // LegacyMaterialData is far larger than the worker Task's inline result storage.
-  Future<std::shared_ptr<LegacyMaterialData>> futureMaterialData;
 
   // NV-DXVK [RigidFinal]: 1 = this is the instanced GPU-skinned hull draw (marker for the
   // [RigidFinal] probe). Set in D3D11Rtx::SubmitDraw.
@@ -2156,14 +1965,6 @@ struct BlasEntry {
   uint64_t blasSizeCacheKey = 0;
   VkAccelerationStructureBuildSizesInfoKHR blasSizeCacheInfo {};
 
-  // NV-DXVK [MatBind identity]: key under which this entry was registered in
-  // DrawCallCache::m_engineClassIndex at allocation (0 = never registered —
-  // the allocating draw carried no engine material). Stored so removal at GC
-  // uses the REGISTRATION key, not a recomputation from `input` — `input` is
-  // overwritten on every pairing and an exactMatch pairing does not gate on
-  // engineMaterialPtr, so a recomputed key could differ and orphan the index
-  // entry (dangling pointer).
-  XXH64_hash_t engineClassKey = 0;
 
   BlasEntry() = default;
 

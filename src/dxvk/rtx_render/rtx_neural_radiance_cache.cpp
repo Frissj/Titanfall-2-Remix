@@ -1004,35 +1004,6 @@ namespace dxvk {
       }
     }
 
-    // NV-DXVK [NrcBounds]: per-frame snapshot of the NRC scene-bounds box vs the camera,
-    // to test the hypothesis that the ~7e6-unit reprojected 3D-skybox geometry sits FAR
-    // outside NRC's finite scene-bounds AABB, destabilizing the cache and forcing the SDK
-    // reset (hasCacheBeenReset) that blanks geometry for one frame (the A flash) and may
-    // also leave distant mountain tops un-cached/black (C). The box is sized
-    // sceneBoundsWidthMeters * meterToWorldUnitScale around the INITIAL camera and only
-    // re-inits on a camera cut (resetSceneBoundsOnCameraCut), so as the player flies the
-    // camera — and especially the distant geometry — leaves the box. camInside tells us
-    // if the camera itself escaped; boundsHalf vs the SkyTrace finiteZ (~6.5e6) tells us
-    // how far the distant geometry is outside. 1 line/frame, ungated (survives firehose off).
-    // f= aligns with [Coverage] FinalGrid f=N / [ResetHistoryTrigger] f=N.
-    {
-      const Vector3 camPos = ctx->getCommonObjects()->getSceneManager().getCamera().getPosition();
-      const bool camInside =
-        camPos.x >= m_sceneBoundsMin.x && camPos.x <= m_sceneBoundsMax.x &&
-        camPos.y >= m_sceneBoundsMin.y && camPos.y <= m_sceneBoundsMax.y &&
-        camPos.z >= m_sceneBoundsMin.z && camPos.z <= m_sceneBoundsMax.z;
-      const float boundsHalf = NrcOptions::sceneBoundsWidthMeters() * RtxOptions::getMeterToWorldUnitScale();
-      Logger::info(str::format(
-        "[NrcBounds] f=", m_nrcCtx->device()->getCurrentFrameId(),
-        " hasCacheBeenReset=", (hasCacheBeenReset ? 1 : 0),
-        " camInside=", (camInside ? 1 : 0),
-        " camPos=(", camPos.x, ",", camPos.y, ",", camPos.z, ")",
-        " boundsMin=(", m_sceneBoundsMin.x, ",", m_sceneBoundsMin.y, ",", m_sceneBoundsMin.z, ")",
-        " boundsMax=(", m_sceneBoundsMax.x, ",", m_sceneBoundsMax.y, ",", m_sceneBoundsMax.z, ")",
-        " boundsHalf=", boundsHalf,
-        " numTrainRecords=", m_numberOfTrainingRecords));
-    }
-
     if (NrcOptions::clearBuffersOnFrameStart()) {
       m_nrcCtx->clearBuffer(*ctx, nrc::BufferIdx::QueryPathInfo, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_WRITE_BIT);
       m_nrcCtx->clearBuffer(*ctx, nrc::BufferIdx::TrainingPathInfo, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_WRITE_BIT);

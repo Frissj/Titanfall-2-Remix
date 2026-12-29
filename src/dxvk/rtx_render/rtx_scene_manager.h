@@ -28,6 +28,7 @@
 #include <optional>
 #include <vector>
 #include <set>
+#include <shared_mutex>
 #include <unordered_set>
 #include <unordered_map>
 #include <variant>
@@ -37,7 +38,7 @@
 #include "../dxvk_staging.h"
 #include "../dxvk_bind_mask.h"
 #include "../util/util_hashtable.h"
-#include "../../util/util_job_graph.h"
+#include "../../util/util_jobs.h"
 
 #include "rtx_globals.h"
 #include "rtx_gpu_resident_scene.h"
@@ -128,17 +129,22 @@ protected:
   };
   SparseUniqueCache<RtSurfaceMaterial, SurfaceMaterialHashFn> m_surfaceMaterialCache;
   SparseUniqueCache<RtSurfaceMaterial, SurfaceMaterialHashFn> m_surfaceMaterialExtensionCache;
+  // Finished materials by everything they are built from. Kept across frames, see MaterialInputs. While the scene
+  // jobs run, the mutex guards this map and m_surfaceMaterialCache: many readers, one writer.
   fast_unordered_cache<uint32_t> m_preCreationSurfaceMaterialMap;
+  std::shared_mutex m_surfaceMaterialMutex;
 
-  // NV-DXVK [perf]: memoizes LegacyMaterialData::as<OpaqueMaterialData>() for one
-  // frame, keyed on LegacyMaterialData::getOpaqueConversionKey(). Cleared every
-  // frame next to m_preCreationSurfaceMaterialMap above and for the same stated
-  // reason -- the conversion reads rtx options and texture indices that can move
-  // between frames. Touched only from submitDrawState on the cs thread, like the
-  // uniqueHashes set in the same function, so it carries no lock.
-  fast_unordered_cache<OpaqueMaterialData> m_legacyOpaqueConversionCache;
-  uint64_t m_legacyOpaqueConversionHits = 0;
-  uint64_t m_legacyOpaqueConversionMisses = 0;
+  // What a finished material depends on besides its key.
+  struct MaterialInputs {
+    uint64_t bindingEpoch = 0;
+    uint32_t optionChanges = 0;
+    float mipBias = 0.0f;
+    bool operator!=(const MaterialInputs& o) const {
+      return bindingEpoch != o.bindingEpoch || optionChanges != o.optionChanges || mipBias != o.mipBias;
+    }
+  };
+  MaterialInputs m_materialInputs;
+
 
   struct VolumeMaterialHashFn {
     size_t operator() (const RtVolumeMaterial& mat) const {
@@ -181,92 +187,6 @@ struct ExternalDrawState {
   XXH64_hash_t computeExternalDrawIdentityHash() const;
 };
 
-// NV-DXVK [perf, GPU index stash]: recycling allocator for the per-draw index
-// stash buffers (RasterGeometry::indexDataGpuStash).
-//
-// The stash exists so the CS thread can capture a dynamic index buffer's exact
-// contents with a GPU->GPU copy instead of the game thread streaming those
-// write-combined bytes into system memory. Allocating one buffer per stashed
-// draw made that a bad trade: ~600 createBuffer calls per frame, all on the CS
-// thread, all serialised on the memory-allocator lock, and all retained by the
-// BlasEntry holding the geometry.
-//
-// Buffers are handed out rounded up to a power-of-two size class so releases
-// are interchangeable, and are checked back in by the handle's deleter when the
-// last referencing RasterGeometry copy dies. Steady state allocates nothing:
-// each BlasEntry's next-frame stash reuses the buffer its previous stash freed.
-//
-// Thread safety: acquire() runs on the CS thread; the deleter runs on whichever
-// thread drops the final reference (CS thread, or the render thread when a
-// BlasEntry is garbage-collected), so the free list is mutex-guarded.
-//
-// Lifetime: owned by SceneManager (a CommonDeviceObject), because DxvkBuffer
-// holds a raw DxvkDevice* and must not outlive the device. Handles keep only a
-// weak_ptr, so a stash outliving the pool simply frees its buffer normally.
-class IndexStashPool : public std::enable_shared_from_this<IndexStashPool> {
-public:
-  explicit IndexStashPool(DxvkDevice* device) : m_device(device) { }
-
-  // Returns a handle owning a device-local buffer of at least `bytes`.
-  // Returns nullptr only if `bytes` is 0 or buffer creation fails.
-  std::shared_ptr<RasterGeometry::IndexGpuStash> acquire(VkDeviceSize bytes);
-
-  // Releases buffers that have sat idle for kIdleFramesBeforeRelease frames.
-  // Called once per frame from SceneManager::garbageCollection.
-  void reclaim(uint32_t currentFrameId);
-
-  // Drops every cached free buffer. Must be called while the device is still
-  // alive (SceneManager::onDestroy).
-  void shutdown();
-
-  // Diagnostics for [IdxStashPool]: buffers created vs reused vs aged-out.
-  uint64_t created() const { return m_created.load(std::memory_order_relaxed); }
-  uint64_t reused() const { return m_reused.load(std::memory_order_relaxed); }
-  uint64_t released() const { return m_released.load(std::memory_order_relaxed); }
-  VkDeviceSize bytesHeld() const { return m_bytesHeld.load(std::memory_order_relaxed); }
-
-private:
-  void release(Rc<DxvkBuffer>&& buffer);
-  static VkDeviceSize sizeClassFor(VkDeviceSize bytes);
-
-  struct FreeEntry {
-    Rc<DxvkBuffer> buffer;
-    uint32_t lastReleasedFrameId;
-  };
-
-  // How the pool is bounded — deliberately NOT by a size or count cap.
-  //
-  // A cap on the free list would be a performance cliff, not a memory fix: it
-  // does not limit live buffers (those are held by BlasEntries and are as large
-  // as the scene demands), it only stops recycling once the cap is hit. Past
-  // that point every release is dropped and every acquire calls createBuffer
-  // again — reinstating the exact per-draw allocation churn this pool exists to
-  // remove, in the heaviest scenes, silently.
-  //
-  // The pool is instead self-bounding by DEMAND: a buffer can only reach the
-  // free list if it was checked out first, so buffers-per-class never exceeds
-  // that class's peak concurrent use. The only way idle memory accumulates is
-  // size-class fragmentation across scene changes (a 512 KB buffer cannot serve
-  // a 4 KB request), so the fix targets exactly that: buffers idle for
-  // kIdleFramesBeforeRelease consecutive frames are returned to the driver.
-  //
-  // Getting this constant wrong is safe in a way a cap is not — it changes only
-  // WHEN surplus memory is returned, never whether the hot path allocates. In
-  // steady state every pooled buffer is reused within a frame or two, so
-  // nothing ages out and the reclaim is a no-op.
-  static constexpr uint32_t kIdleFramesBeforeRelease = 256;
-  static constexpr VkDeviceSize kMinClassBytes = 4 * 1024;
-
-  DxvkDevice* m_device;
-  dxvk::mutex m_mutex;
-  std::unordered_map<VkDeviceSize, std::vector<FreeEntry>> m_free;
-  std::atomic<uint64_t> m_created = { 0u };
-  std::atomic<uint64_t> m_reused = { 0u };
-  std::atomic<uint64_t> m_released = { 0u };
-  std::atomic<VkDeviceSize> m_bytesHeld = { 0u };
-  bool m_shutdown = false;
-};
-
 // Scene manager is a super manager, it's the interface between rendering and world state
 // along with managing the operation of other caches, scene manager also manages the cache
 // directly for "SceneObject"'s - which are "unique meshes/geometry", which map 1-to-1 with
@@ -298,10 +218,6 @@ public:
   void logStatistics();
 
   void onDestroy();
-
-  // NV-DXVK [perf, GPU index stash]: recycling allocator for per-draw index
-  // stash buffers. Created in the SceneManager ctor so it is always valid.
-  IndexStashPool& getIndexStashPool() { return *m_indexStashPool; }
 
   // Returns nullptr unless rtx.gpuResidentScene was enabled when the scene manager was created.
   GpuResidentScene* tryGpuResidentScene() { return m_gpuResidentScene.get(); }
@@ -373,14 +289,6 @@ public:
   // Held objects the scene dropped by itself. They are released already, and have to be submitted again.
   std::vector<uint64_t> takeLostResident();
 
-  // NV-DXVK slice 7: the serve audit for the draws the CS skip above takes
-  // (legacy-routed and unbatched -- the flush-side audit covers the batched
-  // ones). Under verify, commitGeometryToRT calls this where the skip would
-  // run; if the store would serve the draw, the record's state is snapshotted,
-  // and processDrawCallState compares it after the full path. [ChangedSet]
-  // csAudit{}.
-  void residentCsAuditBefore(const DrawCallState& drawCallState, uint32_t frameId);
-
   // One live surface about to be uploaded carries this bindless buffer slot.
   //
   // Called from AccelManager::uploadSurfaceData, which rewrites every live
@@ -424,7 +332,10 @@ public:
 
   static Vector3 sceneToWorldOrientedVector(const Vector3& sceneVector);
 
-  void addLight(const RtxLegacyLight& light);
+  // Taken over together, while the scene jobs run (processDeferredDrawBatch) or at the latest in garbageCollection.
+  void queueLights(const RtxLegacyLight* lights, uint32_t count);
+  // Lets a worker destroy it: freeing a frame's draws takes longer than looking at them.
+  void freeLater(std::shared_ptr<void> object);
 
   const CameraManager& getCameraManager() const { return m_cameraManager; }
   CameraManager& getCameraManager() { return m_cameraManager; }
@@ -564,38 +475,12 @@ public:
     DrawCallState* dcs = nullptr;
     ShardedDrawInfo* info = nullptr;
   };
-  // Schedules one shard task on the caller's worker pool from the CALLING
-  // (game) thread — the pool's Schedule is SPSC. An invalid Future means the
-  // queue was full and the driver runs the shard inline (the A.8 fallback).
-  using ShardScheduleFn = std::function<Future<void>(std::function<void()>&&)>;
-
   // (t_shardedConsume — the CS-side consume pointer — is declared after the
   // class; see the definition comment in rtx_scene_manager.cpp.)
-  // NV-DXVK [Phase2b]: THE_OPTIMISATION_PLAN_2.md Steps 1-6 — the flush-side
-  // driver. Runs on the game thread at EndFrame, AFTER the caller has drained
-  // the CS thread (strict alternation contract — see the spec) and joined
-  // Phase B (hashes must be final: the drawCallCache keys on them).
-  //   [ordered pre-pass] camera classify + route + material + cache resolve +
-  //                      stamps + shard build, in arena order
-  //   [parallel]         per-BLAS shard tasks: geom decide/apply + instance work
-  //   [ordered tail]     deferred spatial-map ops + miss continuations, arena order
-  //
-  // maxTasks caps how many tasks the parallel phase schedules. The shard COUNT
-  // (~one per BLAS, so ~460 over ~1350 draws) is a correctness partition, not a
-  // scheduling unit: plan Sec 13 measured this pool collapsing at 119 tasks
-  // (frames/3s 54 -> 17) because each Schedule() is a mutex round trip plus a
-  // notify_one into condvar-sleeping workers. So shards are PACKED into at most
-  // maxTasks bundles of whole shards — exclusive BLAS ownership is preserved
-  // (no BLAS is ever split across bundles) while per-task pool cost stays at
-  // the 1x-per-worker scale Phase B settled on.
-  void processDeferredDrawBatch(std::vector<ShardedDrawBatchItem>& batch, const ShardScheduleFn& schedule, uint32_t maxTasks);
+  // The object stages of the frame graph, see ARCHITECTURE_JOBS.md: look, admit, update, tail.
+  void processDeferredDrawBatch(std::vector<ShardedDrawBatchItem>& batch);
 
 private:
-  // NV-DXVK [JobGraph] slice 6: the graph processDeferredDrawBatch's bundles run
-  // on. Long-lived so a worker returning through it after the join never
-  // outlives it; rebuilt (reset + setDispatch) on every call.
-  std::unique_ptr<JobGraph> m_shardGraph;
-
   // Handles conversion of geometry data coming from a draw call, to the data used by the raytracing backend
   template<bool isNew>
   ObjectCacheState processGeometryInfo(Rc<DxvkContext> ctx, const DrawCallState& drawCallState, BlasEntry* pBlas);
@@ -647,24 +532,6 @@ private:
   // Retires every bindless slot this geometry holds. Used when the geometry
   // itself is going away with its BlasEntry.
   void retireGeometryBufferSlots(const RaytraceGeometry& geoData);
-
-  // NV-DXVK: auto-dump every unique texture we see (albedo + normal + rough
-  // + metallic + emissive + AO + lightmaps + detail + cloudMask) to
-  // rtx-remix/captures/textures/ the first time that texture's hash is
-  // encountered. Bypasses the capture hotkey; texture export is triggered
-  // inside processDrawCallState per bound TextureRef. Deduped by
-  // m_autoDumpedTextureHashes.
-  void autoDumpMaterialTextures(Rc<DxvkContext> ctx, const MaterialData& material);
-  std::unordered_set<XXH64_hash_t> m_autoDumpedTextureHashes;
-  std::mutex                       m_autoDumpedTexturesMutex;
-
-  // NV-DXVK: targeted per-draw dump, gated on rtx.debug.dumpVertexShaders.
-  // Dumps the bound game textures (deduped by image hash) and logs a
-  // geometry/transform report once per matched VS hash. See option doc.
-  void dumpDrawForVertexShader(Rc<DxvkContext> ctx, const DrawCallState& drawCallState);
-  std::unordered_set<XXH64_hash_t> m_dumpedDrawVsHashes;       // metadata logged once per VS
-  std::unordered_set<XXH64_hash_t> m_dumpedDrawTextureHashes;  // textures written once per image
-  std::mutex                       m_dumpDrawMutex;
 
   // Retain / release all resources associated with the surface material at the given cache index:
   // texture ref counts (via RtxTextureManager) and scene-wide feature counts (POM, SSS, thin-opaque).
@@ -761,7 +628,7 @@ private:
   // Print all RtInstances for debugging
   void printAllRtInstances();
   
-  MaterialData determineMaterialData(const MaterialData* overrideMaterialData, const DrawCallState& input);
+  MaterialData determineMaterialData(const MaterialData* overrideMaterialData, const DrawCallState& input) const;
 
   // The per-draw fog discovery -- first sighting of a fog state this frame, its
   // replacement material, and the first unreplaced fog becoming m_fog. ONE copy,
@@ -773,7 +640,7 @@ private:
   // is the probe (verify); commit=true is the touch, and on success the draw's
   // primitive is noted as observed -- a served draw is still an observation of
   // its object, and RenderObjectDB would otherwise retire it after quietFrames.
-  ResidentScene::ServeVerdict residentServe(const DrawCallState& dcs, uint32_t frame, bool commit);
+  ResidentScene::ServeVerdict residentServe(const DrawCallState& dcs, uint32_t frame);
 
   const uint32_t kInvalidMaterialCacheIndex = UINT32_MAX;
   bool m_enqueueDelayedClear = false;
@@ -789,10 +656,6 @@ private:
   GraphManager m_graphManager;
   RayPortalManager m_rayPortalManager;
   BindlessResourceManager& m_bindlessResourceManager;   // owned by DxvkObjects
-  // NV-DXVK [perf, GPU index stash]: shared_ptr (not unique_ptr) because stash
-  // handles hold a weak_ptr back to it for check-in.
-  std::shared_ptr<IndexStashPool> m_indexStashPool;
-
   std::unique_ptr<OpacityMicromapManager> m_opacityMicromapManager;
 
   DrawCallCache m_drawCallCache;
@@ -956,7 +819,6 @@ private:
   // frames where they spike are joinable by f= against the on-screen flick.
   struct MaterialChurnSample {
     uint64_t matLookups = 0;   // createSurfaceMaterial calls
-    uint64_t matMemoHits = 0;  // ...answered by the single-entry memo, before any work
     uint64_t matPreMiss = 0;   // ...that missed the per-frame pre-creation map
     uint64_t matInserts = 0;   // ...that produced a brand new material index
     uint64_t matExtInserts = 0;// new subsurface-extension material indices
@@ -1000,97 +862,28 @@ private:
   // .load() at the [MatChurn] emit.
   std::atomic<uint64_t> m_matLookupCount { 0 };
   std::atomic<uint64_t> m_matPreMissCount { 0 };
-  std::atomic<uint64_t> m_matMemoHitCount { 0 };
-
-  // NV-DXVK [perf]: single-entry memo in front of createSurfaceMaterial.
-  //
-  // WHY. createSurfaceMaterial reads nothing from the instance -- only
-  // (renderMaterialData, drawCallState) -- yet it is called from
-  // SceneManager::onInstanceUpdated, which runs once per INSTANCE. [MatChurn]
-  // measures the consequence directly: matLookup=15456 per frame against
-  // matBuild=351, i.e. ~97.7% of calls cannot produce a distinct answer. The
-  // existing m_preCreationSurfaceMaterialMap already dedups them, but only
-  // AFTER the prologue has resolved the sampler (Rc refcount churn plus a
-  // SparseUniqueCache map lookup), touched two static log-once sets, and folded
-  // four XXH64s into preCreationHash. Instances of one draw arrive consecutively
-  // (processSceneObjectFanout loops placements of a single draw call), so one
-  // entry collapses that run to its first element.
-  //
-  // EXACTNESS. preCreationHash -- the key the existing per-frame map uses -- is
-  // a digest of exactly five things: renderMaterialData.getHash(), samplerIndex,
-  // samplerIndex2, hasTexcoords and isUsingRaytracedRenderTarget. The first,
-  // fourth and fifth are stored below verbatim. The two sampler indices are a
-  // deterministic function of the three sampler pointers plus isEye(), which are
-  // stored below as well, so equal keys here imply an equal preCreationHash and
-  // therefore the identical cache index. This memo is not a widening of the
-  // existing contract -- it keys on strictly more state than preCreationHash
-  // does, so anything it serves the old map would have served too.
-  //
-  // LIFETIME. Same as m_preCreationSurfaceMaterialMap, and invalidated at the
-  // same two sites, for the same stated reason: the build path reads rtx options
-  // and texture indices that can move between frames. frameId is belt-and-braces
-  // on top of that.
-  struct SurfaceMaterialMemo {
-    uint32_t     frameId                 = UINT32_MAX;
-    XXH64_hash_t materialHash            = 0;
-    const void*  samplerOverride         = nullptr;
-    const void*  drawSampler             = nullptr;
-    const void*  drawSampler2            = nullptr;
-    uint32_t     materialType            = UINT32_MAX;
-    uint32_t     indexInCache            = UINT32_MAX;
-    bool         hasTexcoords            = false;
-    bool         isEye                   = false;
-    bool         isRaytracedRenderTarget = false;
-    bool         valid                   = false;
-    // NV-DXVK [Phase2b]: the memo-hit return value. A COPY, not a reference
-    // into m_surfaceMaterialCache.m_objects — [MatChurn] measures matNew=2-4
-    // EVERY frame, so a concurrent (locked) miss-path insert can reallocate
-    // that vector while a lock-free memo hit is reading it. The copy is filled
-    // under the escape lock at memo-store time; the hit path never touches the
-    // cache at all. optional: RtSurfaceMaterial has no default constructor.
-    std::optional<RtSurfaceMaterial> material;
-  };
-  // NV-DXVK [Phase2b prerequisite] 2026-08-15: ONE SLOT PER WORKER, not one slot.
-  //
-  // This was a single memo written on every instance update. Under N workers that is
-  // two separate failures at once, and the call site advertises neither:
-  //   1. a data race -- concurrent writers tearing a multi-field struct, and a reader
-  //      matching some fields against one entry and the rest against another, which
-  //      can serve the WRONG material rather than merely missing;
-  //   2. a hit-rate collapse -- one slot shared by N workers thrashes, and the memo
-  //      is currently a 67-68% hit ([Perf.MatCache]) precisely because consecutive
-  //      draws on ONE thread repeat their material. Split that stream across N
-  //      workers and the locality it depends on is gone.
-  //
-  // Per-slot rather than plain thread_local because the memo holds an INDEX INTO
-  // m_surfaceMaterialCache: both invalidation sites exist because a cache clear
-  // renumbers every material, so invalidation MUST reach every slot. A thread_local
-  // would leave each worker's entry alive across a reset, still pointing at an index
-  // that now names a different material -- silent corruption, not a stale miss.
-  //
-  // Behaviourally identical while everything still runs on the CS thread: one thread
-  // claims slot 0 and nothing else is ever touched.
-  static constexpr uint32_t kSurfaceMaterialMemoSlots = 64;
-  SurfaceMaterialMemo m_lastSurfaceMaterial[kSurfaceMaterialMemoSlots];
-  std::atomic<uint32_t> m_surfaceMaterialMemoNextSlot = { 0 };
-  // Stable per-thread slot id, handed out on first use. Overflow parks every extra
-  // thread on the last slot: degraded hit rate, never a wrong answer, never OOB.
-  uint32_t surfaceMaterialMemoSlot();
-  // Clears ALL slots. Every existing `m_lastSurfaceMaterial.valid = false` site must
-  // call this instead -- see the index-renumbering argument above.
-  void invalidateSurfaceMaterialMemo();
 
   void logMaterialChurn();
 
-  // Legacy (fixed function) lights converted this frame, keyed by a hash of the light
-  struct ConvertedD3DLight {
+  // The game's lamps, handed over once per frame
+  struct ConvertedLight {
     std::optional<RtLight> rtLight; // empty if the light could not be converted
     std::shared_ptr<const ReplacementBucket> pReplacements;
     // Per replacement: the merged and transformed light, empty if not a light
     std::vector<std::optional<RtLight>> replacementLights;
     AxisAlignedBoundingBox replacementBoundingBox;
+    RtxLegacyLight from;            // what it was made of,
+    uint32_t options = UINT32_MAX;  // and under which options (RtxOptionImpl::getChangeCount)
+    bool same = false;              // as in the last frame
   };
-  fast_unordered_cache<ConvertedD3DLight> m_convertedD3DLights;
+  std::vector<RtxLegacyLight> m_queuedLights;
+  std::array<uint32_t, size_t(ResidentScene::ServeVerdict::kCount)> m_notServed = {};   // by reason, for the log
+  uint32_t m_notServedFrames = 0;
+  std::vector<ConvertedLight> m_convertedLights;   // by place in the queue: a lamp that did not change is not made again
+  void addQueuedLights();
+  void convertLight(const RtxLegacyLight& light, ConvertedLight& converted) const;
+  void addLight(const RtxLegacyLight& light, const ConvertedLight& converted);
+  jobs::Counter m_freeing;
 
   DrawCallTracker m_drawCallTracker;
 };

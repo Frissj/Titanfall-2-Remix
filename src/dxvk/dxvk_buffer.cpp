@@ -116,14 +116,6 @@ namespace dxvk {
     // destruction (hundreds/frame) — a main-thread log-I/O flood that hangs the
     // game. Disabled (leftover diagnostic). Re-enable locally only for a short
     // buffer-lifetime trace.
-#if 0
-    if (m_deviceAddress != 0) {
-      Logger::info(str::format("[BUFMAP-FREE] addr=0x", std::hex, m_deviceAddress,
-        " end=0x", (m_deviceAddress + m_info.size), std::dec,
-        " size=", m_info.size,
-        " usage=0x", std::hex, m_info.usage, std::dec));
-    }
-#endif
 
     const auto& vkd = m_device->vkd();
 
@@ -141,10 +133,6 @@ namespace dxvk {
       bufferInfo.buffer = m_physSlice.handle;
       m_deviceAddress = vkd->vkGetBufferDeviceAddress(vkd->device(), &bufferInfo);
       m_deviceAddress += getDynamicOffset(0);
-      Logger::info(str::format("[BUFMAP] addr=0x", std::hex, m_deviceAddress,
-        " end=0x", (m_deviceAddress + m_info.size), std::dec,
-        " size=", m_info.size,
-        " usage=0x", std::hex, m_info.usage, std::dec));
     }
     return m_deviceAddress;
   }
@@ -459,9 +447,6 @@ namespace dxvk {
       info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
       info.accelerationStructure = accelStructureRef;
       VkDeviceAddress asAddr = m_device->vkd()->vkGetAccelerationStructureDeviceAddressKHR(m_device->handle(), &info);
-      Logger::info(str::format("[ASMAP-FREE] addr=0x", std::hex, asAddr,
-        " end=0x", (asAddr + m_info.size), std::dec,
-        " size=", m_info.size));
       const auto& vkd = m_device->vkd();
       vkd->vkDestroyAccelerationStructureKHR(m_device->handle(), accelStructureRef, nullptr);
     }
@@ -474,12 +459,6 @@ namespace dxvk {
     VkDeviceAddress deviceAddress = m_device->vkd()->vkGetAccelerationStructureDeviceAddressKHR(m_device->handle(), &deviceAddressInfo);
     deviceAddress += getDynamicOffset(0);
     // TDR-DIAG: log AS address resolution.
-    static std::unordered_set<VkDeviceAddress> sLoggedAS;
-    if (sLoggedAS.insert(deviceAddress).second) {
-      Logger::info(str::format("[ASMAP] addr=0x", std::hex, deviceAddress,
-        " end=0x", (deviceAddress + m_info.size), std::dec,
-        " size=", m_info.size));
-    }
     return deviceAddress;
   }
   // NV-DXVK end

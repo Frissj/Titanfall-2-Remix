@@ -239,7 +239,6 @@ namespace dxvk {
         return transformHash;
       }
       m_cells[getCellPos(centroid)].emplace_back(data, centroid, lookupKey, transformHash);
-      ++m_dbgInserts;
       return transformHash;
     }
 
@@ -263,16 +262,6 @@ namespace dxvk {
         });
         slot = foundOwner ? m_cache.findSlot(actualHash) : Cache::kInvalidSlot;
 
-        static thread_local uint64_t sEraseRepairProbe = 0;
-        if (sEraseRepairProbe < 32 || (sEraseRepairProbe & 0x3FF) == 0) {
-          Logger::warn(str::format(
-            "[SpatialEraseRepair] #", sEraseRepairProbe,
-            " requested=0x", std::hex, transformHash,
-            " actual=0x", (foundOwner ? actualHash : 0ull), std::dec,
-            " found=", (foundOwner ? 1 : 0),
-            " mapSize=", m_cache.size()));
-        }
-        sEraseRepairProbe += 1;
       }
 
       if (slot != Cache::kInvalidSlot) {
@@ -280,20 +269,11 @@ namespace dxvk {
         // to stay alive gets erased between insertion and the next lookup,
         // it'll show up here. Rate-limited heavily (first 32 + every 4096th)
         // because erases fire frequently during normal scene churn.
-        static thread_local uint64_t sEraseProbe = 0;
-        if (sEraseProbe < 32 || (sEraseProbe & 0xFFF) == 0) {
-          Logger::info(str::format(
-            "[SpatialErase] #", sEraseProbe,
-            " hash=0x", std::hex, actualHash, std::dec,
-            " mapSize=", m_cache.size()));
-        }
-        sEraseProbe += 1;
         // Copied out before the erase: eraseAt() backward-shifts the probe run,
         // which can overwrite this slot's value in place.
         const Vector3 centroid = m_cache.valueAt(slot).centroid;
         eraseFromCell(centroid, actualHash, m_cache.valueAt(slot).data);
         m_cache.eraseAt(slot);
-        ++m_dbgErases;
       } else {
         // Note: This can happen if a duplicate hash is encountered in the insert() call.
         // TODO(REMIX-4134): Once spatial map is used on draw calls and not rtInstances, it should be safe to restore the assert() below.
@@ -346,167 +326,7 @@ namespace dxvk {
                       XXH64_hash_t precomputedMatrixHash = 0, uint32_t frame = kNoFrame) {
       const XXH64_hash_t transformHash = computeKey(newTransform, overrideHash, precomputedMatrixHash);
 
-      ++m_dbgMoves;
       if (oldTransformHash != transformHash) {
-        ++m_dbgRefiled;
-        // NV-DXVK [SpatialMove]: log when the erase+insert path fires. With
-        // identity-based dedup the propId should be stable, so oldHash ==
-        // newHash should be the common case (no-op). When this fires, the
-        // instance's m_stablePropId disagreed with m_spatialCacheHash —
-        // tells us identity dedup is being silently corrupted somewhere.
-        // Rate-limited (first 32 + every 4096th).
-        static thread_local uint64_t sMoveProbe = 0;
-        if (sMoveProbe < 32 || (sMoveProbe & 0xFFF) == 0) {
-          Logger::info(str::format(
-            "[SpatialMove] #", sMoveProbe,
-            " oldHash=0x", std::hex, oldTransformHash, std::dec,
-            " newHash=0x", std::hex, transformHash, std::dec,
-            " overrideUsed=", (overrideHash != 0 ? 1 : 0),
-            " mapSize=", m_cache.size()));
-        }
-        sMoveProbe += 1;
-
-        // NV-DXVK [ReFile] 2026-08-25: HOW FAR DID IT ACTUALLY MOVE?
-        //
-        // This branch is the churn. [SpatialMove] counts ~40 re-filings a frame
-        // against a population [ReapJoin] reports as stable (removed=0) and
-        // [FastPathOrder] reports as byte-identical on 2,607,998 of 2,607,998
-        // fast-path placements. Every one of those re-filings mints a key that
-        // is never queried again -- 0 reciprocal pairs in 51 sampled moves, and
-        // one 5-entry map has cycled 1,622 distinct keys.
-        //
-        // A re-file is only legitimate when the object MOVED. The old entry's
-        // centroid is still in the cache at this point, so the distance is free
-        // to compute and it separates the two cases outright:
-        //
-        //   d == 0, or d below any physical scale (< 0.001 units)
-        //       The prop did not move. The matrix BYTES changed -- one mantissa
-        //       bit is enough, because the key is XXH64 over the raw bytes -- so
-        //       the key changes, the entry re-files, and the next frame's exact
-        //       lookup on the old key can never hit. That is a permanent dedup
-        //       failure driven by float jitter, and the fix is at whatever
-        //       recomposes the transform each frame, or in keying on a quantised
-        //       value rather than raw bytes.
-        //   d large
-        //       Genuine motion. The re-file is correct, the churn is explained,
-        //       and this is not where the instability lives.
-        //
-        // NV-DXVK [perf] slice 0 (2026-09-12): a slot probe plus process-global
-        // atomics per re-file, contended across the fanout workers. Runs only
-        // when [ReFile] is not denied; the "[ReFile" family is in log.cpp's
-        // default deny list. Re-enable with rtx.logDenyTags = -[ReFile.
-        static const bool kReFileDenied = Logger::tagDenied("[ReFile]");
-        if (!kReFileDenied) {
-          struct ReFileAgg {
-            std::atomic<uint32_t> frame { 0u };
-            std::atomic<uint32_t> n     { 0 };
-            std::atomic<uint32_t> dZero { 0 };  // bit-identical centroid
-            std::atomic<uint32_t> dJit  { 0 };  // < 0.001  -- float jitter
-            std::atomic<uint32_t> dSub  { 0 };  // < 1
-            std::atomic<uint32_t> dReal { 0 };  // >= 1     -- claimed "real motion"
-            // dReal split by magnitude. In a stationary scene this bucket should
-            // hold only the viewmodel, so its SHAPE is the diagnosis: drift and
-            // teleport are different bugs and a single count cannot tell them
-            // apart.
-            std::atomic<uint32_t> dR10  { 0 };  // 10 .. 100
-            std::atomic<uint32_t> dR100 { 0 };  // 100 .. 1000
-            std::atomic<uint32_t> dR1k  { 0 };  // >= 1000  -- teleport
-            std::atomic<uint32_t> maxD  { 0 };  // largest, whole units
-          };
-          static ReFileAgg sReFile;
-
-          const size_t oldSlot = m_cache.findSlot(oldTransformHash);
-          if (oldSlot != Cache::kInvalidSlot) {
-            const Vector3 oldC = m_cache.valueAt(oldSlot).centroid;
-            const Vector3 dv = centroid - oldC;
-            const float d = std::sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
-            sReFile.n.fetch_add(1, std::memory_order_relaxed);
-            if (dv.x == 0.f && dv.y == 0.f && dv.z == 0.f) {
-              sReFile.dZero.fetch_add(1, std::memory_order_relaxed);
-            } else if (d < 0.001f) {
-              sReFile.dJit.fetch_add(1, std::memory_order_relaxed);
-              // The DETAIL for this bucket now lives at the caller
-              // (RtInstance::onTransformChanged, [ReFileJit]), because naming
-              // the object needs a shader hash and a prop id that a class
-              // templated over T cannot ask for. debugCentroidOf hands the old
-              // centroid out so the caller can run this same magnitude test with
-              // that context attached.
-            } else if (d < 1.f) {
-              sReFile.dSub.fetch_add(1, std::memory_order_relaxed);
-            } else {
-              sReFile.dReal.fetch_add(1, std::memory_order_relaxed);
-              if (d >= 1000.f) {
-                sReFile.dR1k.fetch_add(1, std::memory_order_relaxed);
-              } else if (d >= 100.f) {
-                sReFile.dR100.fetch_add(1, std::memory_order_relaxed);
-              } else if (d >= 10.f) {
-                sReFile.dR10.fetch_add(1, std::memory_order_relaxed);
-              }
-              {
-                const uint32_t dWhole = static_cast<uint32_t>(d);
-                uint32_t prevMax = sReFile.maxD.load(std::memory_order_relaxed);
-                while (dWhole > prevMax
-                       && !sReFile.maxD.compare_exchange_weak(prevMax, dWhole,
-                                                              std::memory_order_relaxed)) {
-                }
-              }
-              // WHAT IS MOVING IN A STILL SCENE. dReal is ~130 per frame, and
-              // the scene is stationary apart from the viewmodel (hands and
-              // weapon), which is a handful of instances. So this bucket is the
-              // anomaly, not the healthy case -- the earlier reading that "a
-              // re-file means the object moved, so this is correct" assumed
-              // motion that is not there.
-              //
-              // Position separates the two populations without needing camera
-              // context here: the viewmodel sits within a couple of hundred
-              // units of the player, world props do not. Distance travelled
-              // says which kind of wrong it is -- a few units is drift, hundreds
-              // or thousands is a teleport, and a teleport every frame on a
-              // stationary prop is exactly the "specific objects, intermittent
-              // bursts" symptom.
-              {
-                static std::atomic<uint32_t> sRealFrame { 0u };
-                static std::atomic<uint32_t> sRealLines { 0 };
-                uint32_t rs = sRealFrame.load(std::memory_order_relaxed);
-                if (frame != kNoFrame && frame > rs
-                    && sRealFrame.compare_exchange_strong(rs, frame, std::memory_order_relaxed)) {
-                  sRealLines.store(0, std::memory_order_relaxed);
-                }
-                if (sRealLines.fetch_add(1, std::memory_order_relaxed) < 6u) {
-                  Logger::info(str::format(
-                    "[ReFileMove] f=", frame,
-                    " d=", d,
-                    " from=(", oldC.x, ",", oldC.y, ",", oldC.z, ")",
-                    " to=(", centroid.x, ",", centroid.y, ",", centroid.z, ")",
-                    " oldKey=0x", std::hex, static_cast<uint64_t>(oldTransformHash),
-                    " newKey=0x", static_cast<uint64_t>(transformHash), std::dec));
-                }
-              }
-            }
-
-            // Monotonic rollover, so two frame numbers cannot alternate and
-            // emit repeatedly. One line per frame.
-            uint32_t seen = sReFile.frame.load(std::memory_order_relaxed);
-            if (frame != kNoFrame && frame > seen
-                && sReFile.frame.compare_exchange_strong(seen, frame, std::memory_order_relaxed)) {
-              const uint32_t en = sReFile.n.exchange(0, std::memory_order_relaxed);
-              const uint32_t e0 = sReFile.dZero.exchange(0, std::memory_order_relaxed);
-              const uint32_t ej = sReFile.dJit.exchange(0, std::memory_order_relaxed);
-              const uint32_t es = sReFile.dSub.exchange(0, std::memory_order_relaxed);
-              const uint32_t er = sReFile.dReal.exchange(0, std::memory_order_relaxed);
-              const uint32_t e10 = sReFile.dR10.exchange(0, std::memory_order_relaxed);
-              const uint32_t e100 = sReFile.dR100.exchange(0, std::memory_order_relaxed);
-              const uint32_t e1k = sReFile.dR1k.exchange(0, std::memory_order_relaxed);
-              const uint32_t emx = sReFile.maxD.exchange(0, std::memory_order_relaxed);
-              if (seen != 0u && en != 0u) {
-                Logger::info(str::format(
-                  "[ReFile] f=", seen, " n=", en,
-                  " dZero=", e0, " dJit=", ej, " dSub=", es, " dReal=", er,
-                  " dR10=", e10, " dR100=", e100, " dR1k=", e1k, " maxD=", emx));
-              }
-            }
-          }
-        }
         erase(oldTransformHash, data);
         // insert() may collision-bump the requested key. The owner must retain
         // the key that was actually inserted; returning transformHash here left
@@ -600,10 +420,6 @@ namespace dxvk {
     // removed it is the open question, and these answer it: `refiled` counts
     // move() calls that actually erased and re-inserted because the key changed,
     // which for a stationary prop should be zero.
-    uint64_t debugInserts() const { return m_dbgInserts; }
-    uint64_t debugErases()  const { return m_dbgErases; }
-    uint64_t debugMoves()   const { return m_dbgMoves; }
-    uint64_t debugRefiled() const { return m_dbgRefiled; }
 
     // NV-DXVK [ReFileJit]: the centroid an entry is currently filed at.
     //
@@ -681,10 +497,6 @@ namespace dxvk {
     // single-threaded by contract (Phase2b makes every map read-only on workers
     // and records writes instead), so an atomic would buy nothing and cost the
     // hot insert/erase path.
-    uint64_t m_dbgInserts = 0;
-    uint64_t m_dbgErases  = 0;
-    uint64_t m_dbgMoves   = 0;
-    uint64_t m_dbgRefiled = 0;
 
     float m_cellSize;
     // NV-DXVK [perf] handoff v7 sec 4b: m_cells is deliberately NOT flattened.

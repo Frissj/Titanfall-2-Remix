@@ -397,7 +397,7 @@
     <ClCompile Include="src\d3d11\d3d11_view_srv.cpp" />
     <ClCompile Include="src\d3d11\d3d11_view_uav.cpp" />
     <ClCompile Include="src\d3d11\d3d11_vs_classifier.cpp" />
-    <ClCompile Include="src\d3d11\tf2_decal_hook.cpp" />
+    <ClCompile Include="src\d3d11\tf2_engine_cvars.cpp" />
     <ClCompile Include="src\dxbc\dxbc_analysis.cpp" />
     <ClCompile Include="src\dxbc\dxbc_chunk_isgn.cpp" />
     <ClCompile Include="src\dxbc\dxbc_chunk_shex.cpp" />
@@ -577,9 +577,7 @@
     <ClCompile Include="src\dxvk\rtx_render\rtx_ray_reconstruction.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_reflex.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_remix_api.cpp" />
-    <ClCompile Include="src\dxvk\rtx_render\rtx_render_object.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_gpu_scene.cpp" />
-    <ClCompile Include="src\dxvk\rtx_render\rtx_scene_cull.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_resident_scene.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_resources.cpp" />
     <ClCompile Include="src\dxvk\rtx_render\rtx_restir_gi_rayquery.cpp" />
@@ -843,7 +841,6 @@
     <ClCompile Include="src\util\util_flush.cpp" />
     <ClCompile Include="src\util\util_fps_limiter.cpp" />
     <ClCompile Include="src\util\util_gdi.cpp" />
-    <ClCompile Include="src\util\util_job_graph.cpp" />
     <ClCompile Include="src\util\util_luid.cpp" />
     <ClCompile Include="src\util\util_matrix.cpp" />
     <ClCompile Include="src\util\util_messagechannel.cpp" />
@@ -1011,6 +1008,7 @@
     <ClCompile Include="tests\rtx\unit\test_rtx_option.cpp" />
     <ClCompile Include="tests\rtx\unit\test_spatial_map.cpp" />
     <ClCompile Include="tests\rtx\unit\test_transform_components.cpp" />
+    <ClCompile Include="src\util\util_jobs.cpp" />
     <ClCompile Include="tests\rtx\unit\test_util_threadpool.cpp" />
     <ClCompile Include="_comp64release\meson-private\incdetect.c" />
     <ClCompile Include="_comp64release\meson-private\sanity_check_for_c.c" />
@@ -33566,7 +33564,7 @@
     <ClInclude Include="src\d3d11\d3d11_view_srv.h" />
     <ClInclude Include="src\d3d11\d3d11_view_uav.h" />
     <ClInclude Include="src\d3d11\d3d11_vs_classifier.h" />
-    <ClInclude Include="src\d3d11\tf2_decal_hook.h" />
+    <ClInclude Include="src\d3d11\tf2_engine_cvars.h" />
     <ClInclude Include="src\d3d11\tf2_options.h" />
     <ClInclude Include="src\dxbc\dxbc_analysis.h" />
     <ClInclude Include="src\dxbc\dxbc_chunk_isgn.h" />
@@ -33787,7 +33785,6 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_context.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_cpu_stall_probe.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_crash_probe.h" />
-    <ClInclude Include="src\dxvk\rtx_render\rtx_debug_probes.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_debug_view.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_demodulate.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_denoise.h" />
@@ -33824,7 +33821,6 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_materials.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_material_data.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_matrix_helpers.h" />
-    <ClInclude Include="src\dxvk\rtx_render\rtx_mesh_trace.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_mipmap.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_mod_manager.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_mod_usd.h" />
@@ -33857,10 +33853,7 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_ray_reconstruction.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_reflex.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_remix_pnext.h" />
-    <ClInclude Include="src\dxvk\rtx_render\rtx_render_object.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_gpu_scene.h" />
-    <ClInclude Include="src\dxvk\rtx_render\rtx_scene_cull.h" />
-    <ClInclude Include="src\dxvk\shaders\rtx\pass\instance_culling\scene_cull_binding_indices.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_replacement_material_texture_type.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_resident_scene.h" />
     <ClInclude Include="src\dxvk\rtx_render\rtx_resources.h" />
@@ -66188,7 +66181,6 @@
     <ClInclude Include="src\util\util_globaltime.h" />
     <ClInclude Include="src\util\util_hashtable.h" />
     <ClInclude Include="src\util\util_hash_set_layer.h" />
-    <ClInclude Include="src\util\util_job_graph.h" />
     <ClInclude Include="src\util\util_keybind.h" />
     <ClInclude Include="src\util\util_lazy.h" />
     <ClInclude Include="src\util\util_likely.h" />
@@ -66210,6 +66202,7 @@
     <ClInclude Include="src\util\util_small_vector.h" />
     <ClInclude Include="src\util\util_spatial_map.h" />
     <ClInclude Include="src\util\util_string.h" />
+    <ClInclude Include="src\util\util_jobs.h" />
     <ClInclude Include="src\util\util_threadpool.h" />
     <ClInclude Include="src\util\util_time.h" />
     <ClInclude Include="src\util\util_timer.h" />

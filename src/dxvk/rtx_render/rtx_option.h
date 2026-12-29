@@ -377,6 +377,9 @@ namespace dxvk {
     // should gate any "please re-save your rtx config" deprecation logging on this.
     bool migrateValuesTo(RtxOptionImpl* destOption, std::function<bool(const GenericValue& src, GenericValue& dest, bool isDestValueNew)> transform);
 
+    // Goes up whenever any option takes a new value.
+    static uint32_t getChangeCount() { return s_changeCount.load(std::memory_order_relaxed); }
+
     // Static method for full name construction
     static std::string getFullName(const std::string& category, const std::string& name) {
       return category + "." + name;
@@ -402,6 +405,9 @@ namespace dxvk {
     GenericValue m_resolvedValue;
     // Copy of a trivially copyable resolved value, which getters read without the update mutex.
     LockFreeSingleWriterValue m_publishedValue;
+    // True while a hash list resolves to nothing. Most lists are empty, and every object asks a dozen of them from
+    // every worker, so an empty one answers without the process-wide mutex.
+    std::atomic<bool> m_resolvedListEmpty { false };
     // Atomic: getValue() ORs in RTX_OPTION_INVALIDATION_SCOPE flags from any thread, with or without
     // getUpdateMutex, while getFlags() is read lock-free elsewhere (e.g. RtxOptionManager::applyPendingValues).
     mutable std::atomic<uint32_t> m_flags{ 0 };
@@ -442,6 +448,8 @@ namespace dxvk {
     // Publishes the resolved value of a trivially copyable type.
     // Caller holds the update mutex, or runs in static initialization.
     void publishResolvedValue();
+
+    inline static std::atomic<uint32_t> s_changeCount { 0 };
   };
 
   template <typename T>
@@ -633,8 +641,11 @@ namespace dxvk {
 
     template<typename = std::enable_if_t<std::is_same_v<T, fast_unordered_set>>>
     bool containsHash(const XXH64_hash_t& value) const {
-      std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
       tagInvalidationScope();
+      if (m_resolvedListEmpty.load(std::memory_order_acquire)) {
+        return false;
+      }
+      std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
       return m_resolvedValue.hashSet->count(value) > 0;
     }
 
@@ -771,7 +782,8 @@ namespace dxvk {
       
       if (allocateMemory(category, name, description, args)) {
         m_resolvedValue.hashSet = new HashSetLayer();
-        
+        publishResolvedValue();
+
         const RtxOptionLayer* defaultLayer = RtxOptionLayer::getDefaultLayer();
         if (defaultLayer) {
           insertOptionLayerValue(m_resolvedValue, defaultLayer);
@@ -828,6 +840,12 @@ namespace dxvk {
         }
         return m_publishedValue.read<T>();
       } else {
+        if constexpr (std::is_same_v<T, fast_unordered_set> || std::is_same_v<T, std::vector<XXH64_hash_t>>) {
+          if (m_resolvedListEmpty.load(std::memory_order_acquire)) {
+            static const T s_empty {};
+            return s_empty;
+          }
+        }
         // [Perf.OptRead] — see the counters above. Short-circuits to a single
         // predictable branch when disabled; times ONLY the lock acquisition, so
         // the number is the contention cost and not the pointer deref.

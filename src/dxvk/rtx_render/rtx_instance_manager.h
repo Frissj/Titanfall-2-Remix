@@ -45,8 +45,6 @@
 // NV-DXVK [RenderObject] slice 1. Same property as the include above: it
 // forward-declares RtInstance and pulls in nothing from this tree except
 // rtx_constants.h, so it cannot cycle.
-#include "rtx_render_object.h"
-#include "rtx_engine_renderables.h"
 
 namespace dxvk
 {
@@ -54,7 +52,6 @@ class DxvkContext;
 class DxvkDevice;
 class ResourceCache;
 class CameraManager;
-class DrawCallCache;
 
 // NV-DXVK [perf] handoff v7 sec 4a: a SpatialMap key that has already been paid
 // for this frame, carried from the lookup that computed it to the write that
@@ -133,23 +130,6 @@ public:
   // for the handover; nulled by the stamp site, GC-safe.
   Rc<PooledBlas> m_prevBlasKeepAlive;
 
-  // NV-DXVK [Perf.CullAabbCache] 2026-08-08g: cached world AABB for
-  // AccelManager's SceneCull. The world box is a pure function of
-  // (vkInstance.transform bits, object-space box); the cull re-derived it
-  // with 8 Matrix4*Vector4 corner transforms per instance per frame
-  // (~8.9k tested instances -> ~71k transforms/frame in the merge loop)
-  // even though most instances are static. Keyed on the RAW 48-byte
-  // transform bits, so a hit also skips getTransform()'s per-call
-  // transpose. Written and read only by the SceneCull block (CS thread).
-  // Since slice 9 (GPU scene cull) that is AccelManager::packSceneCullRecord,
-  // which unions merged-bucket members' world boxes from it.
-  struct CullAabbCache {
-    float   xform[3][4];      // VkTransformMatrixKHR bits at capture
-    Vector3 boxMin, boxMax;   // object box at capture
-    Vector3 lo, hi;           // cached world AABB
-    bool    valid = false;
-  };
-  CullAabbCache cullAabbCache;
 
   RtInstance() = delete;
   RtInstance(const uint64_t id, uint32_t instanceVectorId);
@@ -458,39 +438,6 @@ private:
   // removeInstance, and removeInstance invalidates in the same call.
   mutable uint64_t m_residentKey = 0ull;
 
-  // WHICH STAGE OF findSimilarInstance CLAIMED THIS INSTANCE THIS FRAME, and it
-  // exists to decide one question that no existing counter can reach.
-  //
-  // The nearest stage refuses any instance already updated this frame, so a
-  // placement can lose its own partner to whichever placement resolved first and
-  // mint a fresh instance beside it. Whether that is a DEFECT depends entirely
-  // on how the winner claimed it:
-  //
-  //   exact / history  the winner had a position-independent right to it, so the
-  //                    loser genuinely has no partner and minting is correct.
-  //                    Nothing to fix in the matcher.
-  //   nearest          both placements were guessing by distance and submission
-  //                    order decided it. Resolving every exact and history claim
-  //                    across the whole batch BEFORE any distance claim would
-  //                    give the instance to whoever actually owns it.
-  //
-  // Diagnostic only, read by the [FindSim] blockedBy= histogram.
-  //
-  // THE FRAME IS PART OF THE VALUE, and leaving it out made the first version of
-  // this probe report nonsense. An instance can be updated this frame WITHOUT
-  // going through findSimilarInstance at all -- the caller skips the whole
-  // search when it already knows the instance (`if (currentInstance == nullptr)`)
-  // -- so m_frameLastUpdated being current does NOT imply the stage below was
-  // written this frame. Without the frame stamp those instances carry whatever
-  // stage last claimed them, however many frames ago, and the histogram counts
-  // ancient Exact and Nearest stamps as if they were this frame's decision.
-  //
-  // With it, a stage older than the current frame reads as None, which is the
-  // honest answer: updated this frame, but not by the matcher.
-  enum class ClaimStage : uint8_t { None = 0, Exact = 1, History = 2, Nearest = 3 };
-  mutable ClaimStage m_claimStage = ClaimStage::None;
-  mutable uint32_t m_claimFrame = kInvalidFrameIndex;
-
   // Particle-emitter spawn-discontinuity guard state, lazily allocated (null for non-emitter instances).
   // Persistent lifecycle state, intentionally not synced in copyInstanceDataFrom.
   mutable std::unique_ptr<EmitterMotionState> m_emitterMotionState;
@@ -757,12 +704,9 @@ public:
   void garbageCollection();
   
   // Takes a scene object entry (blas + drawcall) and generates/finds the instance data internally
-  // NV-DXVK [MatBind identity]: drawCallCache (optional) enables cross-entry
-  // instance relink for engine-class siblings — see findSimilarInstance.
   RtInstance* processSceneObject(
     const CameraManager& cameraManager, const RayPortalManager& rayPortalManager,
-    BlasEntry& blas, const DrawCallState& drawCall, MaterialData& materialData, RtInstance* existingInstance,
-    DrawCallCache* drawCallCache = nullptr);
+    BlasEntry& blas, const DrawCallState& drawCall, MaterialData& materialData, RtInstance* existingInstance);
 
   // NV-DXVK [fanout split]: same as processSceneObject, but for a draw whose
   // transformData carries isFanoutBatch — it resolves ONE RtInstance PER ELEMENT
@@ -779,7 +723,7 @@ public:
   void processSceneObjectFanout(
     const CameraManager& cameraManager, const RayPortalManager& rayPortalManager,
     BlasEntry& blas, const DrawCallState& drawCall, MaterialData& materialData,
-    DrawCallCache* drawCallCache, std::vector<RtInstance*>& out_instances);
+    std::vector<RtInstance*>& out_instances);
 
   // Binds a raytracing material to the specified instance.
   // NV-DXVK [perf]: indexInCache lets the caller skip the resource-cache lookup
@@ -898,7 +842,7 @@ public:
   void processDeferredFanoutPlacements(
     const CameraManager& cameraManager, const RayPortalManager& rayPortalManager,
     BlasEntry& blas, const DrawCallState& drawCall, MaterialData& materialData,
-    DrawCallCache* drawCallCache, const std::vector<uint32_t>& placements,
+    const std::vector<uint32_t>& placements,
     std::vector<RtInstance*>& out_instances);
 
 private:
@@ -945,71 +889,11 @@ private:
     Matrix4 prevObjectToWorld;
     bool hasPrevObjectToWorld = false;
 
-    // NV-DXVK [PrevFarHit] 2026-08-25: THE BATCH THIS PLACEMENT CAME FROM,
-    // for one question and nothing else.
-    //
-    // The far history hits resolve to a point ~6,000 units away in Y at a
-    // BIT-IDENTICAL Z, and both ends look like static ROWS of five props rather
-    // than one object on a path: the near row at x -3201..-3384 and the far row
-    // at x -3307..-3439, repeating to within a unit or two across bursts more
-    // than 900 frames apart. Two readings remain and they want opposite fixes:
-    //
-    //   the far row is PRESENT in this same batch right now
-    //       the history is naming a live sibling, so it is a mispairing and the
-    //       fix is to stop trusting the engine's byte-48 block for this shader.
-    //   nothing in this batch is near the history's position
-    //       the prop really was there and moved, the history is correct, and
-    //       [ReFile] dR1k is legitimate -- which retires this whole lead.
-    //
-    // Position alone cannot separate them, which is why this pointer exists:
-    // only the batch can say whether the object the history names is on screen.
-    // READ ONLY inside the far-hit probe, which fires ~0.03 times per frame, so
-    // the O(batch) scan it enables is never on a hot path. Not owned; the
-    // DrawCallState outlives the placement loop that sets it.
-    const std::vector<Matrix4>* batchTransforms = nullptr;
-
     // See DrawCallTransforms::instancesFadeDistance.
     float fadeDistance = 0.0f;
   };
 
-  // NV-DXVK [fanout prev-transform identity]: how often the engine's history
-  // resolved a placement that its current transform could not. This is the claim
-  // the whole plumb rests on, so it is counted rather than assumed:
-  //   hit ~= (nInst - mtxStable), miss ~= 0  -> the history is bit-exact and the
-  //     movers now resolve on the exact stage instead of the nearest search.
-  //   hit ~= 0 while created/missProp persist -> the history is NOT reproducing
-  //     last frame's key; the plumb is dead weight and should be said to be.
-  // Atomic because findSimilarInstance is reachable from the scene-manager's
-  // draw-processing threads, and a torn counter would misreport the verdict.
-  std::atomic<uint32_t> m_fanoutPrevHitCount { 0 };
-  std::atomic<uint32_t> m_fanoutPrevMissCount { 0 };
-  // AND THE THIRD OUTCOME, WHICH THE TWO ABOVE CANNOT REPORT. Both are
-  // incremented inside the history retry, so a draw that never carried a
-  // previous transform at all increments NEITHER and reads as "the stage was
-  // not needed" rather than "the stage could not run".
-  //
-  // That distinction is the whole diagnosis when a placement mints a fresh
-  // instance: prevNull high means the history is not being plumbed to this draw
-  // and the fix is at the producer; prevMiss high means it IS plumbed and is not
-  // reproducing last frame's key, and the fix is in how the key is composed.
-  // Counted only on an exact miss with no stablePropId, so it shares a
-  // denominator with the other two.
-  std::atomic<uint32_t> m_fanoutPrevNullCount { 0 };
 
-  // NV-DXVK [MatchEligible] 2026-08-25: histories the stage found and REFUSED,
-  // split by which of the two checks refused it. Both fall through to the
-  // nearest search and are also counted in prevMiss, which is what keeps the
-  // "miss= equals prevMiss" invariant intact -- so these two are a breakdown OF
-  // prevMiss, not a fourth bucket beside it.
-  //
-  //   prevRejMat  the instance failed instanceIsEligibleMatch: wrong material,
-  //               already claimed this frame, or a replacement sub-prim. The
-  //               nearest stage has always rejected these; the history stage
-  //               used to accept them.
-  //   prevRejFar  eligible, but the history sat further away than an object can
-  //               travel in a frame.
-  std::atomic<uint32_t> m_fanoutPrevRejMatCount { 0 };
-  std::atomic<uint32_t> m_fanoutPrevRejFarCount { 0 };
 
   ResourceCache* m_pResourceCache;
 
@@ -1028,29 +912,9 @@ public:
   ResidentScene& getResidentScene() { return m_residentScene; }
   const ResidentScene& getResidentScene() const { return m_residentScene; }
 
-  // NV-DXVK [RenderObject] slice 1: the object database, sited beside the
-  // resident scene for the same reason the resident scene is sited here.
-  //
-  // MIRROR ONLY. Nothing reads an id yet. It runs off the same resolution point
-  // as ResidentScene::build and exists to prove one property -- that the same
-  // draw resolves to the same RenderObjectId across frames and camera motion --
-  // before anything downstream is allowed to depend on it. See
-  // rtx_render_object.h, and ARCHITECTURE_OVERHAUL.md slice 1 for why an object
-  // identity that does not move when the object does is the one abstraction
-  // this pipeline is missing.
-  RenderObjectDB& getRenderObjectDB() { return m_renderObjectDB; }
-  const RenderObjectDB& getRenderObjectDB() const { return m_renderObjectDB; }
 
-  // sec 7 slice B. Exposed const-only on purpose: this publishes a
-  // VisibilitySource, and the ONLY route from it to anything that can retire
-  // an object is ExistenceSourcePromotion, which will not hand one back until
-  // the flatness evidence exists. Handing out a mutable reference would be the
-  // first step in routing around that.
-  const RenderableEnum& getRenderableEnum() const { return m_renderableEnum; }
 private:
   ResidentScene m_residentScene;
-  RenderObjectDB m_renderObjectDB;
-  RenderableEnum m_renderableEnum;
 
   std::vector<RtInstance*> m_instances;
 
@@ -1141,10 +1005,8 @@ private:
   // as computed by the exact stage -- or 0 when that stage keyed on stablePropId
   // instead and no matrix hash was taken. Written on every path, hit or miss, so
   // the caller can feed it to SpatialKeyHint regardless of the outcome.
-  RtInstance* findSimilarInstance(BlasEntry& blas, const MaterialData& material, const Matrix4& firstInstanceObjectToWorld, CameraType::Enum cameraType, const RayPortalManager& rayPortalManager, uint64_t stablePropId = 0, DrawCallCache* drawCallCache = nullptr, const Matrix4* prevObjectToWorld = nullptr, XXH64_hash_t* outQueryMatrixHash = nullptr,
-                                  // [PrevFarHit] probe only -- see FanoutSplit::batchTransforms.
-                                    const std::vector<Matrix4>* batchTransforms = nullptr,
-                                    uint64_t residentKey = 0, bool isEngineListed = false);
+  RtInstance* findSimilarInstance(BlasEntry& blas, const MaterialData& material, const Matrix4& firstInstanceObjectToWorld, CameraType::Enum cameraType, const RayPortalManager& rayPortalManager, uint64_t stablePropId = 0, const Matrix4* prevObjectToWorld = nullptr, XXH64_hash_t* outQueryMatrixHash = nullptr,
+                                    bool isEngineListed = false);
 
   // NV-DXVK [perf] 2026-08-07: the per-DRAW inputs an instance update needs.
   //
@@ -1245,7 +1107,7 @@ private:
   RtInstance* processSceneObjectImpl(
     const CameraManager& cameraManager, const RayPortalManager& rayPortalManager,
     BlasEntry& blas, const DrawCallState& drawCall, MaterialData& materialData, RtInstance* existingInstance,
-    DrawCallCache* drawCallCache, const FanoutSplit* split, const DrawScopedState& drawState);
+    const FanoutSplit* split, const DrawScopedState& drawState);
 
   void registerViewModelCandidate(RtInstance& instance);
 

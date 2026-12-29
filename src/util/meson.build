@@ -8,7 +8,7 @@ util_src = files([
   'util_gdi.cpp',
   'util_luid.cpp',
   'util_matrix.cpp',
-  'util_job_graph.cpp',
+  'util_jobs.cpp',
   'util_monitor.cpp',
   'util_window.cpp',
   'util_sentry.cpp',
@@ -64,6 +64,7 @@ util_src = files([
   'util_sentry_database.h',
 
   'util_threadpool.h',
+  'util_jobs.h',
   'util_atomic_queue.h',
   'util_lock_free_single_writer_value.h',
 

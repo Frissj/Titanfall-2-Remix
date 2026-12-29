@@ -48,7 +48,7 @@ namespace dxvk {
     // diagnosis is unchanged; the ngfx capture script sets DXVK_ENABLE_AFTERMATH=0
     // for profiling runs only, so this never has to be rebuilt to flip.
     enableAftermath = config.getOption<bool>("dxvk.enableAftermath", true, "DXVK_ENABLE_AFTERMATH");
-    enableAftermathResourceTracking = config.getOption<bool>("dxvk.enableAftermathResourceTracking", true, "DXVK_ENABLE_AFTERMATH_RESOURCE_TRACKING");
+    enableAftermathResourceTracking = config.getOption<bool>("dxvk.enableAftermathResourceTracking", false, "DXVK_ENABLE_AFTERMATH_RESOURCE_TRACKING");
     // NV-DXVK end
 
     // NV-DXVK start: VK_NV_present_metering opt-out for profiling runs.

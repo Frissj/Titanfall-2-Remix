@@ -810,7 +810,7 @@
     <ClCompile Include="src\d3d11\d3d11_vs_classifier.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\d3d11\tf2_decal_hook.cpp">
+    <ClCompile Include="src\d3d11\tf2_engine_cvars.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\dxbc\dxbc_analysis.cpp">
@@ -1308,13 +1308,7 @@
     <ClCompile Include="src\dxvk\rtx_render\rtx_remix_api.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\dxvk\rtx_render\rtx_render_object.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="src\dxvk\rtx_render\rtx_gpu_scene.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="src\dxvk\rtx_render\rtx_scene_cull.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\dxvk\rtx_render\rtx_resident_scene.cpp">
@@ -2116,9 +2110,6 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\util\util_gdi.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="src\util\util_job_graph.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\util\util_luid.cpp">
@@ -100133,7 +100124,7 @@
     <ClInclude Include="src\d3d11\d3d11_vs_classifier.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\d3d11\tf2_decal_hook.h">
+    <ClInclude Include="src\d3d11\tf2_engine_cvars.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\d3d11\tf2_options.h">
@@ -100556,9 +100547,6 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_crash_probe.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\dxvk\rtx_render\rtx_debug_probes.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="src\dxvk\rtx_render\rtx_debug_view.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -100667,9 +100655,6 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_matrix_helpers.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\dxvk\rtx_render\rtx_mesh_trace.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="src\dxvk\rtx_render\rtx_mipmap.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -100760,16 +100745,7 @@
     <ClInclude Include="src\dxvk\rtx_render\rtx_remix_pnext.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\dxvk\rtx_render\rtx_render_object.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="src\dxvk\rtx_render\rtx_gpu_scene.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="src\dxvk\rtx_render\rtx_scene_cull.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="src\dxvk\shaders\rtx\pass\instance_culling\scene_cull_binding_indices.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\dxvk\rtx_render\rtx_replacement_material_texture_type.h">
@@ -197937,9 +197913,6 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\util\util_hash_set_layer.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="src\util\util_job_graph.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\util\util_keybind.h">

@@ -352,34 +352,6 @@ struct RtSurface {
     writeGPUHelper(data, offset, composedTextureTransform.data[1].y);
     writeGPUHelper(data, offset, composedTextureTransform.data[2].y);
     writeGPUHelper(data, offset, composedTextureTransform.data[3].y);
-    // NV-DXVK: final GPU-write checkpoint. If this never fires for a
-    // non-identity matrix, the surface data write path is bypassing our
-    // textureTransform somehow.
-    {
-      static uint32_t sGpuWr = 0;
-      if (sGpuWr < 20) {
-        const bool nonIdent =
-          composedTextureTransform.data[0].x != 1.0f
-          || composedTextureTransform.data[1].x != 0.0f
-          || composedTextureTransform.data[0].y != 0.0f
-          || composedTextureTransform.data[1].y != 1.0f
-          || composedTextureTransform.data[3].x != 0.0f
-          || composedTextureTransform.data[3].y != 0.0f;
-        if (nonIdent) {
-          ++sGpuWr;
-          Logger::info(str::format(
-            "[SurfaceGPU.UVx] wrote non-identity xform to GPU "
-            "data11=(", composedTextureTransform.data[0].x, ",",
-                        composedTextureTransform.data[1].x, ",",
-                        composedTextureTransform.data[2].x, ",",
-                        composedTextureTransform.data[3].x, ") "
-            "data12=(", composedTextureTransform.data[0].y, ",",
-                        composedTextureTransform.data[1].y, ",",
-                        composedTextureTransform.data[2].y, ",",
-                        composedTextureTransform.data[3].y, ")"));
-        }
-      }
-    }
 
     std::uint32_t textureSpritesheetData = 0;
 

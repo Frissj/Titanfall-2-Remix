@@ -2,6 +2,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 #include "d3d11_context.h"
 #include "d3d11_device.h"
@@ -13,105 +14,6 @@
 #include "../dxbc/dxbc_util.h"
 
 namespace dxvk {
-  // NV-DXVK TF2 vanish-zone: outer-entry-point draw counters. These bump on
-  // every D3D11 draw call REGARDLESS of immediate vs deferred context, and
-  // independently of D3D11Rtx::OnDraw* (which only fires for the four
-  // non-indirect paths). Used by D3D11Rtx::EndFrame to detect draws that
-  // bypass the rtx capture (DrawAuto / *Indirect) so we can tell whether the
-  // engine drops draws upstream or routes them through an unhooked path.
-  std::atomic<uint32_t> g_d3d11DrawAny           { 0 }; // every entry point
-  std::atomic<uint32_t> g_d3d11DrawAuto          { 0 };
-  std::atomic<uint32_t> g_d3d11DrawIdxIndirect   { 0 };
-  std::atomic<uint32_t> g_d3d11DrawInstIndirect  { 0 };
-
-  // NV-DXVK [Perf.DrawEntry]: split of the draw ENTRY scope. Defined in
-  // d3d11_rtx.cpp next to SubmitDraw, where the emit lives; see the block there
-  // for why this exists. Short version: the scope [Perf.Entry] measures covers
-  // LockContext() + OnDraw*(), and NEITHER was ever timed. [Perf.SdStall] starts
-  // inside SubmitDraw, so it is structurally blind to the lock — its stall%
-  // cannot be used to acquit lock contention, which is how it was read before.
-  extern std::atomic<int64_t>  g_perfDeLockNs;
-  extern std::atomic<int64_t>  g_perfDeLockMaxNs;
-  extern std::atomic<int64_t>  g_perfDeOnDrawNs;
-  extern std::atomic<int64_t>  g_perfDeOnDrawMaxNs;
-  extern std::atomic<uint32_t> g_perfDeCount;
-  extern bool                  g_perfDeEnabled;
-
-  // Accumulate one draw's entry split. t0 = before LockContext, t1 = after it,
-  // t2 = after OnDraw*. NANOSECONDS deliberately: a lock acquisition is normally
-  // sub-microsecond, and truncating each to 0 us would silently discard tens of
-  // ms per window across ~40k draws — which is exactly the magnitude in question.
-  static inline void PerfDeAccum(std::chrono::steady_clock::time_point t0,
-                                 std::chrono::steady_clock::time_point t1,
-                                 std::chrono::steady_clock::time_point t2) {
-    const int64_t lockNs = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-    const int64_t drawNs = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-    g_perfDeLockNs.fetch_add(lockNs, std::memory_order_relaxed);
-    g_perfDeOnDrawNs.fetch_add(drawNs, std::memory_order_relaxed);
-    g_perfDeCount.fetch_add(1u, std::memory_order_relaxed);
-    int64_t prev = g_perfDeLockMaxNs.load(std::memory_order_relaxed);
-    while (lockNs > prev && !g_perfDeLockMaxNs.compare_exchange_weak(prev, lockNs, std::memory_order_relaxed)) { }
-    prev = g_perfDeOnDrawMaxNs.load(std::memory_order_relaxed);
-    while (drawNs > prev && !g_perfDeOnDrawMaxNs.compare_exchange_weak(prev, drawNs, std::memory_order_relaxed)) { }
-  }
-
-  // NV-DXVK [DrawEntry] SESSION-P: the TRUE earliest DXVK point a studio draw
-  // reaches us — DrawIndexed / DrawIndexedInstanced entry, ABOVE m_rtx.OnDrawIndexed
-  // (and therefore above [BigDraw], which sits downstream inside SubmitDraw).
-  //
-  // SESSION-O's "matsys deferred command queue (qword_1814F7220)" is DISPROVEN by
-  // live RTTI: qword_1814F7220 is a CMaterialGlue (a material), and the object that
-  // actually issues the studio draws (qword_1814E8DD8) is dxvk::D3D11ImmediateContext
-  // — matsys calls THESE functions (vtable +0x60 DrawIndexed / +0xA0
-  // DrawIndexedInstanced) DIRECTLY and IMMEDIATELY. There is no matsys queue. So this
-  // probe forks the bug cleanly for the hull (~80988 idx):
-  //   hull-sized draw ABSENT here on vanish  -> matsys sub_18001D780 GATES the draw out
-  //                                             before calling us (engine-side, NOT a queue).
-  //   PRESENT here but ABSENT at [BigDraw]   -> dropped inside DXVK OnDrawIndexed/SubmitDraw
-  //                                             (our code, downstream).
-  //   PRESENT at both, no instance           -> Remix BLAS/instance side (re-open SESSION-E).
-  // g_curStudioMaterialSlot is the live studio material the studiorender stub holds across
-  // the synchronous draw (non-zero => this draw IS a studio draw; we read its tag state).
-  extern volatile uint64_t* g_curStudioMaterialSlot;
-  static void DrawEntryProbe(uint32_t indexCount, bool instanced, DxvkDevice* device) {
-    // Gate tightly to the hull-sized range so only the ridden hull's ext01 draw qualifies
-    // (veh_air_widow_ext01 = 80988 indices); keeps output to <=2 lines / 8 frames.
-    if (indexCount < 80000u || indexCount > 82000u)
-      return;
-    const bool     slotSet = (g_curStudioMaterialSlot != nullptr && *g_curStudioMaterialSlot != 0);
-    const uint32_t frameId = (device != nullptr) ? device->getCurrentFrameId() : 0u;
-    const uint32_t fb      = frameId >> 3;
-    // Lock-free dedup: one line per (slotSet, 8-frame bucket).
-    static std::atomic<uint32_t> s_lastTagged   { 0xFFFFFFFFu };
-    static std::atomic<uint32_t> s_lastUntagged { 0xFFFFFFFFu };
-    std::atomic<uint32_t>& last = slotSet ? s_lastTagged : s_lastUntagged;
-    if (last.exchange(fb) == fb)
-      return;
-    Logger::warn(str::format(
-      "[DrawEntry] f=", frameId, " count=", indexCount,
-      " instanced=", (instanced ? 1 : 0),
-      " slotSet=", (slotSet ? 1 : 0)));
-  }
-
-  // NV-DXVK [ZeroInst]: matsys sub_18001D780 (materialsystem_dx11+0x1D780, the
-  // studio-model batch renderer) chooses between ONE DrawIndexedInstanced for a
-  // whole run of elements and one DrawIndexed per element based on a SHADER flag
-  // (0x8000000). The instance count it passes is
-  //     InstanceCount = instancingPrepared & runLength
-  // where instancingPrepared is -1 only when the caller allowed instancing AND at
-  // least one run holds >1 element AND the matsys config dword at +92 is set;
-  // otherwise it is literally 0. Nothing ties that value to the shader flag, so a
-  // shader that asks for instancing on a frame where its mesh happens to be ALONE
-  // in its batch is issued with InstanceCount = 0 -- a real, valid D3D11 call that
-  // rasterizes nothing. That is an on/off keyed to how many meshes share a batch
-  // on a given frame, which is the shape of a mesh that blinks.
-  //
-  // Costs one predictable branch per instanced draw, and only ever logs when the
-  // condition actually fires, so it needs no gameplay gate: a healthy frame emits
-  // nothing at all. Deliberately raw and unaggregated -- a single mesh blinking
-  // out never moves a frame-total enough to trip the deficit gate below.
-  std::atomic<uint32_t> g_d3d11DrawIdxInstZero { 0 };
-
   // NV-DXVK [MatBatch]: PER-THREAD draw counter. The matsys batch wrapper in
   // d3d11_rtx.cpp samples this around its call to the original batch function to
   // learn exactly how many draws that batch actually produced. It must be
@@ -121,25 +23,6 @@ namespace dxvk {
   // batch whose elements produce NO draw because the input-layout gate swallowed
   // them).
   thread_local uint32_t t_d3d11DrawTls = 0;
-
-  static void ZeroInstProbe(uint32_t indexCount, uint32_t startIndex,
-                            uint32_t startInstance, DxvkDevice* device) {
-    g_d3d11DrawIdxInstZero.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t frameId = (device != nullptr) ? device->getCurrentFrameId() : 0u;
-    // First few per frame, with the values exactly as matsys passed them, so the
-    // mesh can be identified by index count rather than guessed at.
-    static std::atomic<uint32_t> s_frame { 0xFFFFFFFFu };
-    static std::atomic<uint32_t> s_lines { 0 };
-    if (s_frame.exchange(frameId) != frameId)
-      s_lines.store(0, std::memory_order_relaxed);
-    if (s_lines.fetch_add(1, std::memory_order_relaxed) >= 4u)
-      return;
-    const bool slotSet = (g_curStudioMaterialSlot != nullptr && *g_curStudioMaterialSlot != 0);
-    Logger::warn(str::format(
-      "[ZeroInst] f=", frameId, " idxCount=", indexCount,
-      " startIdx=", startIndex, " startInst=", startInstance,
-      " studio=", (slotSet ? 1 : 0)));
-  }
 
   // NV-DXVK TF2 vanish-zone: per-call counters declared in d3d11_vanish_diag.h.
   namespace vanish_diag {
@@ -1364,8 +1247,6 @@ namespace dxvk {
   
   
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawAuto() {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
-    g_d3d11DrawAuto.fetch_add(1, std::memory_order_relaxed);
     vanish_diag::ScopedCall vdScope_DrawAuto(vanish_diag::DrawAuto);
     D3D11DeviceLock lock = LockContext();
 
@@ -1380,140 +1261,75 @@ namespace dxvk {
     if (!ctrBuf.defined())
       return;
 
+    FlushDrawState();
     EmitCs([=] (DxvkContext* ctx) {
       ctx->drawIndirectXfb(ctrBuf,
         vtxBuf.buffer()->getXfbVertexStride(),
         vtxBuf.offset());
     });
   }
-  
-  
+
+
+  // The game's four kinds of draw. D3D11Rtx looks at each; only what makes the picture itself (the HUD, menus and the
+  // game's own post-processing) is recorded for the GPU.
   void STDMETHODCALLTYPE D3D11DeviceContext::Draw(
           UINT            VertexCount,
           UINT            StartVertexLocation) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
     vanish_diag::ScopedCall vdScope_Draw(vanish_diag::Draw);
-    // NV-DXVK [Perf.EntryCensus]: vertices, so a rising draw cost can be told
-    // apart from a rising draw COUNT without a second capture.
-    vanish_diag::addUnits(vanish_diag::Draw, VertexCount);
-
-    // NV-DXVK [Perf.DrawEntry]: see the helper near the top of this file.
-    const bool deOn  = g_perfDeEnabled;
-    const auto deT0  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
     D3D11DeviceLock lock = LockContext();
-    const auto deT1  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 
-    // NV-DXVK: If the draw was captured for RT, skip D3D11 rasterization.
-    // Filtered draws (UI, depth-only, etc.) still rasterize so menus work.
-    const bool deCap = m_rtx.OnDraw(VertexCount, StartVertexLocation);
-    if (deOn) PerfDeAccum(deT0, deT1, std::chrono::steady_clock::now());
+    if (m_rtx.OnDraw(VertexCount, StartVertexLocation))
+      return;
 
-    // NV-DXVK [XfDefer] 2026-08-19c -- THE VERDICT MAY BE PENDING.
-    //
-    // EmitCs RECORDS this command; the dxvk-cs thread executes it later, and
-    // permanently behind the frame thread. So the capture decision does not
-    // have to be final HERE -- only before the CS thread reaches the command.
-    // That is what lets Remix's per-draw work leave the frame thread at all;
-    // without it the UI/HUD filter's answer is needed synchronously and
-    // nothing downstream of ExtractTransforms can be deferred.
-    //
-    // When a cell is pending, emit unconditionally and let the command consult
-    // it at execution time. Skipping there is equivalent to never emitting:
-    // DxvkContext binds its state INSIDE the draw call, so an un-taken command
-    // changes nothing. Contract on D3D11Rtx::DrawVerdict.
-    //
-    // `pend` is empty on every draw until a dispatcher exists, so today this is
-    // the `if (!deCap)` branch it replaces, with one null compare added.
-    D3D11Rtx::PendingVerdict pend = m_rtx.TakePendingDrawVerdict();
-    if (pend || !deCap) {
-      EmitCs([=] (DxvkContext* ctx) {
-        if (pend && !pend.waitRunNative())
-          return;
-        ctx->draw(
-          VertexCount, 1,
-          StartVertexLocation, 0);
-      });
-    }
+    FlushDrawState();
+    EmitCs([=] (DxvkContext* ctx) {
+      ctx->draw(
+        VertexCount, 1,
+        StartVertexLocation, 0);
+    });
   }
-  
-  
+
+
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawIndexed(
           UINT            IndexCount,
           UINT            StartIndexLocation,
           INT             BaseVertexLocation) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
-    // NV-DXVK [Perf.Gap]/[Perf.Entry]: the draw entry points were the one class
-    // of D3D11 call never timed, which is why [Perf.Gap] reported ~83 ms/frame
-    // as "afterQueryEnd" over just 6 gaps - the game ends a query, then issues
-    // its draw batch, and none of that batch was inside a timed scope. A CPU
-    // sampling capture independently put the frame thread 80% in the kernel
-    // with d3d11.dll as the calling module, which is only consistent with the
-    // time being INSIDE our draw path rather than in the engine.
-    //
-    // This scope covers LockContext() as well as the injection hook, so a large
-    // DrawIndexed here means either device-lock contention or OnDrawIndexed
-    // itself; those are separated by comparing against totalInjectUs.
-    ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     vanish_diag::ScopedCall vdScope_DrawIndexed(vanish_diag::DrawIndexed);
-    vanish_diag::addUnits(vanish_diag::DrawIndexed, IndexCount);   // [Perf.EntryCensus]
-    DrawEntryProbe(IndexCount, false, m_device.ptr());
-
-    // NV-DXVK [Perf.DrawEntry]: time the lock and the hook separately.
-    const bool deOn  = g_perfDeEnabled;
-    const auto deT0  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+    ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     D3D11DeviceLock lock = LockContext();
-    const auto deT1  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-    const bool deCap = m_rtx.OnDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
-    if (deOn) PerfDeAccum(deT0, deT1, std::chrono::steady_clock::now());
 
-    // [XfDefer] step 4c -- see the contract on the same block in Draw() above.
-    D3D11Rtx::PendingVerdict pend = m_rtx.TakePendingDrawVerdict();
-    if (pend || !deCap) {
-      EmitCs([=] (DxvkContext* ctx) {
-        if (pend && !pend.waitRunNative())
-          return;
-        ctx->drawIndexed(
-          IndexCount, 1,
-          StartIndexLocation,
-          BaseVertexLocation, 0);
-      });
-    }
+    if (m_rtx.OnDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+
+    FlushDrawState();
+    EmitCs([=] (DxvkContext* ctx) {
+      ctx->drawIndexed(
+        IndexCount, 1,
+        StartIndexLocation,
+        BaseVertexLocation, 0);
+    });
   }
-  
-  
+
+
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawInstanced(
           UINT            VertexCountPerInstance,
           UINT            InstanceCount,
           UINT            StartVertexLocation,
           UINT            StartInstanceLocation) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
     vanish_diag::ScopedCall vdScope_DrawInstanced(vanish_diag::DrawInstanced);
-    // [Perf.EntryCensus]: vertices ACTUALLY drawn, i.e. per-instance x instances
-    // - the fanout is the whole reason the instanced paths are expensive here.
-    vanish_diag::addUnits(vanish_diag::DrawInstanced,
-      uint64_t(VertexCountPerInstance) * uint64_t(InstanceCount));
-
-    // NV-DXVK [Perf.DrawEntry]: see the helper near the top of this file.
-    const bool deOn  = g_perfDeEnabled;
-    const auto deT0  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
     D3D11DeviceLock lock = LockContext();
-    const auto deT1  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-    const bool deCap = m_rtx.OnDrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-    if (deOn) PerfDeAccum(deT0, deT1, std::chrono::steady_clock::now());
 
-    // [XfDefer] step 4c -- see the contract on the same block in Draw() above.
-    D3D11Rtx::PendingVerdict pend = m_rtx.TakePendingDrawVerdict();
-    if (pend || !deCap) {
-      EmitCs([=] (DxvkContext* ctx) {
-        if (pend && !pend.waitRunNative())
-          return;
-        ctx->draw(
-          VertexCountPerInstance,
-          InstanceCount,
-          StartVertexLocation,
-          StartInstanceLocation);
-      });
-    }
+    if (m_rtx.OnDrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation))
+      return;
+
+    FlushDrawState();
+    EmitCs([=] (DxvkContext* ctx) {
+      ctx->draw(
+        VertexCountPerInstance,
+        InstanceCount,
+        StartVertexLocation,
+        StartInstanceLocation);
+    });
   }
 
 
@@ -1523,58 +1339,37 @@ namespace dxvk {
           UINT            StartIndexLocation,
           INT             BaseVertexLocation,
           UINT            StartInstanceLocation) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
-    ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     vanish_diag::ScopedCall vdScope_DrawIdxInst(vanish_diag::DrawIdxInst);
-    vanish_diag::addUnits(vanish_diag::DrawIdxInst,                // [Perf.EntryCensus]
-      uint64_t(IndexCountPerInstance) * uint64_t(InstanceCount));
-    DrawEntryProbe(IndexCountPerInstance, true, m_device.ptr());
-    // NV-DXVK [ZeroInst]: see the block near the top of this file. A draw with no
-    // instances renders nothing, so catch it here at the entry point -- above
-    // OnDrawIndexedInstanced, which may legitimately decline to capture it.
-    if (InstanceCount == 0u)
-      ZeroInstProbe(IndexCountPerInstance, StartIndexLocation, StartInstanceLocation, m_device.ptr());
-
-    // NV-DXVK [Perf.DrawEntry]: this is the expensive one — 27.6 ms / 164 calls
-    // = 168 us per call in the post-DLSS CPU-bound regime. deOnDraw here also
-    // contains SubmitInstancedDraw's fanout build, which is the span
-    // d3d11_rtx.cpp:6252 flagged as ~50 ms for a ~154-instance draw.
-    const bool deOn  = g_perfDeEnabled;
-    const auto deT0  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+    ++t_d3d11DrawTls;   // NV-DXVK [MatBatch]
     D3D11DeviceLock lock = LockContext();
-    const auto deT1  = deOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-    const bool deCap = m_rtx.OnDrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
-    if (deOn) PerfDeAccum(deT0, deT1, std::chrono::steady_clock::now());
 
-    // [XfDefer] step 4c -- see the contract on the same block in Draw() above.
-    D3D11Rtx::PendingVerdict pend = m_rtx.TakePendingDrawVerdict();
-    if (pend || !deCap) {
-      EmitCs([=] (DxvkContext* ctx) {
-        if (pend && !pend.waitRunNative())
-          return;
-        ctx->drawIndexed(
-          IndexCountPerInstance,
-          InstanceCount,
-          StartIndexLocation,
-          BaseVertexLocation,
-          StartInstanceLocation);
-      });
-    }
+    if (m_rtx.OnDrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
+      return;
+
+    FlushDrawState();
+    EmitCs([=] (DxvkContext* ctx) {
+      ctx->drawIndexed(
+        IndexCountPerInstance,
+        InstanceCount,
+        StartIndexLocation,
+        BaseVertexLocation,
+        StartInstanceLocation);
+    });
   }
-  
-  
+
+
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawIndexedInstancedIndirect(
           ID3D11Buffer*   pBufferForArgs,
           UINT            AlignedByteOffsetForArgs) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
-    g_d3d11DrawIdxIndirect.fetch_add(1, std::memory_order_relaxed);
     vanish_diag::ScopedCall vdScope_DrawIdxIndirect(vanish_diag::DrawIdxIndirect);
     D3D11DeviceLock lock = LockContext();
     SetDrawBuffers(pBufferForArgs, nullptr);
 
     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndexedIndirectCommand)))
       return;
-    
+
+    FlushDrawState();
+
     // If possible, batch up multiple indirect draw calls of
     // the same type into one single multiDrawIndirect call
     auto cmdData = static_cast<D3D11CmdDrawIndirectData*>(m_cmdData);
@@ -1603,14 +1398,14 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11DeviceContext::DrawInstancedIndirect(
           ID3D11Buffer*   pBufferForArgs,
           UINT            AlignedByteOffsetForArgs) {
-    g_d3d11DrawAny.fetch_add(1, std::memory_order_relaxed);
-    g_d3d11DrawInstIndirect.fetch_add(1, std::memory_order_relaxed);
     vanish_diag::ScopedCall vdScope_DrawIndirect(vanish_diag::DrawIndirect);
     D3D11DeviceLock lock = LockContext();
     SetDrawBuffers(pBufferForArgs, nullptr);
 
     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndirectCommand)))
       return;
+
+    FlushDrawState();
 
     // If possible, batch up multiple indirect draw calls of
     // the same type into one single multiDrawIndirect call
@@ -1644,48 +1439,7 @@ namespace dxvk {
     vanish_diag::ScopedCall vdScope_Dispatch(vanish_diag::Dispatch);
     D3D11DeviceLock lock = LockContext();
 
-    // NV-DXVK [Dispatch.diag]: log compute dispatches with UAV buffer
-    // sizes so we can see if any dispatch writes to bone-matrix-sized
-    // (393216) buffers. If none do, bone data is NOT authored by
-    // compute — some other CPU/GPU path writes the upper halves (or
-    // they really are zero).
-    {
-      static uint32_t sDispatchLog = 0;
-      if (sDispatchLog < 40) {
-        std::string uavLine;
-        bool any393k = false;
-        for (uint32_t slot = 0; slot < D3D11_1_UAV_SLOT_COUNT; ++slot) {
-          auto* uav = m_state.cs.unorderedAccessViews[slot].ptr();
-          if (uav == nullptr) continue;
-          Com<ID3D11Resource> res;
-          uav->GetResource(&res);
-          D3D11_RESOURCE_DIMENSION dim;
-          res->GetType(&dim);
-          if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
-            auto* b = static_cast<D3D11Buffer*>(res.ptr());
-            uint32_t sz = b->Desc()->ByteWidth;
-            uavLine += str::format(" u", slot, "=", sz);
-            if (sz == 393216) any393k = true;
-          }
-        }
-        // Only log if SOMETHING is bound OR this is a t30-sized target.
-        if (!uavLine.empty() && (any393k || sDispatchLog < 10)) {
-          ++sDispatchLog;
-          std::string csHash = "null";
-          auto cs = m_state.cs.shader;
-          if (cs != nullptr && cs->GetCommonShader() != nullptr) {
-            auto& s = cs->GetCommonShader()->GetShader();
-            if (s != nullptr) csHash = s->getShaderKeyStr().substr(0, 19);
-          }
-          Logger::info(str::format(
-            "[Dispatch.diag] cs=", csHash,
-            " groups=(", ThreadGroupCountX, ",", ThreadGroupCountY, ",", ThreadGroupCountZ, ")",
-            " UAVs:", uavLine,
-            any393k ? " HIT_393K" : ""));
-        }
-      }
-    }
-
+    FlushDispatchState();
     EmitCs([=] (DxvkContext* ctx) {
       ctx->dispatch(
         ThreadGroupCountX,
@@ -1704,6 +1458,7 @@ namespace dxvk {
     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDispatchIndirectCommand)))
       return;
 
+    FlushDispatchState();
     EmitCs([cOffset = AlignedByteOffsetForArgs]
     (DxvkContext* ctx) {
       ctx->dispatchIndirect(cOffset);
@@ -1769,7 +1524,7 @@ namespace dxvk {
         m_state.ia.vertexBuffers[StartSlot + i].offset = pOffsets[i];
         m_state.ia.vertexBuffers[StartSlot + i].stride = pStrides[i];
 
-        BindVertexBuffer(StartSlot + i, newBuffer, pOffsets[i], pStrides[i]);
+        BindVertexBuffer(StartSlot + i);
       }
     }
   }
@@ -1795,7 +1550,7 @@ namespace dxvk {
       m_state.ia.indexBuffer.offset = Offset;
       m_state.ia.indexBuffer.format = Format;
 
-      BindIndexBuffer(newBuffer, Offset, Format);
+      BindIndexBuffer();
     }
   }
   
@@ -1878,7 +1633,7 @@ namespace dxvk {
     if (m_state.vs.shader != shader) {
       m_state.vs.shader = shader;
 
-      BindShader<DxbcProgramType::VertexShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::VertexShader);
     }
   }
   
@@ -2026,7 +1781,7 @@ namespace dxvk {
     if (m_state.hs.shader != shader) {
       m_state.hs.shader = shader;
 
-      BindShader<DxbcProgramType::HullShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::HullShader);
     }
   }
   
@@ -2168,7 +1923,7 @@ namespace dxvk {
     if (m_state.ds.shader != shader) {
       m_state.ds.shader = shader;
 
-      BindShader<DxbcProgramType::DomainShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::DomainShader);
     }
   }
   
@@ -2310,7 +2065,7 @@ namespace dxvk {
     if (m_state.gs.shader != shader) {
       m_state.gs.shader = shader;
 
-      BindShader<DxbcProgramType::GeometryShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::GeometryShader);
     }
   }
   
@@ -2453,7 +2208,7 @@ namespace dxvk {
     if (m_state.ps.shader != shader) {
       m_state.ps.shader = shader;
 
-      BindShader<DxbcProgramType::PixelShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::PixelShader);
     }
   }
   
@@ -2601,7 +2356,7 @@ namespace dxvk {
     if (m_state.cs.shader != shader) {
       m_state.cs.shader = shader;
 
-      BindShader<DxbcProgramType::ComputeShader>(GetCommonShader(shader));
+      BindShader(DxbcProgramType::ComputeShader);
     }
   }
   
@@ -3382,7 +3137,78 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyInputLayout() {
+  // The bits set in a mask, which is empty afterwards.
+  template<typename F>
+  static void ConsumeBits(uint32_t& mask, F&& f) {
+    for (uint32_t bits = std::exchange(mask, 0u); bits != 0u; bits &= bits - 1u)
+      f(bit::tzcnt(bits));
+  }
+
+
+  template<DxbcProgramType ShaderStage, typename T>
+  void D3D11DeviceContext::FlushStage(
+    const T&                          State) {
+    DirtyStage& dirty = m_dirtyStages[uint32_t(ShaderStage)];
+
+    if (std::exchange(dirty.shader, 0u))
+      EmitShader<ShaderStage>(GetCommonShader(State.shader.ptr()));
+
+    ConsumeBits(dirty.constantBuffers, [&] (uint32_t i) {
+      const D3D11ConstantBufferBinding& cb = State.constantBuffers[i];
+      EmitConstantBuffer(computeConstantBufferBinding(ShaderStage, i), cb.buffer.ptr(), cb.constantOffset, cb.constantBound);
+    });
+
+    ConsumeBits(dirty.samplers, [&] (uint32_t i) {
+      EmitSampler(computeSamplerBinding(ShaderStage, i), State.samplers[i]);
+    });
+
+    for (uint32_t w = 0; w < dirty.resources.size(); w++) {
+      ConsumeBits(dirty.resources[w], [&] (uint32_t i) {
+        EmitShaderResource(computeSrvBinding(ShaderStage, 32u * w + i), State.shaderResources.views[32u * w + i].ptr());
+      });
+    }
+  }
+
+
+  void D3D11DeviceContext::FlushDrawState() {
+    if (const uint32_t dirty = std::exchange(m_dirtyState, 0u)) {
+      if (dirty & DirtyFramebuffer)       EmitFramebuffer();
+      if (dirty & DirtyInputLayout)       EmitInputLayout();
+      if (dirty & DirtyPrimitiveTopology) EmitPrimitiveTopology();
+      if (dirty & DirtyBlendState)        EmitBlendState();
+      if (dirty & DirtyBlendFactor)       EmitBlendFactor();
+      if (dirty & DirtyDepthStencilState) EmitDepthStencilState();
+      if (dirty & DirtyStencilRef)        EmitStencilRef();
+      if (dirty & DirtyRasterizerState)   EmitRasterizerState();
+      if (dirty & DirtyViewportState)     EmitViewportState();
+
+      if (dirty & DirtyIndexBuffer) {
+        EmitIndexBuffer(
+          m_state.ia.indexBuffer.buffer.ptr(),
+          m_state.ia.indexBuffer.offset,
+          m_state.ia.indexBuffer.format);
+      }
+    }
+
+    ConsumeBits(m_dirtyVertexBuffers, [&] (uint32_t i) {
+      const auto& vb = m_state.ia.vertexBuffers[i];
+      EmitVertexBuffer(i, vb.buffer.ptr(), vb.offset, vb.stride);
+    });
+
+    FlushStage<DxbcProgramType::VertexShader>  (m_state.vs);
+    FlushStage<DxbcProgramType::HullShader>    (m_state.hs);
+    FlushStage<DxbcProgramType::DomainShader>  (m_state.ds);
+    FlushStage<DxbcProgramType::GeometryShader>(m_state.gs);
+    FlushStage<DxbcProgramType::PixelShader>   (m_state.ps);
+  }
+
+
+  void D3D11DeviceContext::FlushDispatchState() {
+    FlushStage<DxbcProgramType::ComputeShader>(m_state.cs);
+  }
+
+
+  void D3D11DeviceContext::EmitInputLayout() {
     auto inputLayout = m_state.ia.inputLayout.prvRef();
 
     if (likely(inputLayout != nullptr)) {
@@ -3399,7 +3225,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyPrimitiveTopology() {
+  void D3D11DeviceContext::EmitPrimitiveTopology() {
     D3D11_PRIMITIVE_TOPOLOGY topology = m_state.ia.primitiveTopology;
     DxvkInputAssemblyState iaState = { };
 
@@ -3432,7 +3258,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyBlendState() {
+  void D3D11DeviceContext::EmitBlendState() {
     if (m_state.om.cbState != nullptr) {
       EmitCs([
         cBlendState = m_state.om.cbState,
@@ -3459,7 +3285,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyBlendFactor() {
+  void D3D11DeviceContext::EmitBlendFactor() {
     EmitCs([
       cBlendConstants = DxvkBlendConstants {
         m_state.om.blendFactor[0], m_state.om.blendFactor[1],
@@ -3470,7 +3296,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyDepthStencilState() {
+  void D3D11DeviceContext::EmitDepthStencilState() {
     if (m_state.om.dsState != nullptr) {
       EmitCs([
         cDepthStencilState = m_state.om.dsState
@@ -3488,7 +3314,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyStencilRef() {
+  void D3D11DeviceContext::EmitStencilRef() {
     EmitCs([
       cStencilRef = m_state.om.stencilRef
     ] (DxvkContext* ctx) {
@@ -3497,7 +3323,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyRasterizerState() {
+  void D3D11DeviceContext::EmitRasterizerState() {
     if (m_state.rs.state != nullptr) {
       EmitCs([
         cRasterizerState = m_state.rs.state
@@ -3515,7 +3341,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::ApplyViewportState() {
+  void D3D11DeviceContext::EmitViewportState() {
     std::array<VkViewport, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports;
     std::array<VkRect2D,   D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors;
 
@@ -3608,7 +3434,7 @@ namespace dxvk {
 
   
   template<DxbcProgramType ShaderStage>
-  void D3D11DeviceContext::BindShader(
+  void D3D11DeviceContext::EmitShader(
     const D3D11CommonShader*    pShaderModule) {
     // Bind the shader and the ICB at once
     EmitCs([
@@ -3631,7 +3457,7 @@ namespace dxvk {
   }
 
 
-  void D3D11DeviceContext::BindFramebuffer() {
+  void D3D11DeviceContext::EmitFramebuffer() {
     DxvkRenderTargets attachments;
     
     // D3D11 doesn't have the concept of a framebuffer object,
@@ -3672,7 +3498,7 @@ namespace dxvk {
   }
 
 
-  void D3D11DeviceContext::BindVertexBuffer(
+  void D3D11DeviceContext::EmitVertexBuffer(
           UINT                              Slot,
           D3D11Buffer*                      pBuffer,
           UINT                              Offset,
@@ -3687,7 +3513,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::BindIndexBuffer(
+  void D3D11DeviceContext::EmitIndexBuffer(
           D3D11Buffer*                      pBuffer,
           UINT                              Offset,
           DXGI_FORMAT                       Format) {
@@ -3735,7 +3561,7 @@ namespace dxvk {
   }
 
 
-  void D3D11DeviceContext::BindConstantBuffer(
+  void D3D11DeviceContext::EmitConstantBuffer(
           UINT                              Slot,
           D3D11Buffer*                      pBuffer,
           UINT                              Offset,
@@ -3748,19 +3574,6 @@ namespace dxvk {
     UINT alignedOffset = Offset & ~(kAlignFloat4 - 1);
     UINT alignedLength = Length + (Offset - alignedOffset);
 
-    // NV-DXVK: historical diagnostic — fires on every BindConstantBuffer
-    // for slots 1-6 (i.e. almost every draw in any D3D11 game). This was
-    // a one-time debug aid to confirm which code path constant buffers
-    // took; it's been left on as Logger::err which bypasses the normal
-    // throttling and stalls the loading screen with tens of thousands of
-    // stderr writes. Silenced.  Re-enable via the once-per-process guard
-    // below if needed for future debugging.
-    if (false /* was: Slot >= 1 && Slot <= 6 */) {
-      Logger::err(str::format("[CB-PATH] D3D11 BindConstantBuffer slot=", Slot,
-        " rawOff=", Offset, " alnOff=", alignedOffset,
-        " byteOff=", 16u * alignedOffset));
-    }
-
     EmitCs([
       cSlotId      = Slot,
       cBufferSlice = alignedLength ? pBuffer->GetBufferSlice(16 * alignedOffset, 16 * alignedLength) : DxvkBufferSlice()
@@ -3770,7 +3583,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::BindSampler(
+  void D3D11DeviceContext::EmitSampler(
           UINT                              Slot,
           D3D11SamplerState*                pSampler) {
     EmitCs([
@@ -3782,7 +3595,7 @@ namespace dxvk {
   }
   
   
-  void D3D11DeviceContext::BindShaderResource(
+  void D3D11DeviceContext::EmitShaderResource(
           UINT                              Slot,
           D3D11ShaderResourceView*          pResource) {
     EmitCs([
@@ -4357,8 +4170,6 @@ namespace dxvk {
           UINT                              StartSlot,
           UINT                              NumBuffers,
           ID3D11Buffer* const*              ppConstantBuffers) {
-    uint32_t slotId = computeConstantBufferBinding(ShaderStage, StartSlot);
-    
     for (uint32_t i = 0; i < NumBuffers; i++) {
       auto newBuffer = static_cast<D3D11Buffer*>(ppConstantBuffers[i]);
       
@@ -4374,7 +4185,7 @@ namespace dxvk {
         Bindings[StartSlot + i].constantCount  = constantCount;
         Bindings[StartSlot + i].constantBound  = constantCount;
         
-        BindConstantBuffer(slotId + i, newBuffer, 0, constantCount);
+        BindConstantBuffer(ShaderStage, StartSlot + i);
       }
     }
   }
@@ -4388,8 +4199,6 @@ namespace dxvk {
           ID3D11Buffer* const*              ppConstantBuffers,
     const UINT*                             pFirstConstant,
     const UINT*                             pNumConstants) {
-    uint32_t slotId = computeConstantBufferBinding(ShaderStage, StartSlot);
-    
     for (uint32_t i = 0; i < NumBuffers; i++) {
       auto newBuffer = static_cast<D3D11Buffer*>(ppConstantBuffers[i]);
       
@@ -4434,7 +4243,7 @@ namespace dxvk {
         Bindings[StartSlot + i].constantCount  = constantCount;
         Bindings[StartSlot + i].constantBound  = constantBound;
         
-        BindConstantBuffer(slotId + i, newBuffer, constantOffset, constantBound);
+        BindConstantBuffer(ShaderStage, StartSlot + i);
       }
     }
   }
@@ -4446,14 +4255,12 @@ namespace dxvk {
           UINT                              StartSlot,
           UINT                              NumSamplers,
           ID3D11SamplerState* const*        ppSamplers) {
-    uint32_t slotId = computeSamplerBinding(ShaderStage, StartSlot);
-    
     for (uint32_t i = 0; i < NumSamplers; i++) {
       auto sampler = static_cast<D3D11SamplerState*>(ppSamplers[i]);
       
       if (Bindings[StartSlot + i] != sampler) {
         Bindings[StartSlot + i] = sampler;
-        BindSampler(slotId + i, sampler);
+        BindSampler(ShaderStage, StartSlot + i);
       }
     }
   }
@@ -4465,8 +4272,6 @@ namespace dxvk {
           UINT                              StartSlot,
           UINT                              NumResources,
           ID3D11ShaderResourceView* const*  ppResources) {
-    uint32_t slotId = computeSrvBinding(ShaderStage, StartSlot);
-    
     for (uint32_t i = 0; i < NumResources; i++) {
       auto resView = static_cast<D3D11ShaderResourceView*>(ppResources[i]);
       
@@ -4482,7 +4287,7 @@ namespace dxvk {
         }
 
         Bindings.views[StartSlot + i] = resView;
-        BindShaderResource(slotId + i, resView);
+        BindShaderResource(ShaderStage, StartSlot + i);
       }
     }
   }
@@ -4546,6 +4351,10 @@ namespace dxvk {
 
 
   void D3D11DeviceContext::ResetState() {
+    m_dirtyState         = 0u;
+    m_dirtyVertexBuffers = 0u;
+    m_dirtyStages        = { };
+
     EmitCs([] (DxvkContext* ctx) {
       // Reset render targets
       ctx->bindRenderTargets(DxvkRenderTargets());
@@ -4640,98 +4449,25 @@ namespace dxvk {
 
 
   void D3D11DeviceContext::RestoreState() {
-    BindFramebuffer();
-    
-    BindShader<DxbcProgramType::VertexShader>   (GetCommonShader(m_state.vs.shader.ptr()));
-    BindShader<DxbcProgramType::HullShader>     (GetCommonShader(m_state.hs.shader.ptr()));
-    BindShader<DxbcProgramType::DomainShader>   (GetCommonShader(m_state.ds.shader.ptr()));
-    BindShader<DxbcProgramType::GeometryShader> (GetCommonShader(m_state.gs.shader.ptr()));
-    BindShader<DxbcProgramType::PixelShader>    (GetCommonShader(m_state.ps.shader.ptr()));
-    BindShader<DxbcProgramType::ComputeShader>  (GetCommonShader(m_state.cs.shader.ptr()));
-    
-    ApplyInputLayout();
-    ApplyPrimitiveTopology();
-    ApplyBlendState();
-    ApplyBlendFactor();
-    ApplyDepthStencilState();
-    ApplyStencilRef();
-    ApplyRasterizerState();
-    ApplyViewportState();
+    m_dirtyState         = DirtyAll;
+    m_dirtyVertexBuffers = uint32_t((1ull << D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) - 1ull);
+
+    for (DirtyStage& stage : m_dirtyStages) {
+      stage.shader          = 1u;
+      stage.constantBuffers = (1u << D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) - 1u;
+      stage.samplers        = (1u << D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) - 1u;
+      stage.resources.fill(~0u);
+    }
 
     BindDrawBuffers(
       m_state.id.argBuffer.ptr(),
       m_state.id.cntBuffer.ptr());
-    
-    BindIndexBuffer(
-      m_state.ia.indexBuffer.buffer.ptr(),
-      m_state.ia.indexBuffer.offset,
-      m_state.ia.indexBuffer.format);
-    
-    for (uint32_t i = 0; i < m_state.ia.vertexBuffers.size(); i++) {
-      BindVertexBuffer(i,
-        m_state.ia.vertexBuffers[i].buffer.ptr(),
-        m_state.ia.vertexBuffers[i].offset,
-        m_state.ia.vertexBuffers[i].stride);
-    }
 
     for (uint32_t i = 0; i < m_state.so.targets.size(); i++)
       BindXfbBuffer(i, m_state.so.targets[i].buffer.ptr(), ~0u);
-    
-    RestoreConstantBuffers<DxbcProgramType::VertexShader>   (m_state.vs.constantBuffers);
-    RestoreConstantBuffers<DxbcProgramType::HullShader>     (m_state.hs.constantBuffers);
-    RestoreConstantBuffers<DxbcProgramType::DomainShader>   (m_state.ds.constantBuffers);
-    RestoreConstantBuffers<DxbcProgramType::GeometryShader> (m_state.gs.constantBuffers);
-    RestoreConstantBuffers<DxbcProgramType::PixelShader>    (m_state.ps.constantBuffers);
-    RestoreConstantBuffers<DxbcProgramType::ComputeShader>  (m_state.cs.constantBuffers);
-    
-    RestoreSamplers<DxbcProgramType::VertexShader>  (m_state.vs.samplers);
-    RestoreSamplers<DxbcProgramType::HullShader>    (m_state.hs.samplers);
-    RestoreSamplers<DxbcProgramType::DomainShader>  (m_state.ds.samplers);
-    RestoreSamplers<DxbcProgramType::GeometryShader>(m_state.gs.samplers);
-    RestoreSamplers<DxbcProgramType::PixelShader>   (m_state.ps.samplers);
-    RestoreSamplers<DxbcProgramType::ComputeShader> (m_state.cs.samplers);
-    
-    RestoreShaderResources<DxbcProgramType::VertexShader>   (m_state.vs.shaderResources);
-    RestoreShaderResources<DxbcProgramType::HullShader>     (m_state.hs.shaderResources);
-    RestoreShaderResources<DxbcProgramType::DomainShader>   (m_state.ds.shaderResources);
-    RestoreShaderResources<DxbcProgramType::GeometryShader> (m_state.gs.shaderResources);
-    RestoreShaderResources<DxbcProgramType::PixelShader>    (m_state.ps.shaderResources);
-    RestoreShaderResources<DxbcProgramType::ComputeShader>  (m_state.cs.shaderResources);
-    
+
     RestoreUnorderedAccessViews<DxbcProgramType::PixelShader>   (m_state.ps.unorderedAccessViews);
     RestoreUnorderedAccessViews<DxbcProgramType::ComputeShader> (m_state.cs.unorderedAccessViews);
-  }
-  
-  
-  template<DxbcProgramType Stage>
-  void D3D11DeviceContext::RestoreConstantBuffers(
-          D3D11ConstantBufferBindings&      Bindings) {
-    uint32_t slotId = computeConstantBufferBinding(Stage, 0);
-    
-    for (uint32_t i = 0; i < Bindings.size(); i++) {
-      BindConstantBuffer(slotId + i, Bindings[i].buffer.ptr(),
-        Bindings[i].constantOffset, Bindings[i].constantBound);
-    }
-  }
-  
-  
-  template<DxbcProgramType Stage>
-  void D3D11DeviceContext::RestoreSamplers(
-          D3D11SamplerBindings&             Bindings) {
-    uint32_t slotId = computeSamplerBinding(Stage, 0);
-    
-    for (uint32_t i = 0; i < Bindings.size(); i++)
-      BindSampler(slotId + i, Bindings[i]);
-  }
-  
-  
-  template<DxbcProgramType Stage>
-  void D3D11DeviceContext::RestoreShaderResources(
-          D3D11ShaderResourceBindings&      Bindings) {
-    uint32_t slotId = computeSrvBinding(Stage, 0);
-    
-    for (uint32_t i = 0; i < Bindings.views.size(); i++)
-      BindShaderResource(slotId + i, Bindings.views[i].ptr());
   }
   
   
@@ -4823,7 +4559,6 @@ namespace dxvk {
   void D3D11DeviceContext::ResolveSrvHazards(
           T*                                pView,
           D3D11ShaderResourceBindings&      Bindings) {
-    uint32_t slotId = computeSrvBinding(ShaderStage, 0);
     int32_t srvId = Bindings.hazardous.findNext(0);
 
     while (srvId >= 0) {
@@ -4836,7 +4571,7 @@ namespace dxvk {
           Bindings.views[srvId] = nullptr;
           Bindings.hazardous.clr(srvId);
 
-          BindShaderResource(slotId + srvId, nullptr);
+          BindShaderResource(ShaderStage, uint32_t(srvId));
         }
       } else {
         // Avoid further redundant iterations

@@ -22,6 +22,7 @@
 #include "rtx_engine_symbols.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -226,8 +227,24 @@ namespace dxvk {
       const uint8_t* cur = static_cast<const uint8_t*>(p);
       const uint8_t* end = cur + bytes;
 
+      // Asking Windows costs a system call, and the same few regions are asked about thousands of times a frame.
+      // ponytail: an answer is kept until the clock ticks (16 ms), so a region freed in that time still counts as there. The callers
+      // read within the frame they ask in, and memory could always go between asking and reading.
+      struct Known { const uint8_t* begin; const uint8_t* end; DWORD protect; ULONGLONG until; };
+      static thread_local std::array<Known, 16> t_known = {};
+      const ULONGLONG now = GetTickCount64();
+      const auto known = [&](const uint8_t* at) {
+        for (const Known& k : t_known)
+          if (at >= k.begin && at < k.end && now < k.until && (k.protect & wantMask) != 0) return k.end;
+        return static_cast<const uint8_t*>(nullptr);
+      };
+
       // A range can span several regions; every one of them must qualify.
       while (cur < end) {
+        if (const uint8_t* const to = known(cur)) {
+          cur = to;
+          continue;
+        }
         MEMORY_BASIC_INFORMATION mbi = {};
         if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0)
           return false;
@@ -241,6 +258,8 @@ namespace dxvk {
         const uint8_t* regionEnd = static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
         if (regionEnd <= cur)
           return false;                 // no forward progress: bail rather than spin
+        static thread_local uint32_t t_next = 0;
+        t_known[t_next++ % t_known.size()] = { static_cast<const uint8_t*>(mbi.BaseAddress), regionEnd, mbi.Protect, now + 5 };
         cur = regionEnd;
       }
       return true;

@@ -32,16 +32,20 @@ namespace dxvk {
   public:
     static inline uint32_t heldFrame = kInvalidFrameIndex;
 
-    operator uint32_t() const { return m_frame == kHeld ? heldFrame : m_frame; }
+    operator uint32_t() const { return held() ? heldFrame : m_frame; }
     FrameStamp& operator=(uint32_t frame) {
-      if (m_frame != kHeld) m_frame = frame;
+      if (!held()) m_frame = frame;
       return *this;
     }
-    void hold() { m_frame = kHeld; }
-    void release() { m_frame = uint32_t(*this); }
+    // By as many as want it: two objects may share a mesh. Each lets go for itself.
+    bool held() const { return m_frame > kHeld && m_frame != kInvalidFrameIndex; }
+    void hold() { m_frame = held() ? m_frame + 1u : kHeld + 1u; }
+    void release() {
+      if (held() && --m_frame == kHeld) m_frame = heldFrame;
+    }
 
   private:
-    static constexpr uint32_t kHeld = UINT32_MAX - 1u;
+    static constexpr uint32_t kHeld = 0x80000000u;   // plus how many hold it
     uint32_t m_frame = kInvalidFrameIndex;
   };
 

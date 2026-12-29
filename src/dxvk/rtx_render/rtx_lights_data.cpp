@@ -370,6 +370,9 @@ namespace dxvk {
     // Stable hash: uses un-altered direction from the legacy light Direction.
     output.m_cachedHash = XXH64(&originalDirection[0], sizeof(originalDirection), output.m_cachedHash);
     output.m_cachedHash = XXH64(&legacyStableHalfAngle, sizeof(legacyStableHalfAngle), output.m_cachedHash);
+    if (light.forceHash != kEmptyHash) {
+      output.m_cachedHash = light.forceHash;   // one of the engine's own: it turns with the ship it shines on
+    }
 
     return output;
   }

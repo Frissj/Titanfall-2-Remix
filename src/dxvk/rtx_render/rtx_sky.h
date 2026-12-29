@@ -84,6 +84,10 @@ namespace dxvk {
 } // namespace dxvk
 
 namespace dxvk {
+  // The sky is always drawn in HDR into images of its own. Following the format of whatever the game was drawing into
+  // destroyed and remade both images several times per frame, 11 ms of the command thread (2026-12-29).
+  constexpr VkFormat kSkyFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+
   // The image the game draws its sky into, and the frame of the last sky draw.
   // Only compared, never dereferenced; both belong to the CS thread.
   static const DxvkImage* s_skyTarget = nullptr;
@@ -121,19 +125,6 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     }
     s_skyTarget = m_state.om.renderTargets.color[0].view->image().ptr();
 
-    // Draw in the format the game writes through: the view's, not the image's. The
-    // HDR scene is a typeless image, whose own format is a clamped 0..1 one.
-    m_skyRtColorFormat = m_state.om.renderTargets.color[0].view->info().format;
-    // Use sRGB (or linear for HDR formats) for image and sampling views -- to use in ray tracing
-    m_skyColorFormat = TextureUtils::toSRGB(m_skyRtColorFormat);
-    if (RtxOptions::skyForceHDR()) {
-      m_skyRtColorFormat = m_skyColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    }
-    getResourceManager().getCompatibleViewForView(
-      getResourceManager().getSkyMatte(this, m_skyColorFormat).view,
-      m_skyRtColorFormat);
-    initSkyProbe();
-
     if (isSky || RtxOptions::subViewSkyboxProbeOnly()) {
       rasterizeSky(*originalParams, *originalDrawCallState);
       return TryHandleSkyResult::SkipSubmit;
@@ -146,7 +137,7 @@ dxvk::RtxContext::TryHandleSkyResult dxvk::RtxContext::tryHandleSky(const DrawPa
     const uint32_t curViewportCount = m_state.gp.state.rs.viewportCount();
     const DxvkViewportState curVp = m_state.vp;
     if (m_skyClearDirty) {   // nothing else empties the matte on a map whose sky is only the dome
-      DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, m_skyColorFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
+      DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, kSkyFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
     }
     rasterizeToSkyProbe(*originalParams, *originalDrawCallState);
     m_skyClearDirty = false;

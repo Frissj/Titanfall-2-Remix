@@ -150,15 +150,6 @@ namespace dxvk {
     Resources& getResourceManager();
   
     static void triggerScreenshot() { s_triggerScreenshot = true; }
-    // [SpawnGeomDiag.FloorObjDump] dedicated trigger — independent of
-    // USD capture / scene capture infrastructure. Wired to its own
-    // hotkey (Ctrl+Shift+O) in dxvk_imgui.cpp so it never piggybacks
-    // on existing capture paths. Consumed by AccelManager.
-    static void triggerObjDump() { s_triggerObjDump = true; }
-    static bool consumeObjDumpRequest() {
-      bool expected = true;
-      return s_triggerObjDump.compare_exchange_strong(expected, false);
-    }
 
     void bindCommonRayTracingResources(const Resources::RaytracingOutput& rtOutput);
 
@@ -689,8 +680,6 @@ namespace dxvk {
     // multi-layer storage writes correctly through this Slang→SPIR-V
     // emit. Six single-layer dispatches sidestep the issue.
     Rc<DxvkImageView> m_skyProbeCubePlaneStorageViews[6];
-    VkFormat m_skyColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    VkFormat m_skyRtColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkClearValue m_skyClearValue;
     bool m_skyClearDirty = false;
     Rc<DxvkImage> m_apiSkyProbeImage;
@@ -722,11 +711,6 @@ namespace dxvk {
     bool shouldUseUpscaler() const { return shouldUseDLSS() || shouldUseNIS() || shouldUseTAA() || shouldUseXeSS(); }
 
     inline static bool s_triggerScreenshot = false;
-    // [SpawnGeomDiag.FloorObjDump] one-shot flag; consumed by
-    // AccelManager BBI-readback to dump the floor PI BLAS to disk
-    // as paired local/world OBJ files. Atomic because the consumer
-    // reads from the render thread.
-    inline static std::atomic<bool> s_triggerObjDump{false};
     inline static const bool s_capturePrePresentTestScreenshot = env::getEnvVar("RTX_TAKE_PRE_PRESENT_SCREENSHOT_FRAME") != "";
 
     bool m_rayTracingSupported;
@@ -759,17 +743,6 @@ namespace dxvk {
       // Holds the readbacks of the first-hit surface-index image, which do not keep the object-picking image alive.
       std::vector<std::future<void>>  surfaceIndexTasks = {};
     } m_objectPickingReadback {};
-
-    // NV-DXVK: per-frame log of unique surface indices visible at primary hit.
-    // Gated by env var RTX_LOG_VISIBLE_SURFACES=1. Reads m_sharedSurfaceIndex.
-    struct {
-      std::atomic<uint64_t>           signalValue = 1;
-      Rc<sync::Fence>                 signal = new sync::Fence{};
-      std::vector<std::future<void>>  asyncTasks = {};
-      bool                            envChecked = false;
-      bool                            enabled = false;
-    } m_visibleSurfacesReadback {};
-    void recordVisibleSurfacesReadback(const Resources::RaytracingOutput& rtOutput);
 
     // NV-DXVK [Atmosphere.lut readback]: per-frame async copy of a slab
     // of the AerialPerspective 3D LUT to a HOST_VISIBLE buffer, decoded
