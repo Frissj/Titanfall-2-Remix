@@ -2646,16 +2646,21 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     }
     const vec3 pointColor = vec3(surfaceInteraction.vertexColor.rgb);
     const float alpha = saturate(color.a * float(surfaceInteraction.vertexColor.a));
-    vec3 light = fireLight(color.rgb * pointColor * pointColor * vec3(card.volumetricAttenuationCoefficient) * alpha);
+    const vec3 cardColor = color.rgb * pointColor * pointColor * vec3(card.volumetricAttenuationCoefficient);
+    const bool additive = card2.volumetricAnisotropy > 0.0f;
+    // Up to white a card that covers is smoke or dust: it glows with nothing, and the froxels light it
+    // (evaluateOpaqueApproximations). What is brighter than white is its own light.
+    const vec3 lit = additive ? vec3(0.0f) : cardColor / max(max(cardColor.r, max(cardColor.g, cardColor.b)), 1.0f);
+    vec3 light = fireLight((cardColor - lit) * alpha);
 #ifndef RAY_TRACING_PRIMARY_RAY
     // Blue is hotter than orange: an electric arc or a welding spark outshines a flame many times over, and is much thinner.
     const float hottest = max(light.r, max(light.g, light.b));
     light *= lerp(1.0f, kArcLightGain, saturate(2.0f * (light.b - light.r) / max(hottest, 1e-3f)));
 #endif
     opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
-    opaqueSurfaceMaterialInteraction.albedo = vec3(0.0f);
+    opaqueSurfaceMaterialInteraction.albedo = lit * alpha;
     opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
-    opaqueSurfaceMaterialInteraction.opacity = card2.volumetricAnisotropy > 0.0f ? 0.0f : alpha;
+    opaqueSurfaceMaterialInteraction.opacity = additive ? 0.0f : alpha;
     return opaqueSurfaceMaterialInteraction;
   }
 

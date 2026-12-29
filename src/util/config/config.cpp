@@ -127,6 +127,9 @@ namespace dxvk {
     /* Titanfall 2                                */
     { R"(\\Titanfall2(_trial)?\.exe$)", {{
       { "d3d11.constantBufferRangeCheck",   "True" },
+      // The froxels light the game's smoke, which stands far beyond the 20 meters of the default, mostly under open sky.
+      { "rtx.volumetrics.froxelMaxDistanceMeters", "150.0" },
+      { "rtx.volumetrics.environmentLightSamplingEnabled", "True" },
     }} },
     /* Dark Souls Remastered                      */
     { R"(\\DarkSoulsRemastered\.exe$)", {{

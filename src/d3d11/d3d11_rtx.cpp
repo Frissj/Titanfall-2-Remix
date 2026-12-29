@@ -11578,7 +11578,7 @@ namespace dxvk {
   // where. A draw has only the places. Its order changes every frame, so the entity is what tells one falling rock's
   // last place from another's.
   //   list entry, 32 bytes:   +0 model, +16 instances, +24 how many
-  //   instance, 112 bytes:    +16 its place (a 3x4 matrix after 16 bytes), +64 the entity's number, which debris shares,
+  //   instance, often 112 bytes (see notePlaces): +16 its place (a 3x4 matrix after 16 bytes), +64 the entity's number, which debris shares,
   //                           +72 the object itself: the same from frame to frame, and its own
   struct EnginePlaces {
     struct Track { uint32_t frame[4] = {}; Matrix4 at[4]; uint32_t n = 0u; };   // a ring of the last four frames
@@ -11592,8 +11592,10 @@ namespace dxvk {
   struct NativeModelGroup;
   static void noteGroupModel(NativeModelGroup& group, const uint64_t entry[4], const uint8_t* instance);
 
-  static void notePlaces(uint32_t count, const uint8_t* entries, NativeModelGroup& group) {
-    if (entries == nullptr || count > 4096u)
+  // `stride`: from one instance to the next, as the caller tells the engine. The renderer steps by it as well
+  // (studiorender+0x11c4a, +0x11144), and it is not the same for all: small debris has another than the ships.
+  static void notePlaces(uint32_t count, const uint8_t* entries, uint32_t stride, NativeModelGroup& group) {
+    if (entries == nullptr || count > 4096u || stride < 24u || stride > 4096u)
       return;
     const uint32_t frame = g_engineMainFrame;
     std::vector<uint8_t> instances;
@@ -11611,17 +11613,27 @@ namespace dxvk {
       const uint32_t n = uint32_t(entry[3]);
       if (n == 0u || n > 4096u)
         continue;
-      instances.resize(n * 112u);
+      instances.resize(size_t(n) * stride);
       if (!engineRead(reinterpret_cast<const void*>(entry[2]), instances.data(), instances.size()))
         continue;
+      static std::set<uint32_t> s_strides;   // under the lock
+      if (s_strides.insert(stride).second)
+        Logger::info(str::format("[NativeGroup] instances of ", stride, " bytes, first of ", entry[0] != 0ull ? reinterpret_cast<const char*>(entry[0]) + 16 : "?", " x", n));
       for (uint32_t k = 0; k < n; ++k) {
+        // What a shorter instance does not have: no entity, and its own colour.
+        uint8_t instance[112] = {};
+        const std::array<float, 4> plain { 1.0f, 1.0f, 1.0f, 1.0f };
+        std::memcpy(instance + 48, plain.data(), sizeof(plain));
+        std::memcpy(instance, instances.data() + size_t(k) * stride, std::min(size_t(stride), sizeof(instance)));
         uint64_t place, entity;
         float m[12];
-        std::memcpy(&place, instances.data() + k * 112u + 16u, sizeof(place));
-        std::memcpy(&entity, instances.data() + k * 112u + 72u, sizeof(entity));
+        std::memcpy(&place, instance + 16, sizeof(place));
+        std::memcpy(&entity, instance + 72, sizeof(entity));
         if (!engineRead(reinterpret_cast<const uint8_t*>(place) + 16u, m, sizeof(m)))
           continue;
-        noteGroupModel(group, entry, instances.data() + k * 112u);
+        noteGroupModel(group, entry, instance);
+        if (entity == 0ull)   // nothing to know it by in the next frame
+          continue;
         EnginePlaces::Track& t = g_enginePlaces.tracks[entry[0] * 0x9E3779B97F4A7C15ull + entity];
         const bool again = t.n != 0u && t.frame[(t.n - 1u) % 4u] == frame;   // another pass of the same frame
         const uint32_t at = (again ? t.n - 1u : t.n++) % 4u;
@@ -11733,16 +11745,25 @@ namespace dxvk {
     if (header == nullptr || meshes == nullptr || num(meshes, 4) == 0u || at(meshes, 8) == nullptr)
       return;
     const uint8_t* const bones = at(instance, 16);
-    uint8_t info[16], list[256];
+    uint8_t info[16] = {}, list[256];
+    // A copy that is left out here has no object, and its draw is kept for all its copies. Say which, and why.
+    const auto leftOut = [&](const char* why) {
+      static std::chrono::steady_clock::time_point s_logged;   // notePlaces holds its lock
+      if (std::chrono::steady_clock::now() - s_logged < std::chrono::seconds(1)) return;
+      s_logged = std::chrono::steady_clock::now();
+      Logger::warn(str::format("[NativeGroup] left out: ", reinterpret_cast<const char*>(header) + 16, " ", why, " of ", entry[3],
+        " | bones=0x", std::hex, reinterpret_cast<uintptr_t>(bones), " first=0x", num(info, 0), ",0x", num(info, 4), " list=0x", reinterpret_cast<uintptr_t>(at(info, 8)),
+        std::dec, " header bones=", num(header, 160), " mesh bones=", num(meshes, 20)));
+    };
     if (!engineRead(bones, info, sizeof(info)))
-      return;
+      return leftOut("bones not readable");
     const uint32_t count = *reinterpret_cast<const uint16_t*>(info);
     if (count == 0u || count > sizeof(list) || !engineRead(at(info, 8), list, count))
-      return;
+      return leftOut("no list of bones");
     static std::vector<float> s_bones;   // notePlaces holds its lock
     s_bones.resize((size_t(*std::max_element(list, list + count)) + 1u) * 12u);
     if (!engineRead(bones + 16u, s_bones.data(), s_bones.size() * sizeof(float)))
-      return;
+      return leftOut("matrices not readable");
     group.models.emplace_back();
     NativeModelCall& c = group.models.back();
     c.header = header;
@@ -11804,7 +11825,7 @@ namespace dxvk {
     // sub_180013F30 as its sixth and seventh, so the flags word sits one
     // argument further out here than it does on the single-model path.
     NativeModelGroup group;
-    notePlaces(count, entries, group);
+    notePlaces(count, entries, a6, group);
     joinprobe::studioEnter(studiomodel::noteArray(count, entries, joinprobe::t_rend), (a7 & 0xFFFFu) | (noteModelGroup(group) << 16u));
     const uint64_t r = (g_studioArrayTramp != nullptr)
         ? g_studioArrayTramp(a1, a2, a3, count, entries, a6, a7) : 0ull;
@@ -18285,6 +18306,13 @@ namespace dxvk {
     drawCost(m_context->m_state, tD, isDepthOnlyDraw(m_context->m_state), m_meshTraceCp, m_lastDrawCaptured, m_context->m_device->getCurrentFrameId());
     if (m_lastDrawCaptured || (m_meshTraceCp == 1u && !isDepthOnlyDraw(m_context->m_state)))   // or the engine's own data stood in for it
       m_remixActiveThisFrame.store(true, std::memory_order_release);
+    // The game's sun and lamps, once per frame each. Draws that SubmitDraw takes bring them along (seamPublish), but a frame
+    // may have none of those: until 2026-12-28 all 1924 lamps were off whenever the engine's data stood in for every draw.
+    static DrawCallState& s_noDraw = *new DrawCallState();   // not read
+    if (m_meshTraceCp == 1u && !isDepthOnlyDraw(m_context->m_state) && RtxOptions::useEngineSun())
+      CaptureEngineSunFromCb(s_noDraw);
+    if (m_meshTraceCp == 1u && !isDepthOnlyDraw(m_context->m_state))
+      SubmitEngineLights();   // returns at once when it is off, or done for this frame
     // NV-DXVK [HUD-Option5 v4]: rescue-override for TF2's composite-
     // chain VSes. In gameplay, Remix's classifier was capturing these
     // draws for RT (m_lastDrawCaptured=true), so OnDrawIndexed returned
@@ -22626,6 +22654,28 @@ namespace dxvk {
       const int prop = part != nullptr ? nf.find(part->model, (*places)[i]) : -1;
       if (!nf.inScene(prop, seeThrough)) {
         ++mf.groupLost;
+        // Which calls the copies of this draw really came from: how far each is from the call the draw says it is of.
+        static std::chrono::steady_clock::time_point s_lostLogged;
+        if (std::chrono::steady_clock::now() - s_lostLogged > std::chrono::seconds(1)) {
+          s_lostLogged = std::chrono::steady_clock::now();
+          std::string from;
+          for (size_t copy = 0; copy < mine.size() && copy < 16u; ++copy) {
+            from += str::format(" ", copy, ":");
+            size_t found = 0;
+            for (const NativeModelCall& c : mc.ring) {
+              if (c.number == 0u || found >= 4u) continue;
+              for (size_t b = 0; b + 12u <= c.palette.size(); b += 12u) {
+                if (lengthSqr((*places)[copy][3].xyz() - Vector3(c.palette[b + 3u], c.palette[b + 7u], c.palette[b + 11u])) > 0.05f * 0.05f)
+                  continue;
+                from += str::format(found++ != 0u ? "," : "", int32_t(c.number) - int32_t(call), "/bone", b / 12u, "of", c.palette.size() / 12u,
+                  c.header == first.header ? "" : "(other model)");
+                break;
+              }
+            }
+            from += found == 0u ? "none" : "";
+          }
+          Logger::warn(str::format("[NativeMerge] call=", call, " group=", first.group, " newest=", mc.next, " copies=", mine.size(), " from calls", from));
+        }
         if (mf.lostWhat.empty()) {
           const Vector3 at = (*places)[i][3].xyz();
           float nearest = FLT_MAX;
@@ -48562,15 +48612,23 @@ namespace dxvk {
     GunEffectDraw gunEffect;          // the same for the picture, smoke included
   };
 
-  // Does in numbers what the game's particle shaders do: a card per point (VS 06fb7b3b and its geometry shader), or
-  // a strip along a curve for lightning and beams (VS 59360e9f). Empty for anything else, and for particles that
-  // only show light falling on them, such as smoke.
-  // Left out on purpose: the fades and limits by distance. They keep cards out of the player's face, and a fire
-  // must not go dark when walked up to.
+  // What a particle draw is to the rest of the scene, besides its picture.
+  struct CardLight {
+    std::vector<FireCards::Vertex> vertices;   // the same cards without the fade near the camera, when that differs
+    bool read  = false;                        // the draw was understood, even if none of its cards can be seen
+    bool glows = false;                        // gives light of its own
+    bool sky   = false;                        // stands in the 3D skybox
+  };
+
+  // Does in numbers what the game's particle shaders do: a card per point (VS 06fb7b3b, 2bd8b716, 6adb6392 and their
+  // geometry shader), or a strip along a curve for lightning and beams (VS 59360e9f). light.read is false for anything else.
+  // The game shrinks and fades a card that would fill the screen, to keep it out of the player's face. The camera sees
+  // that; the light does not (light.vertices), because a fire must not go dark when walked up to.
   // The gun's effects, muzzle flash included, are drawn with a zoom of the gun's own. They are moved to where the
   // room's camera sees the same picture, as the gun itself is (perspectiveCorrection in rtx_instance_manager.cpp).
+  // The 3D skybox's are brought to their full size, as its models are (nativeModelsSubmit).
   static FireCards readFireCards(const D3D11ContextState& st, D3D11BlendState* bs, bool indexed, UINT count, UINT start, INT base,
-                                 const Matrix4d& worldProjection, bool shieldHeld) {
+                                 const Matrix4d& worldProjection, bool shieldHeld, CardLight& light) {
     FireCards cards;
     const bool points = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
     const bool strip = st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -48591,15 +48649,22 @@ namespace dxvk {
       return true;
     };
 
-    float model[12], camera[3], clip[16], crop[2] = { 1.0f, 1.0f }, viewportMaxZ = 0.0f, overbright = 1.0f, intensity = 1.0f, additiveWeight = 0.0f;
-    if (!read(st.vs, vsc, "CBufSpriteCard", points ? "c_sizeFactorMin" : "c_cropFactor", crop, points ? 1 : 2)
+    // A point's radius over its distance: smallest, largest, where it starts to fade, where it is gone. Then the distance
+    // where the far fade starts, and 1 / its length. One after the other in the buffer.
+    float model[12], camera[3], clip[16], crop[2] = { 1.0f, 1.0f }, limits[6] = {}, viewportMaxZ = 0.0f, overbright = 1.0f, intensity = 1.0f, additiveWeight = 0.0f;
+    const auto& target = bs->Desc()->RenderTarget[0];
+    if (!read(st.vs, vsc, "CBufSpriteCard", points ? "c_sizeFactorMin" : "c_cropFactor", points ? limits : crop, points ? 6 : 2)
         || !read(st.vs, vsc, "CBufModelInstance", "c_modelInst", model, 12)
         || !read(st.vs, vsc, "CBufCommonPerCamera", "c_cameraOrigin", camera, 3)
         || !read(st.vs, vsc, "CBufCommonPerCamera", "c_cameraRelativeToClip", clip, 16)
         || !read(st.ps, psc, "CBufCommonPerCamera", "c_viewportMaxZ", &viewportMaxZ, 1)
-        || isSkyCamera(camera))   // the small-scale sky
+        || !target.BlendEnable || target.BlendOp != D3D11_BLEND_OP_ADD
+        || (target.DestBlend != D3D11_BLEND_ONE && target.DestBlend != D3D11_BLEND_INV_SRC_ALPHA))
       return cards;
-    const bool gun = viewportMaxZ < 1.0f;   // the gun's camera has the front tenth of the depth to itself
+    light.sky = isSkyCamera(camera);
+    if (light.sky && g_engineSkyMainAnchorValid == 0u)
+      return cards;
+    const bool gun = !light.sky && viewportMaxZ < 1.0f;   // the gun's camera has the front tenth of the depth to itself
     read(st.ps, psc, "CBufSpriteCard", "c_overbrightFactor", &overbright, 1);
     read(st.ps, psc, "CBufSpriteCard", "c_intensity", &intensity, 1);
     const auto view = [&](const char* name) {
@@ -48659,7 +48724,8 @@ namespace dxvk {
       vertexCount = highest - lowest + 1;
     }
 
-    // A point: position, colour, one frame's corners, the next frame's, and { blend, spin, radius, flip }.
+    // A point: position, colour, one frame's corners, the next frame's, { blend, spin, radius, flip }, and in some an
+    // opacity more (VS 2bd8b716).
     // A strip, in the shader's own order: { along, across, along the picture }, first colour, four points of the
     // curve with their widths, the picture's corners, last colour.
     struct Field { const uint8_t* data = nullptr; uint32_t stride = 0; VkFormat format = VK_FORMAT_UNDEFINED; } fields[8];
@@ -48674,7 +48740,7 @@ namespace dxvk {
     for (const auto& s : semantics) {
       const bool texcoord = std::strcmp(s.name, "TEXCOORD") == 0;
       const uint32_t field = !points ? order++ : std::strcmp(s.name, "POSITION") == 0 && s.index == 0 ? 0u : std::strcmp(s.name, "COLOR") == 0 && s.index == 0 ? 1u
-                           : texcoord && s.index < 3 ? 2u + s.index : 8u;
+                           : texcoord && s.index < 4 ? 2u + s.index : 8u;
       if (field >= 8u || s.perInstance || s.inputSlot >= st.ia.vertexBuffers.size()) continue;
       const auto& vb = st.ia.vertexBuffers[s.inputSlot];
       const uint8_t* const data = vb.stride != 0 ? readable(vb.buffer.ptr()) : nullptr;
@@ -48685,11 +48751,11 @@ namespace dxvk {
     }
     const auto decode = [](const Field& f, UINT i, float (&v)[4]) {
       const size_t size = f.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : f.format == VK_FORMAT_R32G32B32_SFLOAT ? 12
-                        : f.format == VK_FORMAT_R32G32_SFLOAT ? 8 : f.format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 0;
+                        : f.format == VK_FORMAT_R32G32_SFLOAT ? 8 : f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_R32_SFLOAT ? 4 : 0;
       if (f.data == nullptr || size == 0) return false;
       uint8_t bytes[16];
       memcpyFromWC(bytes, f.data + size_t(i) * f.stride, size);
-      if (size == 4) for (int c = 0; c < 4; ++c) v[c] = bytes[c] / 255.0f;
+      if (f.format == VK_FORMAT_R8G8B8A8_UNORM) for (int c = 0; c < 4; ++c) v[c] = bytes[c] / 255.0f;
       else std::memcpy(v, bytes, size);
       return true;
     };
@@ -48697,6 +48763,7 @@ namespace dxvk {
     const Vector3 right = normalize(Vector3(clip[0], clip[1], clip[2])), up = normalize(Vector3(clip[4], clip[5], clip[6]));
     const Vector3 forward = normalize(Vector3(clip[12], clip[13], clip[14]));
     float p[4] = {}, c[4] = {}, uv[4] = {}, uvNext[4] = {}, shape[4] = {}, brightest = 0.0f;
+    bool faded = false;
     const auto byte = [](float x) { return uint32_t(std::clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); };
     const auto add = [&](const Vector3& q, float r, float g, float b, float a, float u, float v) {
       cards.vertices.push_back({ { q.x, q.y, q.z }, byte(b) | byte(g) << 8 | byte(r) << 16 | byte(a) << 24, { u, v } });
@@ -48756,22 +48823,60 @@ namespace dxvk {
         cards.vertices.clear();
         return cards;
       }
-      const float radius = shape[2];
-      if (!(radius > 0.0f) || !(c[3] > 0.0f) || !(std::max(c[0], std::max(c[1], c[2])) > 0.0f)) continue;
+      float extra[4] = { 1.0f };
+      decode(fields[5], i, extra);
+      const float radius = shape[2], opacity = c[3] * extra[0];
       const float strongest = std::max(c[0], std::max(c[1], c[2]));
-      brightest = std::max(brightest, strongest * strongest * cards.tint);
-      const float cw = std::cos(shape[3]) * radius, sw = std::sin(shape[3]) * radius, cy = std::cos(shape[1]), sy = std::sin(shape[1]);
-      const Vector3 u = right * (-cw * cy) - up * (sy * radius) + forward * (sw * cy);
-      const Vector3 v = right * (-cw * sy) + up * (cy * radius) + forward * (sw * sy);
+      if (!(radius > 0.0f) || !(opacity > 0.0f) || (cards.additive && !(strongest > 0.0f))) continue;
       const Vector3 at = toWorld(Vector3(p[0], p[1], p[2]));
-      // ponytail: the nearer of the two frames, not their mix. As light nobody can tell.
-      const float (&frame)[4] = shape[0] < 0.5f ? uv : uvNext;
-      for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
-        cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
-      for (int corner = 0; corner < 4; ++corner) {
-        const float su = corner == 1 || corner == 2 ? 1.0f : -1.0f, sv = corner >= 2 ? 1.0f : -1.0f;
-        add(at + u * su + v * sv, c[0], c[1], c[2], c[3], su > 0.0f ? frame[0] : frame[2], sv > 0.0f ? frame[1] : frame[3]);
+      const float distance = length(at - Vector3(camera[0], camera[1], camera[2]));
+      const float farFade = 1.0f - std::clamp((distance - limits[4]) * limits[5], 0.0f, 1.0f);
+      if (!(farFade > 0.0f)) continue;
+      const float wide = std::max(radius, limits[0] * distance);
+      const float nearFade = wide <= limits[2] * distance ? 1.0f
+        : 1.0f - std::clamp((wide - limits[2] * distance) / std::max((limits[3] - limits[2]) * distance, 1e-6f), 0.0f, 1.0f);
+      brightest = std::max(brightest, strongest * strongest * cards.tint * farFade);
+      faded |= nearFade < 0.99f;
+      const float cw = std::cos(shape[3]), sw = std::sin(shape[3]), cy = std::cos(shape[1]), sy = std::sin(shape[1]);
+      const Vector3 u = right * (-cw * cy) - up * sy + forward * (sw * cy);
+      const Vector3 v = right * (-cw * sy) + up * cy + forward * (sw * sy);
+      // The game mixes two frames of the picture. Here each is a card of its own, with its share of the opacity.
+      const float share = std::memcmp(uv, uvNext, sizeof(uv)) == 0 ? 0.0f : std::clamp(shape[0], 0.0f, 1.0f);
+      for (int next = 0; next < 2; ++next) {
+        const float weight = next == 0 ? 1.0f - share : share;
+        if (weight < 1.0f / 255.0f) continue;
+        const float (&frame)[4] = next == 0 ? uv : uvNext;
+        for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
+          cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
+        // As light, then as seen. The game fades a card's colour as well as its opacity; colours are kept as roots.
+        for (const bool seen : { false, true }) {
+          const float fade = seen ? farFade * nearFade : farFade, size = !seen ? wide : nearFade > 0.0f ? std::min(wide, limits[1] * distance) : 0.0f;
+          const float root = std::sqrt(fade);
+          for (int corner = 0; corner < 4; ++corner) {
+            const float su = corner == 1 || corner == 2 ? 1.0f : -1.0f, sv = corner >= 2 ? 1.0f : -1.0f;
+            add(at + (u * su + v * sv) * size, c[0] * root, c[1] * root, c[2] * root, opacity * fade * weight, su > 0.0f ? frame[0] : frame[2], sv > 0.0f ? frame[1] : frame[3]);
+            if (!seen) {
+              light.vertices.push_back(cards.vertices.back());
+              cards.vertices.pop_back();
+            }
+          }
+        }
       }
+    }
+    light.read = true;
+    if (!faded)
+      light.vertices.clear();
+
+    if (light.sky && !cards.vertices.empty()) {
+      const float scale = RtxOptions::skyReprojectScale();
+      light.vertices.clear();   // only ever looked at
+      cards.bounds = AxisAlignedBoundingBox();
+      for (auto& vertex : cards.vertices)
+        for (int axis = 0; axis < 3; ++axis) {
+          vertex.position[axis] = (vertex.position[axis] - g_engineSkyMainAnchor[axis]) * scale;
+          cards.bounds.minPos[axis] = std::min(cards.bounds.minPos[axis], vertex.position[axis]);
+          cards.bounds.maxPos[axis] = std::max(cards.bounds.maxPos[axis], vertex.position[axis]);
+        }
     }
 
     if (gun && !cards.vertices.empty()) {
@@ -48779,7 +48884,8 @@ namespace dxvk {
       const float upward = length(Vector3(clip[4], clip[5], clip[6])) / std::max(std::abs(float(worldProjection[1][1])), 1e-3f);
       const Vector3 eye(camera[0], camera[1], camera[2]);
       cards.bounds = AxisAlignedBoundingBox();
-      for (auto& vertex : cards.vertices) {
+      for (auto* const list : { &cards.vertices, &light.vertices })
+      for (auto& vertex : *list) {
         const Vector3 seen = Vector3(vertex.position[0], vertex.position[1], vertex.position[2]) - eye;
         const Vector3 q = eye + right * (dot(seen, right) * across) + up * (dot(seen, up) * upward) + forward * dot(seen, forward);
         for (int axis = 0; axis < 3; ++axis) {
@@ -48788,24 +48894,25 @@ namespace dxvk {
           cards.bounds.maxPos[axis] = std::max(cards.bounds.maxPos[axis], q[axis]);
         }
       }
+      const std::vector<FireCards::Vertex>& lamp = light.vertices.empty() ? cards.vertices : light.vertices;
 
       // What adds light out at the barrel is the muzzle flash, and so is a streak leaving it. Blended points are smoke.
       // ponytail: 18 units ahead is past the wrist and short of every barrel. An effect held further out than that
       // counts as a flash too; the attachment the game puts an effect on would tell, but it does not reach D3D11.
       float total = 0.0f;
       for (size_t i = 0; i + 2 < cards.indices.size(); i += 3) {
-        Vector3 corner[3], light;
+        Vector3 corner[3], given;
         for (int k = 0; k < 3; ++k) {
-          const FireCards::Vertex& vertex = cards.vertices[cards.indices[i + k]];
+          const FireCards::Vertex& vertex = lamp[cards.indices[i + k]];
           corner[k] = Vector3(vertex.position[0], vertex.position[1], vertex.position[2]);
           const Vector3 color = Vector3(float(vertex.color >> 16 & 255u), float(vertex.color >> 8 & 255u), float(vertex.color & 255u)) / 255.0f;
-          light += color * color * (float(vertex.color >> 24) / 255.0f * cards.tint / 3.0f);
+          given += color * color * (float(vertex.color >> 24) / 255.0f * cards.tint / 3.0f);
         }
         const Vector3 middle = (corner[0] + corner[1] + corner[2]) / 3.0f;
         if (dot(middle - eye, forward) < 18.0f) continue;
         const float area = 0.5f * length(cross(corner[1] - corner[0], corner[2] - corner[0]));
-        const float weight = area * std::max(light.x, std::max(light.y, light.z));
-        if ((cards.additive || !points) && !shieldHeld) cards.flash += light * area;
+        const float weight = area * std::max(given.x, std::max(given.y, given.z));
+        if ((cards.additive || !points) && !shieldHeld) cards.flash += given * area;
         cards.flashAt += middle * weight;
         total += weight;
       }
@@ -48831,8 +48938,9 @@ namespace dxvk {
         " additive=", cards.additive ? 1 : 0, " ramp=", cards.ramp != nullptr ? 1 : 0, " radius=", shape[2], " colour=", c[0], ",", c[1], ",", c[2], ",", c[3],
         " uv=", uv[0], ",", uv[1], ",", uv[2], ",", uv[3], " from ", cards.bounds.minPos[0], ",", cards.bounds.minPos[1], ",", cards.bounds.minPos[2],
         " to ", cards.bounds.maxPos[0], ",", cards.bounds.maxPos[1], ",", cards.bounds.maxPos[2]));
-    if (!glows || (gun && shieldHeld))
-      cards.vertices.clear();
+    light.glows = glows && !(gun && shieldHeld);
+    if (!light.glows)
+      light.vertices.clear();
     return cards;
   }
 
@@ -48904,10 +49012,6 @@ namespace dxvk {
   // The muzzle flash lights the room. Its cards are too small and too short-lived for a ray to find by chance,
   // so a lamp stands at the barrel for as long as they are drawn. CS thread only.
   static void lightMuzzleFlash(DxvkContext* ctx, const Vector3& flash, const Vector3& at, const Rc<DxvkImageView>& ramp, XXH64_hash_t id) {
-    // Only what went onto the flash's layer, just before this: its sparks fly on for a while and light nothing.
-    const GunEffectLayer& shown = GunEffectLayer::flash();
-    if (shown.age != 0 || std::max(flash.x, std::max(flash.y, flash.z)) < 0.3f * shown.drawn.strength)
-      return;
     // A burning powder charge outshines its picture by far. At 2500 a wall within reach went white and the
     // flash could not be seen against it.
     constexpr float kRadius = 1.5f, kGain = 400.0f;
@@ -48923,29 +49027,101 @@ namespace dxvk {
     static_cast<RtxContext*>(ctx)->getSceneManager().getLightManager().addLight(light, RtLightAntiCullingType::Ignore);
   }
 
+  // Counts the particle draws, and names every shader whose cards could not be put into the scene. Frame thread only.
+  static void noteCards(const D3D11ContextState& st, bool shown, size_t cards) {
+    static uint32_t s_draws = 0, s_cards = 0, s_lost = 0;
+    static std::map<std::string, uint32_t> s_lostBy;
+    static std::chrono::steady_clock::time_point s_since = std::chrono::steady_clock::now();
+    ++s_draws;
+    s_cards += uint32_t(cards);
+    if (!shown) {
+      ++s_lost;
+      D3D11BlendState* const bs = st.om.cbState;
+      const auto* const target = bs != nullptr ? &bs->Desc()->RenderTarget[0] : nullptr;
+      ++s_lostBy[str::format("vs=", st.vs.shader != nullptr ? st.vs.shader->GetCommonShader()->GetShader()->debugName() : "none",
+        " ps=", st.ps.shader != nullptr ? st.ps.shader->GetCommonShader()->GetShader()->debugName() : "none", " topology=", uint32_t(st.ia.primitiveTopology),
+        " blend=", target != nullptr && target->BlendEnable ? str::format(uint32_t(target->SrcBlend), ",", uint32_t(target->DestBlend), ",", uint32_t(target->BlendOp)) : "off")];
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_since < std::chrono::seconds(10))
+      return;
+    s_since = now;
+    Logger::info(str::format("[Particles] in 10 s: draws=", std::exchange(s_draws, 0u), " cards=", std::exchange(s_cards, 0u), " not shown=", std::exchange(s_lost, 0u)));
+    for (const auto& lost : s_lostBy)
+      Logger::warn(str::format("[Particles]   not shown ", lost.second, "x ", lost.first));
+    s_lostBy.clear();
+  }
+
+  static void submitCards(DxvkContext* ctx, const DrawCallState& card) {
+    SceneManager& scene = static_cast<RtxContext*>(ctx)->getSceneManager();
+    DrawCallState draw = card;
+    DrawCallTransforms& transforms = draw.modifyTransformData();
+    transforms.viewToProjection = scene.getCamera().getViewToProjection();
+    transforms.worldToView = transforms.objectToView = scene.getCamera().getWorldToView();
+    scene.submitDrawState(ctx, draw, nullptr);
+  }
+
+  // The muzzle flash as last drawn. The game's is over in some 40 ms, less than a long frame takes, so that it would only
+  // ever be seen newborn and small, if at all. It stays for up to two frames more, where frames are that long.
+  // CS thread only.
+  struct HeldFlash {
+    std::vector<DrawCallState> cards;
+    float    strength = 0.0f;
+    uint32_t frame    = 0;
+    std::chrono::steady_clock::time_point drawn;
+  };
+  static HeldFlash& heldFlash() {
+    static HeldFlash& s_held = *new HeldFlash();   // must not outlive the device at exit
+    return s_held;
+  }
+
+  // Whether this is the flash itself, not the sparks that fly on after it: those are gone within a second.
+  static bool noteMuzzleFlash(DxvkContext* ctx, float strength, const DrawCallState& card) {
+    HeldFlash& held = heldFlash();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - held.drawn < std::chrono::seconds(1) && strength < 0.3f * held.strength)
+      return false;
+    const uint32_t frame = ctx->getDevice()->getCurrentFrameId();
+    if (frame != held.frame) {
+      held.cards.clear();
+      held.strength = 0.0f;
+    }
+    held.cards.push_back(card);
+    held.strength = std::max(held.strength, strength);
+    held.frame = frame;
+    held.drawn = now;
+    return true;
+  }
+
+  // Once per frame, after all its draws.
+  // ponytail: held where it was in the world, at full strength; moved along with the gun if a fast turn shows it.
+  static void showHeldFlash(DxvkContext* ctx) {
+    HeldFlash& held = heldFlash();
+    const uint32_t age = ctx->getDevice()->getCurrentFrameId() - held.frame;
+    if (held.cards.empty() || age == 0u)
+      return;
+    if (age > 2u || std::chrono::steady_clock::now() - held.drawn < std::chrono::milliseconds(40 * age)) {
+      held.cards.clear();
+      return;
+    }
+    for (const DrawCallState& card : held.cards)
+      submitCards(ctx, card);
+  }
+
   // The game's haze shader outputs picture(bentUv) * tint, alpha-blended. Run that same draw
   // twice with the picture (RefractTexture) swapped: for a texture holding its own coordinates,
   // which records where each pixel looks, then for white, which records tint and coverage.
   // DxvkPostFx::dispatchHeatHaze bends Remix's picture with the result.
-  // Particles come through here as well; gameParticleDraw above handles those.
+  // Particles come through here as well. They go into the traced scene as cards: what glows is light there, and
+  // the rest is lit by the froxels (evaluateOpaqueApproximations in resolve.slangh).
   void D3D11Rtx::captureHeatHaze(bool indexed, UINT count, UINT start, INT base) {
     const auto& st = m_context->m_state;
     if (st.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST || psIsSpriteCard(st.ps.shader.ptr())) {
+      CardLight light;
       const FireCards cards = readFireCards(st, drawBlendState(), indexed, count, start, base,
         m_context->m_device->getCommon()->getSceneManager().getCamera().getViewToProjection(),
-        g_heldShieldFrame != 0 && uint32_t(m_context->m_device->getCurrentFrameId()) - g_heldShieldFrame <= 2u);
-      const auto draw = gameParticleDraw(st, drawBlendState(), indexed, count, start, base, cards.gunEffect);
-      if (draw == nullptr)
-        return;
-      m_context->EmitCs([draw](DxvkContext* ctx) { draw(ctx); });
+        g_heldShieldFrame != 0 && uint32_t(m_context->m_device->getCurrentFrameId()) - g_heldShieldFrame <= 2u, light);
 
-      // The layer is laid over the finished picture and lights nothing. The cards that are light go into the
-      // traced scene as well, where only bounces and reflections see them (the player model's mask).
-      if (cards.flash.x + cards.flash.y + cards.flash.z > 0.0f)
-        m_context->EmitCs([cFlash = cards.flash, cAt = cards.flashAt, cRamp = cards.ramp,
-                           cId = XXH64_hash_t(reinterpret_cast<uintptr_t>(cards.texture.ptr()))](DxvkContext* ctx) {
-          lightMuzzleFlash(ctx, cFlash, cAt, cRamp, cId);
-        });
       UvDistortion look = {};
       look.uv1X[0] = look.uv1Y[1] = look.uv2X[0] = look.uv2Y[1] = 1.0f;
       look.uv3X[0] = look.uv3X[1] = look.uv3Y[0] = cards.tint;
@@ -48953,7 +49129,11 @@ namespace dxvk {
       look.intensity2[1] = -16384.0f;
       bool isNew;
       const uint32_t lookId = cards.vertices.empty() ? 0u : UvDistortion::add(look, isNew);
-      if (lookId != 0) {
+      noteCards(st, light.read && (cards.vertices.empty() || lookId != 0), cards.vertices.size() / 4);
+
+      // onlyLight: seen by bounces and reflections, not by the camera (the player model's mask).
+      const auto cardDraw = [&](const std::vector<FireCards::Vertex>& cardVertices, bool onlyLight) {
+        const bool onlySeen = !onlyLight && (!light.glows || !light.vertices.empty());
         LegacyMaterialData mat;
         mat.colorTextures[0] = TextureRef(cards.texture);
         mat.samplers[0] = getDefaultSampler();
@@ -48961,14 +49141,22 @@ namespace dxvk {
         mat.screenSpaceEmissiveMaskTexture = TextureRef(cards.texture);
         mat.cloudMaskTexture = cards.ramp != nullptr ? TextureRef(cards.ramp) : TextureRef();
         mat.blendMode.enableBlending = VK_TRUE;
-        mat.blendMode.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;   // the kind that Remix looks for light in
-        mat.blendMode.colorDstFactor = VK_BLEND_FACTOR_ONE;
+        // Bounces look for light in additive cards and in premultiplied ones. Smoke is neither: plain alpha.
+        const bool smoke = !cards.additive && !light.glows;
+        mat.blendMode.colorSrcFactor = cards.additive || smoke ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+        mat.blendMode.colorDstFactor = cards.additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         mat.blendMode.colorBlendOp = VK_BLEND_OP_ADD;
-        mat.blendMode.writeMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        mat.blendMode.alphaSrcFactor = VK_BLEND_FACTOR_ONE;    // with no alpha written: premultiplied, and not plain
+        mat.blendMode.alphaDstFactor = VK_BLEND_FACTOR_ZERO;
+        mat.blendMode.alphaBlendOp = VK_BLEND_OP_ADD;
+        mat.blendMode.writeMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+        // The mark of what the camera and mirrors see and bounces do not (isLookedAtOnly in rtx_instance_manager.cpp).
+        mat.textureAlphaOperation  = onlySeen ? DxvkRtTextureOperation::SelectArg1 : mat.textureAlphaOperation;
+        mat.textureAlphaArg2Source = onlySeen ? RtTextureArgSource::TFactor : mat.textureAlphaArg2Source;
         mat.isVertexColorBakedLighting = false;
         mat.updateCachedHash();
 
-        const size_t vertexBytes = cards.vertices.size() * sizeof(FireCards::Vertex), indexBytes = cards.indices.size() * sizeof(uint32_t);
+        const size_t vertexBytes = cardVertices.size() * sizeof(FireCards::Vertex), indexBytes = cards.indices.size() * sizeof(uint32_t);
         DxvkBufferCreateInfo info = {};
         info.size   = vertexBytes + indexBytes;
         info.usage  = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -48976,7 +49164,7 @@ namespace dxvk {
         info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         const Rc<DxvkBuffer> buffer = m_context->m_device->createBuffer(info,
           VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), DxvkMemoryStats::Category::RTXBuffer, "fire light cards");
-        std::memcpy(buffer->mapPtr(0), cards.vertices.data(), vertexBytes);
+        std::memcpy(buffer->mapPtr(0), cardVertices.data(), vertexBytes);
         std::memcpy(buffer->mapPtr(vertexBytes), cards.indices.data(), indexBytes);
 
         DrawCallState card;
@@ -48987,34 +49175,34 @@ namespace dxvk {
         geometry.color0Buffer   = RasterBuffer(vertices, offsetof(FireCards::Vertex, color), sizeof(FireCards::Vertex), VK_FORMAT_B8G8R8A8_UNORM);
         geometry.texcoordBuffer = RasterBuffer(vertices, offsetof(FireCards::Vertex, texcoord), sizeof(FireCards::Vertex), VK_FORMAT_R32G32_SFLOAT);
         geometry.indexCount  = uint32_t(cards.indices.size());
-        geometry.vertexCount = uint32_t(cards.vertices.size());
+        geometry.vertexCount = uint32_t(cardVertices.size());
         geometry.topology  = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         geometry.cullMode  = VK_CULL_MODE_NONE;
         geometry.frontFace = VK_FRONT_FACE_CLOCKWISE;
         geometry.boundingBox = cards.bounds;
         // The same triangles with the same look are the same mesh, moved.
         geometry.hashes[HashComponents::Indices] = XXH3_64bits_withSeed(cards.indices.data(), indexBytes, mat.getHash());
-        geometry.hashes[HashComponents::VertexPosition] = XXH3_64bits(cards.vertices.data(), vertexBytes);
+        geometry.hashes[HashComponents::VertexPosition] = XXH3_64bits(cardVertices.data(), vertexBytes);
         geometry.hashes.precombine(RtxOptions::geometryAssetHashRule().raw());
         card.materialData = mat;
+        card.transformData.isSubViewSkybox = light.sky;
         card.categories.set(InstanceCategories::Particle);
-        card.categories.set(InstanceCategories::ThirdPersonPlayerModel);
-        m_context->EmitCs([card](DxvkContext* ctx) {
-          SceneManager& scene = static_cast<RtxContext*>(ctx)->getSceneManager();
-          DrawCallState draw = card;
-          draw.transformData.viewToProjection = scene.getCamera().getViewToProjection();
-          draw.transformData.worldToView = draw.transformData.objectToView = scene.getCamera().getWorldToView();
-          scene.submitDrawState(ctx, draw, nullptr);
-        });
+        if (onlyLight)
+          card.categories.set(InstanceCategories::ThirdPersonPlayerModel);
+        return card;
+      };
+      if (lookId != 0) {
+        const DrawCallState seen = cardDraw(cards.vertices, false);
+        m_context->EmitCs([seen](DxvkContext* ctx) { submitCards(ctx, seen); });
+        if (!light.vertices.empty())
+          m_context->EmitCs([lit = cardDraw(light.vertices, true)](DxvkContext* ctx) { submitCards(ctx, lit); });
+        if (cards.gunEffect.strength > 0.0f)
+          m_context->EmitCs([seen, cStrength = cards.gunEffect.strength, cFlash = cards.flash, cAt = cards.flashAt, cRamp = cards.ramp,
+                             cId = XXH64_hash_t(reinterpret_cast<uintptr_t>(cards.texture.ptr()))](DxvkContext* ctx) {
+            if (noteMuzzleFlash(ctx, cStrength, seen))
+              lightMuzzleFlash(ctx, cFlash, cAt, cRamp, cId);
+          });
       }
-
-      // Put the game's own state back.
-      m_context->BindFramebuffer();
-      m_context->ApplyBlendState();
-      m_context->ApplyViewportState();
-      const uint32_t depthSlot = st.ps.shader->GetCommonShader()->FindResourceSlot("DepthTexture");
-      if (depthSlot < st.ps.shaderResources.views.size())
-        m_context->BindShaderResource(computeSrvBinding(DxbcProgramType::PixelShader, depthSlot), st.ps.shaderResources.views[depthSlot].ptr());
       return;
     }
 
@@ -49234,6 +49422,7 @@ namespace dxvk {
     }
     s_lastSeenFrame = frameNow;
     s_everSeen = true;
+    m_context->EmitCs([](DxvkContext* ctx) { showHeldFlash(ctx); });   // the frame's particles have all been drawn
 
     auto f32 = [cbBytes](uint32_t off) -> float {
       float v;

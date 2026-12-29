@@ -195,8 +195,16 @@ bool evaluateOpaqueApproximations(
   {
     const uint froxelVolumeHint = portalSpaceToVolumeHint(portalSpace);
 
+    // NV-DXVK: There are no froxels past froxelMaxDistance, and the lookup gives black there. Smoke that far away takes the
+    // light of the last froxels in its direction.
+    SurfaceInteraction froxelInteraction = surfaceInteraction;
+    const vec3 cameraPosition = cameraGetWorldPosition(camera);
+    const vec3 cameraToSurface = surfaceInteraction.position - cameraPosition;
+    froxelInteraction.position = cameraPosition
+      + cameraToSurface * min(1.0f, 0.95f * volumeArgs.froxelMaxDistance / max(length(cameraToSurface), 1.0f));
+
     const vec3 accumulatedOutgoingRadiance = evalVolumetricNEE(VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg, volumeArgs,
-      surfaceInteraction, opaqueSurfaceMaterialInteraction.shadingNormal, froxelVolumeHint);
+      froxelInteraction, opaqueSurfaceMaterialInteraction.shadingNormal, froxelVolumeHint);
 
     // Note: Volume radiance cache assumes isotropic scattering (no directionality), but we want something closer to a "diffuse" distribution for
     // the surface of a particle rather than a volumetric contribution, so we multiply it by 4 here (albedo * 4 * radiance / (4 * pi) = albedo / pi).
