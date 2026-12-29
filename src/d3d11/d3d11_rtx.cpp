@@ -880,7 +880,6 @@ namespace dxvk {
   // without barriers. Occasional torn 32-bit reads are acceptable â€”
   // this is diagnostic-only, not a correctness path.
   volatile uint32_t g_r8Histogram[256] = { 0 };
-
   // NV-DXVK [Engine-derived sky/main cam origins]: published per-frame
   // by the EndFrame [EngineSky] consumer from the trampoline-captured
   // worldToView matrices. Read by SetSkyCategoryFromCb2 to override the
@@ -1887,7 +1886,8 @@ namespace dxvk {
   // The one cull of the game's that is taken out: what is out of view among the objects that move. They are known by the
   // game drawing them, and out of view they still cast shadows, light and reflections. The level and its props come from
   // the engine's own lists, so the game may cull those as it likes.
-  // Two of the four are in the cull functions themselves, which tables of pointers reach as well. All a function does is
+  // The cull of the shadow views is the game's again: nothing is drawn for those (switchGameDrawing).
+  // Two are in the cull functions themselves, which tables of pointers reach as well. All a function does is
   // clear bits of its caller's list, so jumping over that makes it do nothing. The bytes must match, or nothing is written.
   struct CullOffSite {
     uint8_t len;
@@ -1895,8 +1895,10 @@ namespace dxvk {
     const char* what;
   };
   static const CullOffSite kCullOffSites[] = {
+    // The engine's list of all that moves, in the areas that can be seen or not. Those that can't are asked one by one whether
+    // they are to be drawn all the same: now the answer is not looked at.
+    { 2, { 0x74, 0xC5 }, { 0x90, 0x90 }, "the whole list: no jump over what stands where the map says nothing is seen" },
     { 5, { 0xE8, 0x2E, 0x14, 0x00, 0x00 }, { 0x0F, 0x1F, 0x44, 0x00, 0x00 }, "main view: no call of the cull" },
-    { 2, { 0x75, 0xC3 }, { 0xEB, 0xC3 }, "shadow views: jnz -> jmp over the bit clear" },
     { 6, { 0x0F, 0x84, 0x3C, 0xFF, 0xFF, 0xFF }, { 0xE9, 0x3D, 0xFF, 0xFF, 0xFF, 0x90 }, "four at a time: jz -> jmp over the bit clear" },
     { 2, { 0x75, 0xC3 }, { 0xEB, 0xC3 }, "one at a time: jnz -> jmp over the bit clear" },
   };
@@ -2657,6 +2659,44 @@ namespace dxvk {
 
   static void nativePropGatherInstall(uintptr_t site);
 
+  static bool sceneNeedsNoDraws();   // it has the level, props and models from the engine
+
+  // The passes of the game that only its own picture needs: the level itself, and in the sun's shadow maps and the depth
+  // pass the level and the models. Not drawing them starts at the game, which then does not list, sort or record them either.
+  // The game's own switches (console variables) do it, all but the level's: nothing reads r_drawworld.
+  static void switchGameDrawing() {
+    struct Switch { const char* name; int off; EngineSymbols::ConVarHandle at; int was = 0; };
+    static Switch s_switches[] = { { "csm_world_shadows", 0 }, { "csm_renderable_shadows", 0 }, { "r_drawmodelsinzfill", 0 }, { "shadow_maxspotupdates", 0 } };
+    static bool s_found = false, s_off = false;
+    const bool off = sceneNeedsNoDraws();
+    if (!std::exchange(s_found, true)) {
+      EngineSymbols::ModuleView client;
+      EngineSymbols::queryModule("client.dll", client);
+      for (Switch& s : s_switches)
+        Logger::info(str::format("[GameDraws] ", s.name, EngineSymbols::findConVar(client, s.name, s.at) ? str::format(" is ", *s.at.intValue) : std::string(" not found, left alone")));
+    }
+    if (off != s_off) {
+      // The level: every range of its meshes is taken for an empty one. Leaving out R_DrawWorldMeshes as a whole hung the game:
+      // it also starts the job that the next frame waits for, and keeps the textures streaming (2026-12-29).
+      static const uintptr_t s_range = EngineSymbols::resolve(tf2sym::kLevelDrawRange);
+      constexpr uint8_t kIfEmpty[] = { 0x0F, 0x84, 0xC7, 0x00, 0x00, 0x00 }, kAlways[] = { 0x90, 0xE9, 0xC7, 0x00, 0x00, 0x00 };
+      const bool level = s_range != 0u && cullOffWrite(s_range, off ? kIfEmpty : kAlways, off ? kAlways : kIfEmpty, sizeof(kAlways));
+      Logger::info(str::format("[GameDraws] ", off ? "off: the scene needs none" : "on", level ? "" : ", but for the level: not found or other bytes"));
+    }
+    for (Switch& s : s_switches) {
+      if (!s.at.valid()) continue;
+      if (off && *s.at.intValue != s.off) {
+        s.was = *s.at.intValue;
+        *s.at.intValue = s.off;
+        *s.at.floatValue = float(s.off);
+      } else if (!off && s_off) {
+        *s.at.intValue = s.was;
+        *s.at.floatValue = float(s.was);
+      }
+    }
+    s_off = off;
+  }
+
   static void cullOffUpdate() {
     // [GapSampler] lazy start — one detached thread for the process lifetime,
     // created the first time the option reads true so a False conf costs
@@ -2685,6 +2725,7 @@ namespace dxvk {
       s_resolved = true;
     }
     nativePropGatherInstall(s_gather);
+    switchGameDrawing();
     bool allOff = want;
     for (size_t i = 0; i < kCullOffSiteCount; ++i) {
       const CullOffSite& s = kCullOffSites[i];
@@ -2724,10 +2765,13 @@ namespace dxvk {
     return desc;
   }
 
+  static void placeParts(uint32_t call);
+
   // Around the record's own helper, on the thread that draws.
   static void joinReplayEnter(uint64_t recordAddr, const void* helper) {
     const bool wraps = helper == g_qWrapSentinel.load(std::memory_order_relaxed);   // no record, only the queue's end
     studiocall::t_replaying = wraps ? 0u : studiocall::take(recordAddr);
+    placeParts(studiocall::t_replaying);
   }
   static void joinReplayLeave() {
     studiocall::t_replaying = 0u;
@@ -3073,6 +3117,8 @@ namespace dxvk {
     uint32_t skin = 0u;
     uint32_t flags = 0u;
     uint32_t group = 0u;          // of the first of a group: how many calls it is, numbered on from here
+    uint32_t body = 0u, level = 0u;   // which of each body part's models, and at which level of detail
+    std::array<uint64_t, 4> over {};  // the settings behind the colour: materials that replace the model's own
     uint64_t key = 0ull;          // of all that decides how it is drawn, but for its colour and its bones
     std::vector<float> palette;   // 12 per bone
     std::array<float, 4> colour { 1.0f, 1.0f, 1.0f, 1.0f };   // the game's own for this one model, opacity last
@@ -3133,7 +3179,10 @@ namespace dxvk {
     c.skin = *reinterpret_cast<const uint16_t*>(info + 34);
     c.flags = flags;
     c.group = 0u;
+    c.body = num(info, 36);
+    c.level = info[42];
     std::memcpy(c.colour.data(), settings + tf2sym::kStudioColourInSettings, sizeof(c.colour));
+    std::memcpy(c.over.data(), settings + tf2sym::kStudioColourInSettings + sizeof(c.colour), sizeof(c.over));
     c.key = modelKey(info, 48u, settings, flags);   // entity, skin, body, number and detail level are in it
     c.palette.resize(size_t(count) * 12u);
     for (uint32_t i = 0; i < count; ++i) {
@@ -3189,6 +3238,8 @@ namespace dxvk {
     std::memcpy(&c.entity, instance + 72, sizeof(c.entity));
     std::memcpy(&c.entityNumber, instance + 64, sizeof(c.entityNumber));
     keepRealEntity(c);
+    c.level = num(instance, 0);
+    c.body = num(instance, 4);
     std::memcpy(&c.skin, instance + 8, sizeof(c.skin));
     std::memcpy(c.colour.data(), instance + 48, sizeof(c.colour));
     const uint64_t name[6] = { entry[0], entry[1], c.entity, c.entityNumber, *reinterpret_cast<const uint64_t*>(instance), num(instance, 8) };
@@ -3249,8 +3300,11 @@ namespace dxvk {
     // argument further out here than it does on the single-model path.
     NativeModelGroup group;
     notePlaces(count, entries, a6, group);
-    for (NativeModelCall& c : group.models)
+    for (NativeModelCall& c : group.models) {
+      c.flags = a7;
       c.key = modelKey(&c.key, sizeof(c.key), static_cast<const uint8_t*>(a3), a7);
+      std::memcpy(c.over.data(), static_cast<const uint8_t*>(a3) + tf2sym::kStudioColourInSettings + sizeof(c.colour), sizeof(c.over));
+    }
     const uint32_t call = noteModelGroup(group);
     const uint32_t outer = std::exchange(studiocall::t_recording, call);
     studiocall::t_lastRecord = 0u;
@@ -3397,6 +3451,18 @@ namespace dxvk {
   struct NativePartNotes {
     std::mutex mu;
     std::map<std::pair<const uint8_t*, uint64_t>, NativePartNote> parts;   // by model and entity
+    // The last times the engine handed parts over, each with their places. Its number goes with the engine's own records of it
+    // (studiocall), from kFirst on: those of models are smaller.
+    static constexpr uint32_t kFirst = 0x10000u;
+    struct Call { uint32_t number = 0u; std::vector<std::pair<std::pair<const uint8_t*, uint64_t>, std::array<float, 12>>> places; };
+    std::array<Call, 1024> calls;
+    uint32_t made = 0u;
+    Call& call() {
+      Call& c = calls[++made % calls.size()];
+      c.number = kFirst + made;
+      c.places.clear();
+      return c;
+    }
   };
   static NativePartNotes& nativePartNotes() {
     static livestate::LiveStaticBlock<NativePartNotes> s_notes;
@@ -3409,6 +3475,7 @@ namespace dxvk {
   static uint64_t brushDrawWrapper(uint64_t entity, uint64_t proxy, const uint8_t* model, const float* origin, const float* angles, uint32_t flags) {
     using AngleMatrixFn_t = void (*)(const float*, const float*, float*);
     static const auto s_matrix = reinterpret_cast<AngleMatrixFn_t>(EngineSymbols::resolve(tf2sym::kAngleMatrix));
+    uint32_t call = 0u;
     if (s_matrix != nullptr && model != nullptr && origin != nullptr && angles != nullptr) {
       alignas(16) float a[4] = { angles[0], angles[1], angles[2], 0.0f };
       alignas(16) std::array<float, 12> m;
@@ -3416,14 +3483,21 @@ namespace dxvk {
       NativePartNotes& notes = nativePartNotes();
       std::lock_guard<std::mutex> lk(notes.mu);
       // One noted from the engine's list (brushListWrapper) has no entity, and stays that one: two would be shown twice.
-      NativePartNote& p = notes.parts[{ model, notes.parts.count({ model, 0ull }) != 0u ? 0ull : entity }];
+      const std::pair<const uint8_t*, uint64_t> name { model, notes.parts.count({ model, 0ull }) != 0u ? 0ull : entity };
+      NativePartNotes::Call& c = notes.call();
+      c.places.push_back({ name, m });
+      call = c.number;
+      NativePartNote& p = notes.parts[name];
       std::memcpy(&p.first, model + 328, sizeof(p.first));
       std::memcpy(&p.count, model + 332, sizeof(p.count));
       p.number = model[4] == '*' ? std::atoi(reinterpret_cast<const char*>(model) + 5) : 0;
       if (p.n == 0u || p.at[(p.n - 1u) % p.at.size()] != m)
         p.at[p.n++ % p.at.size()] = m;
     }
-    return g_brushDrawTramp(entity, proxy, model, origin, angles, flags);
+    const uint32_t outer = std::exchange(studiocall::t_recording, call);
+    const uint64_t r = g_brushDrawTramp(entity, proxy, model, origin, angles, flags);
+    studiocall::t_recording = outer;
+    return r;
   }
 
   // The same for the parts the engine draws from a list. An entry is 40 bytes: +0 its matrix, +8 its model.
@@ -3431,9 +3505,12 @@ namespace dxvk {
   static BrushListFn_t g_brushListTramp = nullptr;
 
   static uint64_t brushListWrapper(uint64_t self, uint64_t context, int32_t count, const uint8_t* list) {
+    uint32_t call = 0u;
     {
       NativePartNotes& notes = nativePartNotes();
       std::lock_guard<std::mutex> lk(notes.mu);
+      NativePartNotes::Call& c = notes.call();
+      call = c.number;
       for (int32_t i = 0; list != nullptr && i < count; ++i) {
         const auto* const matrix = *reinterpret_cast<const float* const*>(list + size_t(i) * 40u);
         const auto* const model = *reinterpret_cast<const uint8_t* const*>(list + size_t(i) * 40u + 8u);
@@ -3444,6 +3521,7 @@ namespace dxvk {
         auto p = notes.parts.lower_bound({ model, 0ull });
         if (p == notes.parts.end() || p->first.first != model)
           p = notes.parts.emplace(std::make_pair(model, 0ull), NativePartNote()).first;
+        c.places.push_back({ p->first, m });
         NativePartNote& n = p->second;
         std::memcpy(&n.first, model + 328, sizeof(n.first));
         std::memcpy(&n.count, model + 332, sizeof(n.count));
@@ -3452,7 +3530,10 @@ namespace dxvk {
           n.at[n.n++ % n.at.size()] = m;
       }
     }
-    return g_brushListTramp(self, context, count, list);
+    const uint32_t outer = std::exchange(studiocall::t_recording, call);
+    const uint64_t r = g_brushListTramp(self, context, count, list);
+    studiocall::t_recording = outer;
+    return r;
   }
 
   static void brushDrawPatch(uintptr_t fn, const uint8_t (&kPro)[5], void* wrapper, void** original);
@@ -3674,8 +3755,6 @@ namespace dxvk {
       const uint32_t cores = std::max(4u, std::thread::hardware_concurrency());
       const uint32_t workers = RtxOptions::Jobs::workers();
       jobs::start(workers != 0u ? std::min(workers, cores - 2u) : cores - 2u);
-      if (RtxOptions::Jobs::selfTest())
-        jobs::selfTest();
     }
 
     // --- D3D11 sensible defaults (Default layer = lowest priority) ---
@@ -4020,8 +4099,10 @@ namespace dxvk {
   static bool nativeMarkNote(const D3D11ContextState& st, uint32_t frame, UINT indexCount, UINT startIndex, INT baseVertex);
   static bool nativeGroupNote(const D3D11ContextState& st, uint32_t frame, UINT copies, UINT startInstance);
   static uint32_t g_heldShieldFrame = 0;   // the last one that drew a shield with the gun's camera; frame thread only
-  static void setDrawState(const D3D11ContextState& st);
-  static void modelIsListed();     // it is of a prop from the engine's list, or of a group of them
+  static void setDrawState(D3D11Rtx* rtx, const D3D11ContextState& st);
+  static bool cameraFloats(const D3D11ContextState& st, const char* field, float* v, size_t count);
+  static void noteGameTime(const D3D11ContextState& st);   // water, shields and flames move by it
+  static void modelIsListed();    // it is of a prop from the engine's list, or of a group of them
   static void modelNeedsDraws();   // the model call being drawn, if one is, has to be drawn every frame
   static UINT s_drawStartInstance = 0u;   // of the draw being looked at, if it is of a group
   static bool drawsInstance(const D3D11ContextState& st, float (&instance)[28], Vector3& where, UINT startInstance = 0u);
@@ -4112,7 +4193,7 @@ namespace dxvk {
     const D3D11ContextState& st = m_context->m_state;
     const uint32_t frame = gameFrame();
     const bool depthOnly = isDepthOnlyDraw(st);
-    setDrawState(st);
+    setDrawState(this, st);
     if (depthOnly && m_compositeOutputPending == nullptr)
       return DrawUse::Unused;
 
@@ -4165,6 +4246,42 @@ namespace dxvk {
     return st.om.depthStencilView != nullptr && (ds == nullptr || (ds->Desc()->DepthEnable && ds->Desc()->DepthFunc != D3D11_COMPARISON_ALWAYS));
   }
 
+  // Something of the scene is in this view: a draw of it, or a model placed from its call. What comes once a frame is read
+  // from the constants of the view.
+  void D3D11Rtx::beginScene() {
+    if (s_presentBlocked.load(std::memory_order_relaxed))
+      return;
+    const D3D11ContextState& st = m_context->m_state;
+    const uint32_t frame = gameFrame();
+    ++m_drawCallID;
+    m_remixActiveThisFrame.store(true, std::memory_order_release);
+    if (RtxOptions::useEngineSun())
+      CaptureEngineSunFromCb();
+    SubmitEngineLights();
+    float at[3];
+    if (!cameraFloats(st, "c_cameraOrigin", at, 3))
+      return;
+    const float maxDepth = st.rs.viewports[0].MaxDepth;
+    // How the game's depth is made, for prepareDepth: the main camera's, not the gun's or the 3D sky's.
+    if (maxDepth > 0.99f && !isSkyCamera(at)) {
+      captureEngineFog(st, frame, m_lastFanoutCamOrigin);
+      float zNear = 0.0f, maxZ = 0.0f;
+      if (m_sceneDepthFrame != frame && cameraFloats(st, "c_zNear", &zNear, 1) && cameraFloats(st, "c_viewportMaxZ", &maxZ, 1) && zNear > 0.0f && maxZ > 0.0f) {
+        m_sceneDepthFrame = frame;
+        m_sceneNear = zNear;
+        m_sceneMaxZ = maxZ;
+        noteGameTime(st);
+      }
+    }
+    // The pilot's eye, from what is drawn in the hand. Riding a Titan, the frame's camera is not where the pilot looks from.
+    if (maxDepth <= 0.08f) {
+      tf2::g_pilotEyeX.store(at[0], std::memory_order_relaxed);
+      tf2::g_pilotEyeY.store(at[1], std::memory_order_relaxed);
+      tf2::g_pilotEyeZ.store(at[2], std::memory_order_relaxed);
+      tf2::g_pilotEyeValid.store(true, std::memory_order_relaxed);
+    }
+  }
+
   void D3D11Rtx::takeDraw(const GameDraw& d) {
     ++m_rawDrawCount;
     if (s_presentBlocked.load(std::memory_order_relaxed))
@@ -4195,29 +4312,7 @@ namespace dxvk {
     if (use == DrawUse::Screen)
       modelNeedsDraws();
     if (use == DrawUse::Scene) {
-      ++m_drawCallID;
-      m_remixActiveThisFrame.store(true, std::memory_order_release);
-      // The game's sun and lamps, once per frame each: both are read from what a draw of the scene has bound.
-      if (RtxOptions::useEngineSun())
-        CaptureEngineSunFromCb();
-      SubmitEngineLights();
-      // How the game's depth is made, for prepareDepth: the main camera's, not the gun's or the 3D sky's.
-      float at[3], zNear = 0.0f, maxZ = 0.0f;
-      if (psc != nullptr && m_sceneDepthFrame != gameFrame() && m_context->m_state.rs.viewports[0].MaxDepth > 0.99f
-          && psPerCameraFloats(m_context->m_state, "c_cameraOrigin", at, 3) && !isSkyCamera(at)
-          && psPerCameraFloat(m_context->m_state, "c_zNear", zNear) && psPerCameraFloat(m_context->m_state, "c_viewportMaxZ", maxZ)) {
-        m_sceneDepthFrame = gameFrame();
-        m_sceneNear = zNear;
-        m_sceneMaxZ = maxZ;
-      }
-    }
-    // The pilot's eye, from what is drawn in the hand. Riding a Titan, the frame's camera is not where the pilot looks from.
-    float eye[3];
-    if (use == DrawUse::Scene && m_context->m_state.rs.viewports[0].MaxDepth <= 0.08f && psPerCameraFloats(m_context->m_state, "c_cameraOrigin", eye, 3)) {
-      tf2::g_pilotEyeX.store(eye[0], std::memory_order_relaxed);
-      tf2::g_pilotEyeY.store(eye[1], std::memory_order_relaxed);
-      tf2::g_pilotEyeZ.store(eye[2], std::memory_order_relaxed);
-      tf2::g_pilotEyeValid.store(true, std::memory_order_relaxed);
+      beginScene();
     }
     // Before the first object of a frame, the frame before says whether this one is traced or is a menu. Shadow maps, the
     // game's depth pass and its ambient occlusion come there. The last is made of quads that look like the HUD's.
@@ -4243,10 +4338,8 @@ namespace dxvk {
   }
 
   void D3D11Rtx::OnDrawIndexed(UINT indexCount, UINT startIndex, INT baseVertex) {
-    if (!s_presentBlocked.load(std::memory_order_relaxed)) {
-      captureEngineFog(m_context->m_state, gameFrame(), m_lastFanoutCamOrigin);
+    if (!s_presentBlocked.load(std::memory_order_relaxed))
       noteSkyFog(m_context->m_state);
-    }
     takeDraw(GameDraw { true, indexCount, startIndex, baseVertex });
   }
 
@@ -4955,65 +5048,6 @@ namespace dxvk {
         && psc->ReadsCBField("CBufCommonPerCamera", "c_maxLightingValue");
   }
 
-  // [NativeFeed.mat]: what one prop shader reads and how the engine set up its draw. Read only.
-  static void nativeMaterialProbe(const D3D11ContextState& st) {
-    const auto line = [&](const char* stage, const D3D11CommonShader* sc, const auto& cbs, const auto& views) {
-      if (sc == nullptr) return;
-      const std::string name = sc->GetName();
-      std::string o = str::format("[NativeFeed.mat] ", stage, "=", name, " tex{");
-      for (const auto& r : sc->GetResourceNamesAndSlots()) {
-        if (r.second >= views.size() || r.first.find("ampler") != std::string::npos) continue;
-        D3D11ShaderResourceView* v = views[r.second].ptr();
-        const Rc<DxvkImageView> iv = v != nullptr ? v->GetImageView() : nullptr;
-        o += str::format(r.first, "@t", r.second, "=");
-        if (iv == nullptr) { o += v != nullptr ? "buffer " : "none "; continue; }
-        const auto& ii = iv->image()->info();
-        o += str::format(ii.extent.width, "x", ii.extent.height, "/f", uint32_t(iv->info().format), "/", std::hex, uint64_t(iv->image()->getHash()), std::dec, " ");
-      }
-      o += "} cb{";
-      for (const auto& c : sc->GetCBufferNamesAndSlots()) {
-        if (c.second >= cbs.size()) continue;
-        const auto& b = cbs[c.second];
-        const D3D11CbufferInfo* info = sc->FindCBuffer(c.first);
-        const uint8_t* p = nullptr; size_t len = 0;
-        if (b.buffer != nullptr) {
-          p = stagedCbBytes(b.buffer.ptr(), len);
-          const auto& imm = b.buffer->GetImmutableData();
-          if (p == nullptr && !imm.empty()) { p = imm.data(); len = imm.size(); }
-        }
-        o += str::format(c.first, "@b", c.second, p != nullptr ? ":" : "(no bytes):");
-        for (const auto& f : info->fields) {
-          if (!f.second.used) continue;
-          o += str::format(" ", f.first);
-          const size_t at = size_t(b.constantOffset) * 16 + f.second.offset;
-          if (p == nullptr || at + f.second.size > len) continue;
-          float v[4] = {};
-          std::memcpy(v, p + at, std::min<size_t>(sizeof(v), f.second.size));
-          o += str::format("=", v[0]);
-          for (size_t i = 1; i < 4 && i * 4 < f.second.size; ++i) o += str::format(",", v[i]);
-        }
-        o += "; ";
-      }
-      Logger::warn(o + "}");
-    };
-    line("ps", st.ps.shader->GetCommonShader(), st.ps.constantBuffers, st.ps.shaderResources.views);
-    if (st.vs.shader != nullptr)
-      line("vs", st.vs.shader->GetCommonShader(), st.vs.constantBuffers, st.vs.shaderResources.views);
-    D3D11_BLEND_DESC1 b = {}; D3D11_DEPTH_STENCIL_DESC d = {};
-    if (st.om.cbState != nullptr) st.om.cbState->GetDesc1(&b);
-    if (st.om.dsState != nullptr) st.om.dsState->GetDesc(&d);
-    std::string rt;
-    for (const auto& v : st.om.renderTargetViews) {
-      if (v == nullptr || v->GetImageView() == nullptr) continue;
-      const auto& ii = v->GetImageView()->image()->info();
-      rt += str::format(ii.extent.width, "x", ii.extent.height, "/f", uint32_t(ii.format), "/s", uint32_t(ii.sampleCount), " ");
-    }
-    Logger::warn(str::format("[NativeFeed.mat] state blend=", b.RenderTarget[0].BlendEnable, " src=", uint32_t(b.RenderTarget[0].SrcBlend),
-      " dst=", uint32_t(b.RenderTarget[0].DestBlend), " write=", uint32_t(b.RenderTarget[0].RenderTargetWriteMask), " a2c=", b.AlphaToCoverageEnable,
-      " sampleMask=", st.om.sampleMask, " depth=", d.DepthEnable, " depthWrite=", uint32_t(d.DepthWriteMask), " depthFunc=", uint32_t(d.DepthFunc),
-      " stencil=", d.StencilEnable, " rt{", rt, "}"));
-  }
-
   // [NativeFeed]: static props placed from the engine's own list instead of from
   // what this view happened to draw, each from the engine's own mesh and material.
   struct NativePropOptions {
@@ -5021,8 +5055,8 @@ namespace dxvk {
                "TF2 only. Place every static prop from the engine's own list that is within its fade distance, at its best detail\n"
                "level, whether or not the view drew it. Off: only what the game drew.");
     RTX_OPTION("rtx", bool, skipKnownModels, true,
-               "TF2 only. The game does not draw a model that the scene has from its call alone. It is drawn once in 16 frames, and when\n"
-               "anything about the call changes, to see whether that is still so. Off: every model is drawn, and its draws dropped.");
+               "TF2 only. The game does not draw what the scene has from the engine itself: the level, models placed from their calls,\n"
+               "and all of the depth pass and the sun's shadow maps. Off: it draws them, and the draws are dropped.");
   };
 
   // What the engine lists: every static prop, and which mesh each vertex buffer is.
@@ -5715,6 +5749,7 @@ namespace dxvk {
     std::deque<NativeWorldPart> parts;
     std::vector<uint16_t> partOf;               // by vertex: 1 + the first of `parts` that has it, 0 if none does
     std::vector<NativeWorldPart*> partsSeen;    // this frame's
+    uint32_t partPlaced = 0u;                   // from the engine's own calls
     uint32_t partSkipped = 0u, partLost = 0u;   // draws of parts: not needed; of a place the engine did not give
     const void* meshes = nullptr;               // the engine's table these were made from
     Com<ID3D11Buffer> vertices;                 // the engine's vertex buffer its draws bind. Held: its address says which level this is
@@ -5895,6 +5930,18 @@ namespace dxvk {
       Com<ID3D11ShaderResourceView> screenMask;     // of a Titan's windscreen: see NativeMaterial
     };
     std::map<std::tuple<uint64_t, uint32_t, const void*, uint32_t, const void*, const void*>, Object> objects;   // entity, its number, header, skin, vertices, shader
+    using Entry = decltype(objects)::value_type;
+    // The ones without an entity that nearestEffect may choose from, by kind: of 1800 known ones it looked at all, for each
+    // effect of a frame (2026-12-29: 5% of the thread).
+    std::unordered_map<uint64_t, std::vector<Entry*>> recent;
+    static uint64_t kindOf(const void* header, uint32_t skin, const void* vb, const void* ps) {
+      const uint64_t of[] = { uint64_t(header), skin, uint64_t(vb), uint64_t(ps) };
+      return XXH3_64bits(of, sizeof(of));
+    }
+    void noteRecent(Entry& o) {
+      const auto& [entity, number, header, skin, vb, ps] = o.first;
+      if (entity == 0ull && header != nullptr && o.second.unseen <= 2u) recent[kindOf(header, skin, vb, ps)].push_back(&o);
+    }
     std::vector<Object*> seen;   // this frame's
     uint32_t effects = 0u;       // how many numbers were given to models without an entity
     uint32_t groupSkipped = 0u, groupKept = 0u, groupLost = 0u;   // draws of groups: not needed; of a mesh that needs its draw; with a copy not found
@@ -5922,8 +5969,10 @@ namespace dxvk {
     const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
     std::pair<uint32_t, NativeModelFeed::Object*> best { 0u, nullptr };
     float nearest = 512.0f * 512.0f;
-    for (auto& o : mf.objects) {
-      if (std::get<0>(o.first) != 0ull) break;   // those without an entity come first
+    const auto kind = mf.recent.find(NativeModelFeed::kindOf(c.header, c.skin, vb, ps));
+    if (kind == mf.recent.end()) return best;
+    for (NativeModelFeed::Entry* const entry : kind->second) {
+      auto& o = *entry;
       if (std::get<2>(o.first) != c.header || std::get<3>(o.first) != c.skin || std::get<4>(o.first) != vb || std::get<5>(o.first) != ps) continue;
       if (o.second.unseen == 0u) {   // this frame's
         if (o.second.call == c.number) return { std::get<1>(o.first), &o.second };   // another draw of the same one
@@ -6066,8 +6115,9 @@ namespace dxvk {
     std::unordered_map<uint64_t, ModelMemo> memos;
     std::vector<ModelMemo*> mine;   // one per model of the call, none while no call runs
     uint32_t call = 0u;
-    const D3D11ContextState* state = nullptr;   // the context's that draws, once it has
-    uint32_t calls = 0u, skipped = 0u, depth = 0u, fresh = 0u, due = 0u, impure = 0u, empty = 0u;   // for the log
+    D3D11Rtx* rtx = nullptr;                    // of the context that draws, once it has,
+    const D3D11ContextState* state = nullptr;   // and that context's
+    uint32_t calls = 0u, placed = 0u, skipped = 0u, depth = 0u, fresh = 0u, due = 0u, impure = 0u, empty = 0u;   // for the log
     std::map<std::string, uint32_t> why;        // the draws that are needed. For the log
     void spoil(const char* reason) {
       if (mine.empty()) return;
@@ -6110,8 +6160,15 @@ namespace dxvk {
     }
     modelRun().spoil(str::format("not known: ps ", ps != nullptr ? ps->GetCommonShader()->GetName().substr(0, 11) : std::string("none"), into).c_str());
   }
-  static void setDrawState(const D3D11ContextState& st) {
+  static void setDrawState(D3D11Rtx* rtx, const D3D11ContextState& st) {
+    modelRun().rtx = rtx;
     modelRun().state = &st;
+  }
+  static bool sceneNeedsNoDraws() {
+    return NativePropOptions::skipKnownModels() && NativePropOptions::nativeStaticProps() && !nativeFeed().props.empty() && !nativeWorldFeed().records.empty();
+  }
+  static void noteGameTime(const D3D11ContextState& st) {
+    cameraFloats(st, "c_gameTime", &nativeWorldFeed().gameTime, 1);
   }
   static void modelIsListed() {
     for (ModelMemo* m : modelRun().mine) m->listed = true;
@@ -6172,7 +6229,9 @@ namespace dxvk {
     const bool tinted = !seeThrough && psc->ReadsCBField("CBufModelInstance", "c_modelInst") && psc->FindResourceSlot("emissiveTexture") != UINT32_MAX;
     const auto objectOf = [&](const NativeModelCall& c) -> NativeModelFeed::Object& {
       const uint32_t number = c.entity != 0ull ? c.entityNumber : effectNumber(mf, c, vb, ps);
-      NativeModelFeed::Object& o = mf.objects[{ c.entity, number, c.header, c.skin, vb, ps }];
+      const auto [entry, isNew] = mf.objects.try_emplace({ c.entity, number, c.header, c.skin, vb, ps });
+      if (isNew) mf.noteRecent(*entry);
+      NativeModelFeed::Object& o = entry->second;
       if (o.call != c.number) {
         const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
         o.step = o.tried ? (at - o.at) / float(std::max(o.unseen, 1u)) : Vector3();
@@ -6326,7 +6385,41 @@ namespace dxvk {
     return true;
   }
 
+  // The moving parts of the level that the engine's record of this number is of, where that call put them.
+  static void placeParts(uint32_t call) {
+    ModelRun& run = modelRun();
+    float origin[3];
+    if (call < NativePartNotes::kFirst || run.state == nullptr || !NativePropOptions::nativeStaticProps()
+        || !cameraFloats(*run.state, "c_cameraOrigin", origin, 3) || isSkyCamera(origin))
+      return;
+    bool any = false;
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> feed(nf.mu);
+    nf.begin(D3D11Rtx::gameFrame());
+    {
+      NativePartNotes& notes = nativePartNotes();
+      std::lock_guard<std::mutex> lk(notes.mu);
+      const NativePartNotes::Call& c = notes.calls[(call - NativePartNotes::kFirst) % notes.calls.size()];
+      if (c.number != call)
+        return;
+      NativeWorldFeed& wf = nativeWorldFeed();
+      for (const auto& [name, at] : c.places)
+        for (NativeWorldPart& part : wf.parts) {
+          if (part.model != name.first || part.entity != name.second || (part.seen && part.at == at)) continue;
+          part.at = at;
+          if (!std::exchange(part.seen, true)) wf.partsSeen.push_back(&part);
+          ++wf.partPlaced;
+          any = true;
+        }
+    }
+    if (any) {   // for the first record of the call: the others find it placed
+      nativeNoteView(nf, *run.state);
+      run.rtx->beginScene();
+    }
+  }
+
   // True: all models of this call are in the scene without their draws.
+  static const char* placeCalls(uint32_t call, uint32_t count);
   static bool modelsKnown(uint32_t call, uint32_t pass) {
     ModelRun& run = modelRun();
     NativeModelFeed& mf = nativeModelFeed();
@@ -6382,7 +6475,13 @@ namespace dxvk {
         m.listed = m.tinted = false;
         m.pure = true;
       }
-      return false;
+      if (const char* const why = placeCalls(call, count)) {
+        ++run.why[str::format("call: ", why)];
+        return false;
+      }
+      run.mine.clear();
+      ++run.placed;
+      return true;
     }
     for (const auto& [o, number] : s_here) {
       const NativeModelCall& c = mc.ring[number % mc.ring.size()];
@@ -6412,12 +6511,173 @@ namespace dxvk {
       ++run.depth;
       return true;
     }
-    if (call == 0u || !NativePropOptions::skipKnownModels() || !NativePropOptions::nativeStaticProps() || nativeFeed().props.empty())
+    if (call == 0u || !NativePropOptions::skipKnownModels() || !NativePropOptions::nativeStaticProps())
       return false;
-    return modelsKnown(call, nativeFeed().pass);
+    NativeFeed& nf = nativeFeed();
+    std::lock_guard<std::mutex> lk(nf.mu);
+    nf.begin(D3D11Rtx::gameFrame());
+    if (nf.props.empty() || !modelsKnown(call, nf.pass))
+      return false;
+    if (run.state != nullptr) {
+      nativeNoteView(nf, *run.state);
+      run.rtx->beginScene();
+    }
+    return true;
   }
+  // The meshes a call draws, from the model itself: of each body part the model its body says, at the call's level.
+  static void nativeCallMeshes(const NativeModelCall& c, std::vector<NativeMeshEntry>& out) {
+    const auto num = [](const uint8_t* p, size_t offset) { return *reinterpret_cast<const int32_t*>(p + offset); };
+    const auto at = [](const uint8_t* p, size_t offset) { return *reinterpret_cast<const uint8_t* const*>(p + offset); };
+    const uint8_t* const h = c.header;
+    const auto* const skins = reinterpret_cast<const int16_t*>(h + num(h, 232)) + size_t(c.skin) * size_t(num(h, 224));
+    const auto* const materials = reinterpret_cast<void* const*>(at(c.meshes, 40));
+    const int level = std::clamp(int(c.level), num(c.meshes, 0), num(c.meshes, 4) - 1);
+    const uint8_t* const table = at(at(c.meshes, 8), size_t(level) * 16u);
+    out.clear();
+    for (int part = 0; part < num(h, 236); ++part) {
+      const uint8_t* const body = h + num(h, 240) + part * 16;
+      if (num(body, 4) <= 0) continue;
+      const uint8_t* const model = body + num(body, 12) + (int(c.body) / std::max(num(body, 8), 1)) % num(body, 4) * 148;
+      for (int k = 0; k < num(model, 72); ++k) {
+        const uint8_t* const mesh = model + num(model, 76) + k * 116;
+        const uint8_t* const data = table + num(mesh, 32) * 16;
+        for (int n = 0; n < num(data, 0); ++n) {
+          const auto* const rec = reinterpret_cast<const NativeMeshRec*>(at(data, 8) + n * 88);
+          if (rec->vb != nullptr) out.push_back({ materials[skins[num(mesh, 0)]], nullptr, rec, nullptr });
+        }
+      }
+    }
+  }
+
   static void leaveModel() {
     modelRun().mine.clear();
+  }
+
+  // A value of the camera whose view is being drawn. The engine binds its constants once per view, so they are there before
+  // the first draw of it, when the bound shader may still be of something else: hence the place, kept from one that names it.
+  static bool cameraFloats(const D3D11ContextState& st, const char* field, float* v, size_t count) {
+    static std::unordered_map<std::string, D3D11CommonShader::CBFieldLoc> s_at;   // the thread that draws only
+    static const void* s_buffer = nullptr;
+    if (st.ps.shader != nullptr) {
+      if (const auto loc = st.ps.shader->GetCommonShader()->FindCBField("CBufCommonPerCamera", field);
+          loc && loc->slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+        s_at[field] = *loc;
+        s_buffer = st.ps.constantBuffers[loc->slot].buffer.ptr();
+      }
+    }
+    const auto at = s_at.find(field);
+    if (at == s_at.end()) return false;
+    const auto& cb = st.ps.constantBuffers[at->second.slot];
+    if (cb.buffer == nullptr || cb.buffer.ptr() != s_buffer) return false;
+    size_t size = 0;
+    const uint8_t* bytes = stagedCbBytes(cb.buffer.ptr(), size);
+    if (bytes == nullptr) {
+      bytes = reinterpret_cast<const uint8_t*>(cb.buffer->GetMappedSlice().mapPtr);
+      size = cb.buffer->Desc()->ByteWidth;
+    }
+    const size_t offset = size_t(cb.constantOffset) * 16 + at->second.offset;
+    if (bytes == nullptr || offset + count * sizeof(float) > size) return false;
+    std::memcpy(v, bytes + offset, count * sizeof(float));
+    return std::all_of(v, v + count, [](float f) { return std::isfinite(f); });
+  }
+
+  // Puts the models of a call in the scene from the call itself: its meshes, materials and colour, and the camera of the view.
+  // Null when all are, so the engine need not draw it. Otherwise why not, and nothing has been put there.
+  // Checked against the draws in sp_tday 2026-12-29: the same meshes, detail level, depth range and sky for each of 60,000 calls.
+  static const char* placeCalls(uint32_t call, uint32_t count) {
+    struct Wanted { uint32_t k; NativeMeshEntry mesh; ID3D11PixelShader* ps; bool seeThrough, painted; float camera[19]; };
+    static std::vector<Wanted> s_wanted;
+    static std::vector<NativeMeshEntry> s_meshes;
+    s_wanted.clear();
+    ModelRun& run = modelRun();
+    NativeModelFeed& mf = nativeModelFeed();
+    const NativeFeed& nf = nativeFeed();
+    NativeModelCalls& mc = nativeModelCalls();
+    const D3D11ContextState* const st = run.state;
+    float origin[3];
+    if (st == nullptr || !cameraFloats(*st, "c_cameraOrigin", origin, 3)) return "no camera";
+    const float maxDepth = st->rs.viewports[0].MaxDepth;
+    const bool front = maxDepth < 0.99f, sky = !front && isSkyCamera(origin);
+    if (sky && g_engineSkyMainAnchorValid == 0u) return "place of the sky not known";
+    for (uint32_t k = 0; k < count; ++k) {
+      const NativeModelCall& c = mc.ring[(call + k) % mc.ring.size()];
+      const uint32_t kind = uint32_t(c.over[2]);   // 0: its own materials, 3: for its depth
+      if (kind == 3u) continue;
+      if (kind != 0u || c.over[0] != 0ull || c.over[1] != 0ull) return "other materials";
+      nativeCallMeshes(c, s_meshes);
+      Matrix4 place;
+      place[3] = Vector4(c.palette[3], c.palette[7], c.palette[11], 1.0f);
+      for (const NativeMeshEntry& e : s_meshes) {
+        const auto material = nativeMeshMaterial(e, nullptr, nullptr, true);
+        if (material == nullptr) return "old material";
+        const bool seeThrough = material->blended();
+        // An entity's solid and see-through calls give the same objects. Of what has none the second would be another object.
+        if (c.entity == 0ull && (c.flags & (seeThrough ? 2u : 1u)) == 0u) continue;
+        ID3D11PixelShader* const ps = material->pixelShaders[2 * material->pixelVariant()];
+        if (ps == nullptr) return "no shader";
+        const D3D11CommonShader* const psc = static_cast<D3D11PixelShader*>(ps)->GetCommonShader();
+        if (psc == nullptr || !psc->HasColorOutput() || (psc->WritesCoverageMask() && !isDitherFadeShading(psc))) continue;   // as in nativeModelNote
+        if (front && (drawsCockpitScreen(psc) || (seeThrough && psc->FindResourceSlot("uvDistortion2Texture") != UINT32_MAX)))
+          return "windscreen or held shield";   // the first needs a mask that is bound for its draw, the second noteHeldShield
+        const auto part = nf.parts.find(static_cast<ID3D11Buffer*>(e.mesh->vb));
+        const int prop = part != nf.parts.end() ? nf.find(part->second.model, place) : -1;
+        if (prop >= 0) {
+          if (sky || !nf.inScene(prop, part->second, seeThrough)) return "listed prop";
+          run.mine[k]->listed = true;
+          continue;
+        }
+        Wanted w { k, e, ps, seeThrough, false, {} };
+        auto* const vs = static_cast<D3D11VertexShader*>(material->vertexShaders[material->pixelVariant() == 2 ? 20 : 28]);
+        if (sky) {
+          w.painted = vs != nullptr && !vs->GetCommonShader()->WritesNonSystemColor() && psc->FindResourceSlot("s_globalLights") == UINT32_MAX && !e.mesh->normals();   // drawsPainted
+        } else if (front) {
+          const auto at = ownFovCamera(vs, maxDepth);
+          if (!at || !cameraFloats(*st, "c_cameraOrigin", w.camera, 19)) return "in front, no camera";
+        }
+        s_wanted.push_back(w);
+      }
+    }
+    if (std::any_of(s_wanted.begin(), s_wanted.end(), [](const Wanted& w) { return w.painted; }))
+      captureSkyFog(*st);   // as noteSkyFog does for a draw
+    for (const Wanted& w : s_wanted) {
+      const NativeModelCall& c = mc.ring[(call + w.k) % mc.ring.size()];
+      auto* const vb = static_cast<ID3D11Buffer*>(w.mesh.mesh->vb);
+      const Vector3 at(c.palette[3], c.palette[7], c.palette[11]);
+      uint64_t entity = c.entity;
+      if (entity != 0ull) {   // two copies of one name in different places are two objects
+        const auto known = mf.objects.find({ entity, c.entityNumber, c.header, c.skin, vb, w.ps });
+        if (known != mf.objects.end() && known->second.unseen == 0u && known->second.call != c.number && lengthSqr(known->second.at - at) > 0.05f * 0.05f)
+          entity = 0ull;
+      }
+      const uint32_t number = entity != 0ull ? c.entityNumber : effectNumber(mf, c, vb, w.ps);
+      const auto [entry, isNew] = mf.objects.try_emplace({ entity, number, c.header, c.skin, vb, w.ps });
+      if (isNew) mf.noteRecent(*entry);
+      NativeModelFeed::Object& o = entry->second;
+      if (o.call != c.number) {
+        o.step = o.tried ? (at - o.at) / float(std::max(o.unseen, 1u)) : Vector3();
+        o.at = at;
+        o.pose = o.unseen > 1u ? 0ull : o.pose;
+      }
+      if (!std::exchange(o.tried, true)) {
+        o.mesh = w.mesh;
+        o.usable = true;
+        const uint64_t owner[4] = { entity, number, reinterpret_cast<uint64_t>(c.header), c.skin };
+        o.owner = XXH64(owner, sizeof(owner), 0ull);
+      }
+      o.seeThrough = w.seeThrough;
+      o.linear = true;
+      o.call = c.number;
+      o.unseen = 0u;
+      o.sky = sky;
+      o.painted = w.painted;
+      o.maxDepth = maxDepth;
+      std::copy_n(w.camera, 19, o.camera);
+      mf.seen.push_back(&o);
+      run.put(w.k, &o, vb, w.ps);
+    }
+    if (front)   // its camera moves by itself, so it is placed anew every frame
+      for (ModelMemo* const m : run.mine) m->pure = false;
+    return nullptr;
   }
 
   static std::atomic<uint64_t> g_modelWorkers[4];   // the engine's own, by the filter that stands for each: 0 for single models
@@ -7407,7 +7667,7 @@ namespace dxvk {
       NativeFeed::Record& r = o->record;
       if (!std::exchange(o->made, true)) {
         r.model = NativeModelFeed::kModel;
-        o->usable = nativeMeshRecord(o->mesh, 0x4D4F44454Cull, o->owner, r, buildMaterial, o->ps, o->vs);
+        o->usable = nativeMeshRecord(o->mesh, 0x4D4F44454Cull, o->owner, r, buildMaterial, o->ps, o->vs, o->ps == nullptr);
         r.dcs.modifyTransformData().isFanoutBatch = r.dcs.modifyTransformData().isEngineListed = false;
         r.dcs.modifyTransformData().stablePropId = r.dcs.residentKey;
         if (o->usable && o->sky) {   // seen by the sky's own camera, so what the main one sees says nothing
@@ -7421,6 +7681,7 @@ namespace dxvk {
       if (!shown.insert(r.dcs.residentKey).second) continue;
       if (o->seeThrough) r.material->colour = twoTextureOf(*r.material) != nullptr ? o->tint : o->linear ? linearColour(c.colour) : c.colour;
       else if (std::strstr(r.material->shaderName, "ntcolme") != nullptr) {
+        if (o->ps == nullptr) o->tint = linearColour(c.colour);   // placed from its call
         r.material->colour = { o->tint[0], o->tint[1], o->tint[2], 1.0f };
         if (log) glows += str::format("\n  glow of ", reinterpret_cast<const char*>(c.header) + 16, " ", r.material->name, " colour=", o->tint[0], ",", o->tint[1], ",", o->tint[2]);
       }
@@ -7431,21 +7692,34 @@ namespace dxvk {
     }
     const size_t drawn = mf.seen.size();
     mf.seen.clear();
+    for (auto r = mf.recent.begin(); r != mf.recent.end();) {
+      if (r->second.empty()) {   // none for a frame
+        r = mf.recent.erase(r);
+      } else {
+        r->second.clear();
+        ++r;
+      }
+    }
     for (auto o = mf.objects.begin(); o != mf.objects.end();)
-      o = ++o->second.unseen > 256u ? mf.objects.erase(o) : std::next(o);
+      if (++o->second.unseen > 256u) {
+        o = mf.objects.erase(o);
+      } else {
+        mf.noteRecent(*o);
+        ++o;
+      }
     ModelRun& run = modelRun();
     const uint32_t pass = nativeFeed().pass;
     if ((pass & 63u) == 0u)   // long before the objects they name go
       for (auto m = run.memos.begin(); m != run.memos.end();)
         m = pass - m->second.used > 64u ? run.memos.erase(m) : std::next(m);
     if (log) {
-      Logger::warn(str::format("[ModelSkip] calls=", run.calls, " not drawn=", run.skipped, " for depth alone=", run.depth, " | drawn: first time=", run.fresh, " due=", run.due, " needed=", run.impure,
+      Logger::warn(str::format("[ModelSkip] calls=", run.calls, " placed from the call=", run.placed, " as before=", run.skipped, " for depth alone=", run.depth, " | drawn: first time=", run.fresh, " due=", run.due, " needed=", run.impure,
         " nothing of it shown=", run.empty, " | known=", run.memos.size()));
       std::string why;
       for (const auto& [reason, n] : run.why) why += str::format(" | ", reason, "=", n);
       if (!why.empty()) Logger::warn(str::format("[ModelSkip] draws needed", why.substr(0, 900)));
       run.why.clear();
-      run.calls = run.skipped = run.depth = run.fresh = run.due = run.impure = run.empty = 0u;
+      run.calls = run.placed = run.skipped = run.depth = run.fresh = run.due = run.impure = run.empty = 0u;
     }
 
     Com<ID3D11Buffer> palettes;
@@ -7742,6 +8016,7 @@ namespace dxvk {
         ctx->commitGeometryToRT(item.params, item.dcs, &item.p2b);
     }
     commitCards(ctx, packet);
+    ctx->getCommonObjects()->metaGeometryUtils().flushInterleave(ctx);
     packet.lost = scene.takeLostResident();   // before the holds: a release above counts as lost too
     packet.held.resize(packet.items.size());
     for (size_t i = 0; i < packet.items.size(); ++i)
@@ -7796,6 +8071,9 @@ namespace dxvk {
     static auto s_since = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     jobs::logStats(std::chrono::duration<double>(now - std::exchange(s_since, now)).count(), s_frames);
+    static bool s_tested = false;   // here, not at launch: live.conf is not read yet then
+    if (RtxOptions::Jobs::selfTest() && !std::exchange(s_tested, true))
+      jobs::selfTest();
     s_listUs = s_sceneUs = 0;
     s_frames = s_changed = 0;
     s_inFlight = 0;
@@ -7855,6 +8133,7 @@ namespace dxvk {
       ++nf.level;   // packets still on their way name records that are gone or start over
       nativeModelFeed().seen.clear();
       nativeModelFeed().objects.clear();
+      nativeModelFeed().recent.clear();
       nativeModelFeed().skyParts.clear();
       modelRun().memos.clear();
       packet.releaseAll = true;
@@ -8102,8 +8381,8 @@ namespace dxvk {
     }
     if (log) {
       Logger::warn(str::format("[NativeWorld] pieces=", wf.records.size(), " engine draws skipped=", wf.skipped, " indices not readable=", wf.unread));
-      Logger::warn(str::format("[NativeWorld] moving parts known=", wf.parts.size(), " engine draws skipped=", wf.partSkipped, " elsewhere=", wf.partLost));
-      wf.skipped = wf.unread = wf.partSkipped = wf.partLost = 0u;
+      Logger::warn(str::format("[NativeWorld] moving parts known=", wf.parts.size(), " placed from their calls=", wf.partPlaced, " engine draws skipped=", wf.partSkipped, " elsewhere=", wf.partLost));
+      wf.partPlaced = wf.skipped = wf.unread = wf.partSkipped = wf.partLost = 0u;
     }
     if (log)
       Logger::warn(str::format("[NativeFeed] f=", frame, " zoom=", tf2::g_propFadeScale.load(std::memory_order_relaxed), " props=", nf.props.size(), " records=", nf.records.size(),
@@ -10186,7 +10465,7 @@ namespace dxvk {
   static void captureSkyFog(const D3D11ContextState& st) {
     float origin[3];
     EngineFog::Params fog = {};
-    if (psPerCameraFloats(st, "c_fogParams", &fog.k[0][0], 20) && psPerCameraFloats(st, "c_cameraOrigin", origin, 3)) {
+    if (cameraFloats(st, "c_fogParams", &fog.k[0][0], 20) && cameraFloats(st, "c_cameraOrigin", origin, 3)) {
       const float scale = std::max(RtxOptions::skyReprojectScale(), 1e-3f);
       for (int i = 0; i < 3; ++i)
         fog.k[0][i] /= scale;                              // densities, per unit
@@ -10197,28 +10476,20 @@ namespace dxvk {
     } else {
       fog = {};
     }
-    if (!psPerCameraFloat(st, "c_maxLightingValue", fog.k[4][3])) fog.k[4][3] = 0.0f;
+    if (!cameraFloats(st, "c_maxLightingValue", &fog.k[4][3], 1)) fog.k[4][3] = 0.0f;
     EngineFog::sky().set(fog);
   }
 
   // Keeps the main camera's distance fog for EngineFog, once per frame. The 3D skybox has a
   // camera and a fog of its own, so the draw's camera must stand where Remix's does.
   static void captureEngineFog(const D3D11ContextState& st, uint32_t frame, const Vector3& main) {
-    // Every surface that flows, once per pixel shader, with its textures and values.
-    if (st.ps.shader != nullptr && st.ps.shader->GetCommonShader()->FindResourceSlot("uvDistortionTexture") != UINT32_MAX) {
-      static std::mutex s_flowMutex;
-      static std::set<const void*> s_flowSeen;
-      std::lock_guard<std::mutex> lock(s_flowMutex);
-      if (s_flowSeen.size() < 64 && s_flowSeen.insert(st.ps.shader.ptr()).second)
-        nativeMaterialProbe(st);
-    }
     static std::atomic<uint32_t> s_fogFrame { UINT32_MAX };
-    if (s_fogFrame.load(std::memory_order_relaxed) == frame || st.ps.shader == nullptr)
+    if (s_fogFrame.load(std::memory_order_relaxed) == frame)
       return;
     float origin[3];
     EngineFog::Params fog;
     static_assert(sizeof(fog) == 20 * sizeof(float));
-    if (!psPerCameraFloats(st, "c_fogParams", &fog.k[0][0], 20) || !psPerCameraFloats(st, "c_cameraOrigin", origin, 3))
+    if (!cameraFloats(st, "c_fogParams", &fog.k[0][0], 20) || !cameraFloats(st, "c_cameraOrigin", origin, 3))
       return;
     // ponytail: last frame's camera, so 128 units of slack; the skybox camera could pass within
     // that of its own origin. Compare fields of view as well if fog ever flickers.
@@ -10306,6 +10577,25 @@ namespace dxvk {
     std::array<Field, 8> fields;
     std::vector<uint8_t> bytes; // the vertices, as the game wrote them
   };
+
+  // Vertex copies that are done with, for the next draws: a new one for each took the drawing thread longer than the copying.
+  struct CardBytes {
+    std::mutex mu;
+    std::vector<std::vector<uint8_t>> free;
+    std::vector<uint8_t> take() {
+      std::lock_guard<std::mutex> lk(mu);
+      if (free.empty()) return {};
+      std::vector<uint8_t> bytes = std::move(free.back());
+      free.pop_back();
+      return bytes;
+    }
+    void give(std::vector<uint8_t>&& bytes) {
+      bytes.clear();
+      std::lock_guard<std::mutex> lk(mu);
+      if (free.size() < 1024u) free.push_back(std::move(bytes));
+    }
+  };
+  static CardBytes& cardBytes() { static CardBytes s_bytes; return s_bytes; }
 
   // Which test of readCards turned the last draw away. For noteCards. Frame thread only.
   static const char*& cardsRefused() { static const char* s_why = ""; return s_why; }
@@ -10399,7 +10689,8 @@ namespace dxvk {
           " bytes=", ib.buffer != nullptr ? ib.buffer->Desc()->ByteWidth : 0u, " start=", start, " count=", count)));
         return nullptr;
       }
-      std::vector<uint8_t> bytes(count * size);
+      static thread_local std::vector<uint8_t> bytes;
+      bytes.resize(count * size);
       memcpyFromWC(bytes.data(), data + ib.offset + size_t(start) * size, bytes.size());
       const uint32_t cut = size == 4 ? UINT32_MAX : 0xFFFFu;
       uint32_t last[2] = { cut, cut }, lowest = UINT32_MAX, highest = 0;
@@ -10440,6 +10731,7 @@ namespace dxvk {
       if (data == nullptr || size_t(vb.offset) + (size_t(first) + vertexCount) * vb.stride > vb.buffer->Desc()->ByteWidth) continue;
       size_t& at = copied[s.inputSlot];
       if (at == SIZE_MAX) {
+        if (source->bytes.capacity() == 0u) source->bytes = cardBytes().take();
         at = source->bytes.size();
         source->bytes.resize(at + size_t(vertexCount) * vb.stride);
         memcpyFromWC(source->bytes.data() + at, data + vb.offset + size_t(first) * vb.stride, size_t(vertexCount) * vb.stride);
@@ -10927,6 +11219,7 @@ namespace dxvk {
 
   void D3D11Rtx::makeCardDraw(CardDraw& draw, DxvkDevice* device) {
     makeCards(*draw.source, draw.light);
+    cardBytes().give(std::move(draw.source->bytes));
     const FireCards& cards = draw.source->cards;
     if (cards.vertices.empty())
       return;
@@ -11658,9 +11951,20 @@ namespace dxvk {
       return true;
     };
 
+    // A model placed from its call has no shader bound that names the sun: then by one that did, if the camera's constants
+    // are where that one had them.
+    const auto& psConstants = m_context->m_state.ps.constantBuffers;
+    static Com<D3D11PixelShader> s_sunShader;
+    static const void* s_sunBuffer = nullptr;
+    if (psCommon != nullptr && memoSunLocs(psCommon).viable) {
+      s_sunShader = psPtr;
+      s_sunBuffer = psConstants[memoSunLocs(psCommon).slot].buffer.ptr();
+    } else if (s_sunShader != nullptr && psConstants[memoSunLocs(s_sunShader->GetCommonShader()).slot].buffer.ptr() == s_sunBuffer) {
+      psCommon = s_sunShader->GetCommonShader();
+    }
     gotSun = readSunPair(vsCommon, m_context->m_state.vs.constantBuffers, true);
     if (!gotSun) {
-      gotSun = readSunPair(psCommon, m_context->m_state.ps.constantBuffers, false);
+      gotSun = readSunPair(psCommon, psConstants, false);
     }
     if (!gotSun) {
       g_sunWhy[sunWhy].fetch_add(1, std::memory_order_relaxed);
@@ -12177,7 +12481,8 @@ namespace dxvk {
     jobs::run("lights.read", jobs::Priority::RenderPath,
       [lamps = lamps.get()] { readEngineLamps(lamps->eye, lamps->sun, lamps->lights); }, lamps->read);
     m_context->EmitCs([lamps](DxvkContext* ctx) {
-      jobs::flush(lamps->read);
+      if (!jobs::flush(lamps->read))
+        return;
       static_cast<RtxContext*>(ctx)->addLights(lamps->lights.data(), uint32_t(lamps->lights.size()));
     });
   }

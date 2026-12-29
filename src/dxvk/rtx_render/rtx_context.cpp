@@ -8486,7 +8486,7 @@ namespace dxvk {
     constexpr size_t kOwnerHistory = 16u;
     static std::array<FrameOwnerSnap, kOwnerHistory> s_ownerRing = {};
     static size_t s_ownerWriteIdx = 0u;
-    {
+    if (RtxOptions::logSurfaceCoverage()) {   // the only reader; it sorts every instance
       const uint32_t curFrameOw = m_device->getCurrentFrameId();
       // Skip if the most-recent entry is already this frame (defensive
       // — Coverage runs once per gameplay frame, but if dispatchDebugView

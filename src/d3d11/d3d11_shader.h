@@ -17,6 +17,7 @@
 #include "../util/sha1/sha1_util.h"
 
 #include "../util/util_env.h"
+#include "../util/util_fast_cache.h"
 
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
@@ -99,6 +100,7 @@ namespace dxvk {
     // "CBufCommonPerCamera"). Returns nullptr if the shader doesn't bind it.
     const std::map<std::string, D3D11CbufferInfo, std::less<>>& GetCbuffers() const { return m_cbuffers; }
     const D3D11CbufferInfo* FindCBuffer(std::string_view name) const {
+      if (m_index.buffers.find(nameHash(name)) == m_index.buffers.end()) return nullptr;
       auto it = m_cbuffers.find(name);
       return it != m_cbuffers.end() ? &it->second : nullptr;
     }
@@ -106,8 +108,8 @@ namespace dxvk {
     // resource by HLSL name, e.g. "g_modelInst" -> 31 if the VS reads t31.
     // Returns UINT32_MAX if the shader does not declare that resource.
     uint32_t FindResourceSlot(std::string_view name) const {
-      auto it = m_resourceSlots.find(name);
-      return it != m_resourceSlots.end() ? it->second : UINT32_MAX;
+      auto it = m_index.slots.find(nameHash(name));
+      return it != m_index.slots.end() ? it->second : UINT32_MAX;
     }
     // NV-DXVK: returns true if the shader declares ANY resource at the given
     // slot. Inverse of FindResourceSlot (name -> slot). Used by the bone-
@@ -139,12 +141,9 @@ namespace dxvk {
     struct CBFieldLoc { uint32_t slot, offset, size; bool used; };
     std::optional<CBFieldLoc> FindCBField(std::string_view cbName,
                                           std::string_view fieldName) const {
-      auto cb = FindCBuffer(cbName);
-      if (!cb) return std::nullopt;
-      auto it = cb->fields.find(fieldName);
-      if (it == cb->fields.end()) return std::nullopt;
-      return CBFieldLoc{ cb->bindSlot, it->second.offset, it->second.size,
-                         it->second.used };
+      auto it = m_index.fields.find(nameHash(fieldName, nameHash(cbName)));
+      if (it == m_index.fields.end()) return std::nullopt;
+      return it->second;
     }
     // NV-DXVK: RDEF diagnostic — list all cbuffer names the shader declares,
     // plus their bind slot. Used to identify merged-bucket VS variants where
@@ -175,11 +174,8 @@ namespace dxvk {
     // declare the cbuffer or field, or if reflection is unavailable.
     bool ReadsCBField(std::string_view cbName,
                       std::string_view fieldName) const {
-      auto cb = FindCBuffer(cbName);
-      if (!cb) return false;
-      auto it = cb->fields.find(fieldName);
-      if (it == cb->fields.end()) return false;
-      return it->second.used;
+      const auto loc = FindCBField(cbName, fieldName);
+      return loc && loc->used;
     }
 
     // NV-DXVK: does this shader's OSGN declare any color output element?
@@ -292,6 +288,15 @@ namespace dxvk {
     std::string   m_name;
     std::shared_ptr<const std::vector<uint8_t>> m_bytecode = std::make_shared<const std::vector<uint8_t>>();
     bool m_squaresColor = false;
+
+    // The maps below by the hash of the name, for the lookups of every draw. Made last in the constructor. Values only,
+    // because shaders are copied.
+    static uint64_t nameHash(std::string_view name, uint64_t seed = 0) { return XXH3_64bits_withSeed(name.data(), name.size(), seed); }
+    struct Index {
+      fast_unordered_cache<uint32_t> slots;      // of m_resourceSlots
+      fast_unordered_cache<CBFieldLoc> fields;   // of all buffers, the buffer's name first
+      fast_unordered_cache<bool> buffers;
+    } m_index;
 
     // NV-DXVK: cbName -> info. Populated from DXBC RDEF chunk at ctor time.
     std::map<std::string, D3D11CbufferInfo, std::less<>> m_cbuffers;

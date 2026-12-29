@@ -213,7 +213,8 @@ public:
   void setFrameCreated(const uint32_t frameIndex);
   // Returns if this is the first occurence in a given frame
   bool setFrameLastUpdated(const uint32_t frameIndex);
-  uint32_t getFrameLastUpdated() const { return m_frameLastUpdated; } 
+  uint32_t getFrameLastUpdated() const { return m_frameLastUpdated; }
+  bool isHeld() const { return m_frameLastUpdated.held(); }   // by an engine list, which lets go before it changes
   uint32_t getFrameAge() const { return m_frameLastUpdated - m_frameCreated; }
   // Signal this object should be collected on the next GC pass
   void markForGarbageCollection() const;

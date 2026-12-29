@@ -154,6 +154,7 @@ class AccelManager : public CommonDeviceObject {
   struct UniqueBlasInstances {
     BlasEntry* blasEntry = nullptr;
     VkGeometryFlagsKHR geometryFlags = 0;
+    bool sharesBlasEntry = false;   // an earlier group has it too, with other flags
     std::vector<RtInstance*> instances;
   };
 
@@ -438,6 +439,8 @@ private:
     const BlasEntry* blas = nullptr;
     uint32_t blasGen = 0;
     uint32_t firstIndexOffset = 0;
+    uint32_t packedFrame = 0;         // and whether the owner was held then (RtInstance::isHeld)
+    bool packedHeld = false;
     std::array<uint32_t, 11> bufRefs {};
   };
   std::vector<SurfaceSlotInputs> m_slotInputs;
@@ -638,6 +641,9 @@ private:
   uint32_t m_scenePass = 0;
   // Holds the geometries decideStaticBlasRouting visited in this pass, with their decision from the previous pass.
   std::vector<std::pair<BlasEntry*, bool>> m_routedBlasEntries;
+  // Per instance of the scene: not in it, requestsOwnBlas, or not.
+  enum class Route : uint8_t { Skip, Merge, Own };
+  std::vector<Route> m_routes;
   // Holds the frame when the next geometry has gone unchanged long enough for a static BLAS.
   // Going unchanged does not change the scene, so mergeInstancesIntoBlas forces a scene pass at that frame.
   uint32_t m_nextStaticBlasFrame = kInvalidFrameIndex;

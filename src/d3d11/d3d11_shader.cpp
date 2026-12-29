@@ -51,6 +51,12 @@ namespace dxvk {
     // transforms sourced from cbuffer fields the shader never touches
     // (stale data from a previous draw).
     populateFieldUsage(pShaderBytecode, BytecodeLength);
+    for (const auto& [name, slot] : m_resourceSlots) m_index.slots[nameHash(name)] = slot;
+    for (const auto& [buffer, info] : m_cbuffers) {
+      m_index.buffers[nameHash(buffer)] = true;
+      for (const auto& [name, f] : info.fields)
+        m_index.fields[nameHash(name, nameHash(buffer))] = { info.bindSlot, f.offset, f.size, f.used };
+    }
     // NV-DXVK: detect whether the PS declares any color output. "no Output"
     // PSes are depth/alpha-cutout passes; their bound albedoTexture is not
     // authoritative material colour.

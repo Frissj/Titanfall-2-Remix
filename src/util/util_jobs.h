@@ -36,6 +36,7 @@ namespace dxvk::jobs {
   private:
     friend struct Scheduler;
     std::atomic<int32_t> m_value { 0 };
+    std::atomic<bool> m_failed { false };   // one of its jobs threw, or was left out: until it is flushed
     sync::Spinlock m_lock;
     Job* m_waiting = nullptr;
     Counter* const m_parent;
@@ -51,6 +52,7 @@ namespace dxvk::jobs {
     int64_t readyNs = 0;
     Priority priority = Priority::RenderPath;
     bool pooled = true;
+    bool skip = false;            // what it waited for failed, so there is nothing whole for it to work on
   };
 
   // Threads start on the first call and end on the last stop. Without any, flush does all the work.
@@ -64,8 +66,8 @@ namespace dxvk::jobs {
   // for the parent waiting for them too.
   Counter* current();
 
-  // Works on the jobs counted here until none is left.
-  void flush(Counter& counter);
+  // Works on the jobs counted here until none is left. False if one of them failed: what they made is not whole.
+  bool flush(Counter& counter);
 
   // Logs what the workers did since the last call.
   void logStats(double seconds, uint32_t frames);

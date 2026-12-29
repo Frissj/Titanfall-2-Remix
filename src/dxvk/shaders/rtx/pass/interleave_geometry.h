@@ -34,8 +34,8 @@
 #include "../utility/f16_conversion.h"
 
 #else
-#define WriteBuffer(T) RWStructuredBuffer<T>
-#define ReadBuffer(T) StructuredBuffer<T>
+#define WriteBuffer(T) T*
+#define ReadBuffer(T) T*
 #endif
 
 namespace interleaver {

@@ -39,65 +39,22 @@
 #include "interleave_geometry_indices.h"
 #include "interleave_geometry.h"
 
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_OUTPUT)
-RWStructuredBuffer<float> dst;
-
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT)
-StructuredBuffer<float> srcPosition;
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_NORMAL_INPUT)
-StructuredBuffer<float> srcNormal;
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT)
-StructuredBuffer<float> srcTexcoord;
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT)
-StructuredBuffer<uint32_t> srcColor0;
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT)
-StructuredBuffer<uint32_t> srcTexcoordBounds;
-
-// NV-DXVK: Source Engine 2 bone matrix and bone index buffers
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX)
-StructuredBuffer<float> srcBoneMatrix;
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX)
-StructuredBuffer<uint32_t> srcBoneIndex;
-// NV-DXVK: per-vertex bone weight stream (TF2 skinned characters). Interpreted
-// as packed UNORM16 pairs per uint32 (2 weights per uint) — the VS decodes
-// the first two weights as f16 and synthesizes the third/fourth to make the
-// sum 1.0. We mirror that exactly in applyWeightedBones.
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT)
-StructuredBuffer<uint32_t> srcBoneWeight;
-
-// NV-DXVK: TEXCOORD1 / lightmap UV input. Bound to the same VB as TEXCOORD0
-// when the wall VS layout co-locates them (typical Source/TF2), or to a
-// distinct VB. Stride/offset/format are taken from cb.texcoord1*.
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_TEXCOORD1_INPUT)
-StructuredBuffer<float> srcTexcoord1;
-
-// NV-DXVK: TF2 VGUI TEXCOORD3 int4 input. Carries packed glyph/style/image
-// indices. Read only when (cb.flags & INTERLEAVE_GEOMETRY_FLAG_VGUI_
-// LAYOUT_ENABLE) is set. Bound as uint32 since the format is
-// R32G32B32A32_SINT (4×int32 per vertex).
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_VGUI_TEXCOORD3)
-StructuredBuffer<uint32_t> srcVguiTexcoord3;
-
-// NV-DXVK: TF2 VGUI TEXCOORD2 — glyph dims, R32G32_SFLOAT.
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_VGUI_GLYPH_DIMS)
-StructuredBuffer<float> srcVguiGlyphDims;
-
-// NV-DXVK: per-instance bone-base stream (COLOR1/I R16G16B16A16_UINT). Read GPU-
-// side at skin time so the dynamic-buffer rename race can't corrupt the base.
-layout(binding = INTERLEAVE_GEOMETRY_BINDING_BONE_BASE)
-StructuredBuffer<uint32_t> srcBoneBase;
+// One dispatch per mesh. All of a batch share this table, which has the buffers as addresses, so nothing is bound between them.
+layout(binding = INTERLEAVE_GEOMETRY_BINDING_DRAWS)
+StructuredBuffer<InterleaveGeometryDraw> draws;
 
 layout(push_constant)
-ConstantBuffer<InterleaveGeometryArgs> cb;
+ConstantBuffer<InterleaveGeometryPush> push;
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void main(uint idx : SV_DispatchThreadID)
 {
-  if (idx >= cb.vertexCount)
+  const InterleaveGeometryDraw draw = draws[push.draw];
+  if (idx >= draw.args.vertexCount)
   {
     return;
   }
 
-  interleaver::interleave(idx, dst, srcPosition, srcNormal, srcTexcoord, srcColor0, srcBoneMatrix, srcBoneIndex, srcBoneWeight, srcTexcoord1, srcVguiTexcoord3, srcVguiGlyphDims, srcBoneBase, srcTexcoordBounds, cb);
+  interleaver::interleave(idx, draw.output, draw.position, draw.normal, draw.texcoord, draw.color0, draw.boneMatrix, draw.boneIndex, draw.boneWeight, draw.texcoord1, draw.vguiTexcoord3, draw.vguiGlyphDims, draw.boneBase, draw.texcoordBounds, draw.args);
 }

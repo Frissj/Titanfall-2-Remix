@@ -1007,6 +1007,7 @@ namespace dxvk {
 
         // Sometimes, we need to invalidate history, do that here by copying the current buffer to the previous..
         if (invalidateHistory) {
+          m_device->getCommon()->metaGeometryUtils().flushInterleave(ctx);   // the copy reads it
           ctx->copyBuffer(output.historyBuffer[1], 0, output.historyBuffer[0], 0, output.historyBuffer[1]->info().size);
         }
 
@@ -1080,7 +1081,7 @@ namespace dxvk {
 
 
     // Finalize our modified geometry data to the output
-    inOutGeometry = output;
+    inOutGeometry = std::move(output);
 
     return result;
   }
@@ -2663,6 +2664,7 @@ namespace dxvk {
     // the normals computed on the first pass remain valid for subsequent frames.
     if (drawCallState.shouldGenerateSmoothNormals() &&
         (result == ObjectCacheState::KBuildBVH || result == ObjectCacheState::kUpdateBVH)) {
+      m_device->getCommon()->metaGeometryUtils().flushInterleave(ctx);   // it reads them
       m_device->getCommon()->metaGeometryUtils().dispatchSmoothNormals(ctx, drawCallState.getGeometryData(), pBlas->modifiedGeometryData);
       pBlas->modifiedGeometryData.smoothNormalsApplied = true;
       // dispatchSmoothNormals() changes the vertex buffers, which need to be re-synced.
@@ -2721,6 +2723,7 @@ namespace dxvk {
       if (normalFormatSupported) {
         // Skinned replacement uses its device memory copy and the cached draw state keeps its host verts
         const std::shared_ptr<const RasterGeometry> vramGeometry = promoteReplacement(ctx, drawCallState);
+        m_device->getCommon()->metaGeometryUtils().flushInterleave(ctx);   // both write the same buffer
         if (vramGeometry != nullptr) {
           DrawCallState skinningState = drawCallState;
           skinningState.overrideGeometryData(vramGeometry);
@@ -4571,6 +4574,9 @@ namespace dxvk {
 
   void SceneManager::prepareSceneData(Rc<RtxContext> ctx, DxvkBarrierSet& execBarriers) {
     ScopedGpuProfileZone(ctx, "Build Scene");
+
+    // Before anything below reads the meshes.
+    m_device->getCommon()->metaGeometryUtils().flushInterleave(ctx);
 
     if (m_gpuResidentScene != nullptr) {
       {

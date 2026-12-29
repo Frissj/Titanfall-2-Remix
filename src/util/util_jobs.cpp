@@ -106,18 +106,24 @@ namespace dxvk::jobs {
       while (counter != nullptr) {
         Counter* const parent = counter->m_parent;   // whoever flushes may take the counter away once it is done
         Job* waiting = nullptr;
+        bool failed;
         {
           std::lock_guard<sync::Spinlock> lock(counter->m_lock);
+          failed = counter->m_failed.load(std::memory_order_relaxed);
           if (counter->m_value.fetch_sub(1, std::memory_order_acq_rel) == 1)
             waiting = std::exchange(counter->m_waiting, nullptr);
         }
-        if (waiting != nullptr)
+        if (waiting != nullptr) {
+          if (failed)
+            for (Job* j = waiting; j != nullptr; j = j->next) j->skip = true;
           enqueue(waiting);
+        }
         counter = parent;
       }
     }
 
     void submit(Job* job, Counter* wait) {
+      job->skip = false;
       for (Counter* c = job->counter; c != nullptr; c = c->m_parent)
         c->m_value.fetch_add(1, std::memory_order_relaxed);
       if (wait != nullptr) {
@@ -126,6 +132,7 @@ namespace dxvk::jobs {
           job->next = std::exchange(wait->m_waiting, job);
           return;
         }
+        job->skip = wait->m_failed.load(std::memory_order_relaxed);
       }
       job->next = nullptr;
       enqueue(job);
@@ -135,13 +142,19 @@ namespace dxvk::jobs {
       const int64_t start = nowNs();
       Counter* const counter = job->counter;
       Counter* const outer = std::exchange(t_current, counter);
+      bool failed = job->skip;
       try {
-        job->invoke(job->storage, true);
+        job->invoke(job->storage, !job->skip);
       } catch (const DxvkError& e) {
+        failed = true;
         Logger::err(str::format("[Jobs] ", job->name, " failed: ", e.message()));
       } catch (const std::exception& e) {
+        failed = true;
         Logger::err(str::format("[Jobs] ", job->name, " failed: ", e.what()));
       }
+      if (failed)
+        for (Counter* c = counter; c != nullptr; c = c->m_parent)
+          c->m_failed.store(true, std::memory_order_relaxed);   // seen under the lock that finish takes
       t_current = outer;
       note(job->name, nowNs() - start, start - job->readyNs);
       release(job);
@@ -203,7 +216,7 @@ namespace dxvk::jobs {
       }
     }
 
-    void flush(Counter& counter) {
+    bool flush(Counter& counter) {
       while (!counter.done()) {
         Job* job;
         {
@@ -222,6 +235,7 @@ namespace dxvk::jobs {
       }
       // The one that finished it may still be holding the lock.
       std::lock_guard<sync::Spinlock> lock(counter.m_lock);
+      return !counter.m_failed.exchange(false, std::memory_order_relaxed);
     }
   };
 
@@ -273,7 +287,7 @@ namespace dxvk::jobs {
   Counter* current() { return t_current; }
   Job* allocate() { return scheduler().allocate(); }
   void submit(Job* job, Counter* wait) { scheduler().submit(job, wait); }
-  void flush(Counter& counter) { scheduler().flush(counter); }
+  bool flush(Counter& counter) { return scheduler().flush(counter); }
 
   void logStats(double seconds, uint32_t frames) {
     Scheduler& s = scheduler();
@@ -342,12 +356,15 @@ namespace dxvk::jobs {
       if (!ok)
         break;
     }
-    // A failing job still lets its counter reach zero.
+    // A failing job still lets its counter reach zero, and what waited for it does not run.
     {
-      Counter counter;
+      Counter all, counter(&all), after(&all);
+      bool ran = false;
       run("test.throws", Priority::RenderPath, [] { throw DxvkError("on purpose"); }, counter);
-      flush(counter);
-      check(counter.done() && current() == nullptr, "a failed job left its counter behind");
+      run("test.last", Priority::RenderPath, [&ran] { ran = true; }, after, &counter);
+      check(!flush(all) && !ran, "a job ran on what a failed one left");
+      check(!flush(counter) && counter.done() && current() == nullptr, "a failed job left its counter behind");
+      check(flush(counter), "a counter stayed failed after it was flushed");
     }
     Logger::info(str::format("[Jobs] self-test ", ok ? "passed" : "FAILED"));
     return ok;

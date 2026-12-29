@@ -144,38 +144,10 @@ namespace dxvk {
     class InterleaveGeometryShader : public ManagedShader {
       SHADER_SOURCE(InterleaveGeometryShader, VK_SHADER_STAGE_COMPUTE_BIT, interleave_geometry)
 
-      PUSH_CONSTANTS(InterleaveGeometryArgs)
+      PUSH_CONSTANTS(InterleaveGeometryPush)
 
       BEGIN_PARAMETER()
-      RW_STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_OUTPUT)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_NORMAL_INPUT)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX)
-      // NV-DXVK: BONE_WEIGHT was missing from the layout — the shader
-      // declares srcBoneWeight at INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT
-      // but the pipeline had no matching descriptor slot, producing a
-      // Vulkan "binding 4294967295 ... invalid" error at dispatch time
-      // (srcBoneWeight's binding was UINT32_MAX because DXVK couldn't
-      // find a layout entry for it). Left unfixed, this was the root
-      // GPU-hang trigger observed with Aftermath crash dumps when extra
-      // CS work (e.g. HUD-compositor blits) interacted with it.
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT)
-      // NV-DXVK: TEXCOORD1 / lightmap UV input.
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD1_INPUT)
-      // NV-DXVK: TF2 worldspace VGUI int4 stream (TEXCOORD3 per the D3D11
-      // input layout). Bound only when args.flags &
-      // INTERLEAVE_GEOMETRY_FLAG_VGUI_LAYOUT_ENABLE; placeholder buffer
-      // otherwise, same pattern as TEXCOORD1.
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_VGUI_TEXCOORD3)
-      // NV-DXVK: TF2 VGUI glyph dims (TEXCOORD2). Bound when VGUI flag set;
-      // placeholder otherwise.
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_VGUI_GLYPH_DIMS)
-      // NV-DXVK: per-instance bone-base buffer (COLOR1/I). GPU-side base read.
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_BONE_BASE)
-      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT)
+      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_DRAWS)
       END_PARAMETER()
     };
 
@@ -284,7 +256,7 @@ namespace dxvk {
       device,
       "RtxStagingDataAlloc: Geometry Utils CB",
       (VkMemoryPropertyFlagBits) (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
-      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      (VkBufferUsageFlags) (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     m_pSmoothNormalsHashData = std::make_unique<RtxStagingDataAlloc>(
       device,
@@ -303,6 +275,9 @@ namespace dxvk {
     m_pCbData = nullptr;
     m_pSmoothNormalsHashData = nullptr;
     m_skinningContext = nullptr;
+    m_interleaveDraws.clear();
+    m_interleaveInputs.clear();
+    m_interleaveOutputs.clear();
   }
 
   void RtxGeometryUtils::dispatchSkinning(const DrawCallState& drawCallState,
@@ -1243,21 +1218,52 @@ namespace dxvk {
     }
   }
 
-  // Binds a game buffer to a shader. The game's meshes start anywhere, but a storage buffer must
-  // start at a multiple of minStorageBufferOffsetAlignment (16). Returns how many 32-bit words
-  // further on the data now starts, for the shader's offset.
-  static uint32_t bindAligned(const Rc<DxvkContext>& ctx, uint32_t slot, const DxvkBufferSlice& slice) {
-    const VkDeviceSize shift = slice.offset() & 15;
-    ctx->bindResourceBuffer(slot, DxvkBufferSlice(slice.buffer(), slice.offset() - shift, slice.length() + shift));
-    return uint32_t(shift / 4);
+  void RtxGeometryUtils::flushInterleave(const Rc<DxvkContext>& ctx) {
+    if (m_interleaveDraws.empty()) {
+      return;
+    }
+    ScopedGpuProfileZone(ctx, "interleaveGeometry");
+
+    const size_t bytes = m_interleaveDraws.size() * sizeof(InterleaveGeometryDraw);
+    const DxvkBufferSlice table = m_pCbData->alloc(256, bytes);
+    std::memcpy(table.mapPtr(0), m_interleaveDraws.data(), bytes);
+    for (const Rc<DxvkBuffer>& buffer : m_interleaveInputs) {
+      ctx->getCommandList()->trackResource<DxvkAccess::Read>(buffer);
+    }
+    for (const Rc<DxvkBuffer>& buffer : m_interleaveOutputs) {
+      ctx->getCommandList()->trackResource<DxvkAccess::Write>(buffer);
+    }
+
+    // DXVK does not see buffers that are read and written by address, so these two stand for all of them. No mesh of a
+    // batch reads what another writes. The last frame's rays may still read an output.
+    constexpr VkPipelineStageFlags kUses = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+      | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    ctx->emitMemoryBarrier(0,
+      kUses, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_DRAWS, table);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, InterleaveGeometryShader::getShader());
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    for (InterleaveGeometryPush push { 0u }; push.draw < m_interleaveDraws.size(); ++push.draw) {
+      ctx->pushConstants(0, sizeof(push), &push);
+      ctx->dispatch((m_interleaveDraws[push.draw].args.vertexCount + 127u) / 128u, 1, 1);
+    }
+
+    ctx->emitMemoryBarrier(0,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+      kUses, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    m_interleaveDraws.clear();
+    m_interleaveInputs.clear();
+    m_interleaveOutputs.clear();
   }
 
   void RtxGeometryUtils::interleaveGeometry(
     const Rc<DxvkContext>& ctx,
     const RasterGeometry& input,
     InterleavedGeometryDescriptor& output,
-    bool forceNormals) const {
-    ScopedGpuProfileZone(ctx, "interleaveGeometry");
+    bool forceNormals) {
     // Required
     assert(input.positionBuffer.defined());
 
@@ -1513,317 +1519,45 @@ namespace dxvk {
       }
     }
 
-    // NV-DXVK: always use GPU path. The CPU optimization for small N has
-    // multiple latent bugs (no bone transforms, no R32G32_UINT remap, depends
-    // on CPU-mappable buffers) that silently produce zero/garbage geometry.
-    // Per-dispatch overhead is small relative to debugging cost of two paths.
-    // The CPU else-branch below still references kNumVerticesToProcessOnCPU as
-    // a stack-array size — keep the constant defined even though that branch
-    // is now dead.
-    constexpr uint32_t kNumVerticesToProcessOnCPU = 1024;
-    (void)kNumVerticesToProcessOnCPU;
-    const bool useGPU = true;
-
-    if (useGPU) {
-      // DEBUG: log first N GPU interleave dispatches per session, broken down
-      // by whether bone transform is being applied (skinning) or not (BSP).
-      static uint32_t sInterleaveGpuBone = 0;
-      static uint32_t sInterleaveGpuPlain = 0;
-      uint32_t* counter = hasBoneTransform ? &sInterleaveGpuBone : &sInterleaveGpuPlain;
-      if (*counter < 8) {
-        ++(*counter);
-        Logger::info(str::format(
-          "[rtx-interleaver] GPU dispatch (",
-          hasBoneTransform ? "bone" : "plain",
-          "): posFmt=", args.positionFormat,
-          " verts=", input.vertexCount,
-          " posNeedsUintRead=", (args.positionFormat == interleaver::SupportedVkFormats::VK_FORMAT_R32G32_UINT) ? 1 : 0,
-          " counts(bone=", sInterleaveGpuBone, " plain=", sInterleaveGpuPlain, ")"));
-      }
-      ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_OUTPUT, DxvkBufferSlice(output.buffer));
-
-      args.positionOffset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT, input.positionBuffer);
-      if (hasNormals) {
-        // NV-DXVK TF2: Vulkan SSBO bindings require pBufferInfo[i].offset to
-        // be a multiple of minStorageBufferOffsetAlignment (16 on NV). TF2's
-        // BSP world VBs have arbitrary IA-side byte offsets — same root cause
-        // already handled for BONE_WEIGHT below. Pre-fix the NORMAL binding
-        // wasn't reached for TF2 because hasNormals was false; with R32_UINT
-        // normals now plumbed, an unaligned offset here corrupts the
-        // descriptor → Aftermath GPU crash on first BLAS-build dispatch.
-        // Align the binding offset DOWN to 16 and shift cb.normalOffset by
-        // the delta so the shader reads the same element.
-        const auto& nBuf = input.normalBuffer;
-        const VkDeviceSize rawOff = nBuf.offset();
-        constexpr VkDeviceSize kAlign = 16;
-        const VkDeviceSize alignedOff = rawOff & ~(kAlign - 1);
-        const VkDeviceSize deltaBytes = rawOff - alignedOff;
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_NORMAL_INPUT,
-          DxvkBufferSlice(nBuf.buffer(), alignedOff, nBuf.length() + deltaBytes));
-        args.normalOffset += static_cast<uint32_t>(deltaBytes / 4u);
-      }
-      if (hasTexcoord)
-        args.texcoordOffset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT, input.texcoordBuffer);
-      if (posNeedsUintRead) {
-        // NV-DXVK: Bind position buffer to color0 slot for uint-typed access
-        static uint32_t sBindLog = 0;
-        if (sBindLog < 5) {
-          ++sBindLog;
-          Logger::info(str::format(
-            "[interleaver] Color0 bind: posOff=", input.positionBuffer.offset(),
-            " posLen=", input.positionBuffer.length(),
-            " c0off=", args.color0Offset, " c0stride=", args.color0Stride,
-            " posStride=", args.positionStride, " posOff=", args.positionOffset));
-        }
-        args.color0Offset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.positionBuffer);
-      } else if (hasColor0) {
-        args.color0Offset += bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT, input.color0Buffer);
-      }
-
-      // NV-DXVK: Always bind bone slots (Vulkan requires all declared bindings bound).
-      // For non-bone draws, bind the position buffer as a dummy placeholder.
-      if (hasBoneTransform) {
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX, input.boneMatrixBuffer);
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX, input.boneIndexBuffer);
-      } else {
-        bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX, input.positionBuffer);
-        bindAligned(ctx, INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX, input.positionBuffer);
-      }
-      // NV-DXVK: bind bone-weight slot (required by shader layout even when
-      // unused). Real stream for weighted skinning, position buffer as dummy
-      // otherwise.
-      if (hasBoneWeights && input.boneWeightBuffer.defined()) {
-        // NV-DXVK: Vulkan SSBO bindings require pBufferInfo[i].offset to
-        // be a multiple of minStorageBufferOffsetAlignment (typically
-        // 16). TF2's bone-weight slice can have any byte offset (e.g.
-        // 32766 observed in logs, triggering Aftermath GPU crash).
-        // Align the binding offset DOWN to 16 bytes, then add the
-        // delta to boneWeightOffset so the shader reads the same
-        // element.
-        const auto& bwBuf = input.boneWeightBuffer;
-        const VkDeviceSize rawOff = bwBuf.offset();
-        constexpr VkDeviceSize kAlign = 16; // minStorageBufferOffsetAlignment on most GPUs
-        const VkDeviceSize alignedOff = rawOff & ~(kAlign - 1);
-        const VkDeviceSize deltaBytes = rawOff - alignedOff;
-        // Extend length by deltaBytes so the aligned slice still covers
-        // the original range.
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT,
-          DxvkBufferSlice(bwBuf.buffer(), alignedOff, bwBuf.length() + deltaBytes));
-        // Shift the shader-side offset by deltaBytes/4 (uints) so the
-        // math lands on the same data the original offset pointed to.
-        args.boneWeightOffset += static_cast<uint32_t>(deltaBytes / 4u);
-      } else {
-        // Position buffer's offset may also be unaligned. Apply the
-        // same alignment treatment; safe because this is a placeholder
-        // — the shader never reads boneWeight when hasBoneWeights=0.
-        const auto& pBuf = input.positionBuffer;
-        const VkDeviceSize rawOff = pBuf.offset();
-        constexpr VkDeviceSize kAlign = 16;
-        const VkDeviceSize alignedOff = rawOff & ~(kAlign - 1);
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT,
-          DxvkBufferSlice(pBuf.buffer(), alignedOff,
-                          std::min<VkDeviceSize>(pBuf.length() + (rawOff - alignedOff), 16)));
-      }
-
-      // NV-DXVK: bind TEXCOORD1 / lightmap UV input. Vulkan SSBO bindings
-      // require pBufferInfo[i].offset to be a multiple of
-      // minStorageBufferOffsetAlignment (16 on every consumer GPU we
-      // target). TF2's tc1 slice can land at any byte offset (5280,
-      // 1936, etc. observed in [BIND-MISALIGNED] logs), triggering
-      // GPU hang / undefined behavior when the descriptor update writes
-      // a misaligned offset. Mirror the bone-weight binding's
-      // alignment fix: align the binding's base down to 16, extend the
-      // length to cover the original range, and shift args.texcoord1Offset
-      // (in uint32s) by the delta so the shader reads the same element.
-      // Placeholder branch (texcoord1StrideFormat == 0) gets the same
-      // treatment because Vulkan validates all declared bindings.
-      {
-        constexpr VkDeviceSize kAlign = 16;
-        const bool hasTc1 = (args.texcoord1StrideFormat != 0u);
-        const auto& tc1Buf = hasTc1 ? input.texcoord1Buffer : input.positionBuffer;
-        const VkDeviceSize rawOff = tc1Buf.offset();
-        const VkDeviceSize alignedOff = rawOff & ~(kAlign - 1);
-        const VkDeviceSize deltaBytes = rawOff - alignedOff;
-        if (hasTc1) {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD1_INPUT,
-            DxvkBufferSlice(tc1Buf.buffer(), alignedOff, tc1Buf.length() + deltaBytes));
-          args.texcoord1Offset += static_cast<uint32_t>(deltaBytes / 4u);
-        } else {
-          // Placeholder: reuse position buffer at an aligned offset; shader
-          // skips the read because texcoord1StrideFormat == 0.
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD1_INPUT,
-            DxvkBufferSlice(tc1Buf.buffer(), alignedOff,
-                            std::min<VkDeviceSize>(tc1Buf.length() + deltaBytes, 16)));
-        }
-      }
-
-      // NV-DXVK: TF2 VGUI TEXCOORD3 (int4) input. Same alignment-handling
-      // pattern as TEXCOORD1: when the layout flag is off, bind a
-      // placeholder slice on the position buffer so the shader's declared
-      // binding is satisfied (Vulkan validates all bindings even on the
-      // unused branch).
-      {
-        constexpr VkDeviceSize kAlignVgui = 16;
-        const bool hasVgui = (args.flags & INTERLEAVE_GEOMETRY_FLAG_VGUI_LAYOUT_ENABLE) != 0u;
-        const auto& tc3Buf = (hasVgui && input.vguiTexcoord3Buffer.defined())
-                             ? input.vguiTexcoord3Buffer : input.positionBuffer;
-        const VkDeviceSize rawOff3 = tc3Buf.offset();
-        const VkDeviceSize alignedOff3 = rawOff3 & ~(kAlignVgui - 1);
-        const VkDeviceSize deltaBytes3 = rawOff3 - alignedOff3;
-        if (hasVgui && input.vguiTexcoord3Buffer.defined()) {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_VGUI_TEXCOORD3,
-            DxvkBufferSlice(tc3Buf.buffer(), alignedOff3,
-                            tc3Buf.length() + deltaBytes3));
-          args.vguiTexcoord3Offset += static_cast<uint32_t>(deltaBytes3);
-        } else {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_VGUI_TEXCOORD3,
-            DxvkBufferSlice(tc3Buf.buffer(), alignedOff3,
-                            std::min<VkDeviceSize>(tc3Buf.length() + deltaBytes3, 16)));
-        }
-      }
-
-      // NV-DXVK: TF2 VGUI TEXCOORD2 (glyph dims) — same alignment+placeholder
-      // pattern as TEXCOORD3.
-      {
-        constexpr VkDeviceSize kAlignGd = 16;
-        const bool hasVgui = (args.flags & INTERLEAVE_GEOMETRY_FLAG_VGUI_LAYOUT_ENABLE) != 0u;
-        const auto& gdBuf = (hasVgui && input.vguiGlyphDimsBuffer.defined())
-                            ? input.vguiGlyphDimsBuffer : input.positionBuffer;
-        const VkDeviceSize rawOffGd = gdBuf.offset();
-        const VkDeviceSize alignedOffGd = rawOffGd & ~(kAlignGd - 1);
-        const VkDeviceSize deltaBytesGd = rawOffGd - alignedOffGd;
-        if (hasVgui && input.vguiGlyphDimsBuffer.defined()) {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_VGUI_GLYPH_DIMS,
-            DxvkBufferSlice(gdBuf.buffer(), alignedOffGd,
-                            gdBuf.length() + deltaBytesGd));
-          args.vguiGlyphDimsOffset += static_cast<uint32_t>(deltaBytesGd);
-        } else {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_VGUI_GLYPH_DIMS,
-            DxvkBufferSlice(gdBuf.buffer(), alignedOffGd,
-                            std::min<VkDeviceSize>(gdBuf.length() + deltaBytesGd, 16)));
-        }
-      }
-
-      // NV-DXVK [GPU per-instance bone base]: bind the COLOR1/I stream (or a
-      // position-buffer placeholder when unused). Same SSBO 16-byte alignment fix
-      // as the streams above — align the base down, then shift boneBaseByteOffset by
-      // the delta (in BYTES) so the shader's loadUint16 still hits this instance's
-      // COLOR1.y. Read only when INTERLEAVE_GEOMETRY_FLAG_BONE_BASE_FROM_BUFFER set.
-      {
-        constexpr VkDeviceSize kAlignBB = 16;
-        const auto& bbBuf = hasBoneBase ? input.boneBaseBuffer : input.positionBuffer;
-        const VkDeviceSize rawOffBB     = bbBuf.offset();
-        const VkDeviceSize alignedOffBB = rawOffBB & ~(kAlignBB - 1);
-        const VkDeviceSize deltaBytesBB = rawOffBB - alignedOffBB;
-        if (hasBoneBase) {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_BASE,
-            DxvkBufferSlice(bbBuf.buffer(), alignedOffBB, bbBuf.length() + deltaBytesBB));
-          args.boneBaseByteOffset += static_cast<uint32_t>(deltaBytesBB);
-        } else {
-          ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_BONE_BASE,
-            DxvkBufferSlice(bbBuf.buffer(), alignedOffBB,
-                            std::min<VkDeviceSize>(bbBuf.length() + deltaBytesBB, 16)));
-        }
-      }
-
-      if (hasTexcoordBounds) {
-        ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT, input.texcoordBoundsBuffer);
-      }
-
-      ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-
-      ctx->pushConstants(0, sizeof(InterleaveGeometryArgs), &args);
-
-      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, InterleaveGeometryShader::getShader());
-
-      // [SpawnGeomDiag.Interleaver] Suspect 1: log wide-stride
-      // (BSP stride>=24, i.e. positionStride>=6 dwords) GPU
-      // interleave dispatches with the exact buffer/stride/offset
-      // values the shader will see. Cross-reference vs the CPU's
-      // [FloorTrace.aabb] for the same VS to spot any
-      // posOff/posStride/color0Off mismatch that would scramble
-      // the BLAS-input vertex layout for stride=24 BSP variants.
-      // Cap at 256 per session — wide-stride dispatches are
-      // bounded per map by the BSP material count.
-      {
-        static uint32_t sInterleaveWideStride = 0;
-        if (args.positionStride >= 6u && sInterleaveWideStride < 256u) {
-          ++sInterleaveWideStride;
-          const uint32_t posBufOff = static_cast<uint32_t>(input.positionBuffer.offset());
-          const uint32_t posBufLen = static_cast<uint32_t>(input.positionBuffer.length());
-          const uint32_t posBufStrideBytes = static_cast<uint32_t>(input.positionBuffer.stride());
-          const uint32_t color0BufOff = hasColor0 ? static_cast<uint32_t>(input.color0Buffer.offset()) : 0u;
-          const uint32_t color0BufStrideBytes = hasColor0 ? static_cast<uint32_t>(input.color0Buffer.stride()) : 0u;
-          Logger::info(str::format(
-            "[SpawnGeomDiag.Interleaver] n=", sInterleaveWideStride,
-            " posFmt=", uint32_t(args.positionFormat),
-            " posStride_dw=", args.positionStride,
-            " posOff_dw=", args.positionOffset,
-            " color0Off_dw=", args.color0Offset,
-            " color0Stride_dw=", args.color0Stride,
-            " posNeedsUintRead=", (args.positionFormat == interleaver::SupportedVkFormats::VK_FORMAT_R32G32_UINT) ? 1 : 0,
-            " hasColor0=", (hasColor0 ? 1 : 0),
-            " hasNormals=", (hasNormals ? 1 : 0),
-            " hasTexcoord=", (hasTexcoord ? 1 : 0),
-            " hasBone=", (hasBoneTransform ? 1 : 0),
-            " vCount=", input.vertexCount,
-            " | posBuf bytes off=", posBufOff,
-            " len=", posBufLen,
-            " strideB=", posBufStrideBytes,
-            " | color0Buf bytes off=", color0BufOff,
-            " strideB=", color0BufStrideBytes,
-            " | outStrideF=", args.outputStride,
-            " flags=0x", std::hex, args.flags, std::dec));
-        }
-      }
-
-      const VkExtent3D workgroups = util::computeBlockCount(VkExtent3D { input.vertexCount, 1, 1 }, VkExtent3D { 128, 1, 1 });
-      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-
-    } else {
-      float dst[kNumVerticesToProcessOnCPU * kMaxInterleavedComponents];
-
-      GeometryBufferData inputData(input);
-
-      // Don't need these in CPU path as GeometryBufferData handles the offset
-      args.positionOffset = 0;
-      args.normalOffset = 0;
-      args.texcoordOffset = 0;
-      args.color0Offset = 0;
-      // NV-DXVK: CPU fallback path. The slang `interleave()` now also takes
-      // a TEXCOORD1 (lightmap UV) source — for the CPU branch we don't
-      // have one. Force texcoord1StrideFormat=0 (the off-sentinel that
-      // replaces the dropped hasTexcoord1 bool); the gate inside
-      // interleave() skips the read.
-      args.texcoord1StrideFormat = 0;
-      args.texcoord1Offset = 0;
-      args.texcoordBoundsOffset = 0;
-
-      // CPU path doesn't support bone transforms (GPU-only buffers).
-      // Pass nullptr for bone buffers.
-      // CPU path also doesn't capture the TEXCOORD3 SINT VGUI stream — clear
-      // the flag bit so the slang gate at interleave_geometry.h:523 doesn't
-      // try to read through nullVguiTexcoord3. Also clear the bone-related
-      // flags since the bone buffers are nullptr — the slang gate would
-      // otherwise dereference them.
-      args.flags &= ~(INTERLEAVE_GEOMETRY_FLAG_VGUI_LAYOUT_ENABLE
-                    | INTERLEAVE_GEOMETRY_FLAG_HAS_BONE_TRANSFORM
-                    | INTERLEAVE_GEOMETRY_FLAG_HAS_BONE_WEIGHTS
-                    | INTERLEAVE_GEOMETRY_FLAG_BONE_PER_VERTEX
-                    | INTERLEAVE_GEOMETRY_FLAG_BONE_BASE_FROM_BUFFER);
-      const float* nullBoneMatrix = nullptr;
-      const uint32_t* nullBoneIndex = nullptr;
-      const uint32_t* nullBoneWeight = nullptr;
-      const float* nullTexcoord1 = nullptr;
-      const uint32_t* nullVguiTexcoord3 = nullptr;
-      const float* nullVguiGlyphDims = nullptr;
-      const uint32_t* nullBoneBase = nullptr;  // CPU path: flag cleared, never read
-      for (uint32_t i = 0; i < input.vertexCount; i++) {
-        interleaver::interleave(i, dst, inputData.positionData, inputData.normalData, inputData.texcoordData, inputData.vertexColorData, nullBoneMatrix, nullBoneIndex, nullBoneWeight, nullTexcoord1, nullVguiTexcoord3, nullVguiGlyphDims, nullBoneBase, inputData.texcoordBoundsData, args);
-      }
-
-      ctx->writeToBuffer(output.buffer, 0, input.vertexCount * output.stride, dst);
+    if (!m_interleaveOutputs.insert(output.buffer).second) {   // twice in a batch: one after the other
+      flushInterleave(ctx);
+      m_interleaveOutputs.insert(output.buffer);
     }
+
+    // The game's streams start anywhere, some at 2 bytes past a multiple of 4: the shader reads whole words from there.
+    const auto address = [this](const DxvkBufferSlice& slice) -> uint64_t {
+      if (m_interleaveInputs.empty() || m_interleaveInputs.back() != slice.buffer()) {
+        m_interleaveInputs.push_back(slice.buffer());
+      }
+      return slice.getDeviceAddress() & ~uint64_t(3);
+    };
+
+    InterleaveGeometryDraw draw = {};
+    draw.position = address(input.positionBuffer);
+    if (hasNormals) draw.normal = address(input.normalBuffer);
+    if (hasTexcoord) draw.texcoord = address(input.texcoordBuffer);
+    // A packed position is read as whole numbers, through the colour stream.
+    if (posNeedsUintRead) draw.color0 = draw.position;
+    else if (hasColor0) draw.color0 = address(input.color0Buffer);
+    if (hasBoneTransform) {
+      draw.boneMatrix = address(input.boneMatrixBuffer);
+      draw.boneIndex = address(input.boneIndexBuffer);
+    }
+    if (hasBoneWeights) draw.boneWeight = address(input.boneWeightBuffer);
+    if (args.texcoord1StrideFormat != 0u) draw.texcoord1 = address(input.texcoord1Buffer);
+    if (input.vguiLayoutEnable) {   // without its streams it reads the positions, as it did when they were bound in their place
+      draw.vguiTexcoord3 = address(input.vguiTexcoord3Buffer.defined() ? input.vguiTexcoord3Buffer : input.positionBuffer);
+      draw.vguiGlyphDims = address(input.vguiGlyphDimsBuffer.defined() ? input.vguiGlyphDimsBuffer : input.positionBuffer);
+    }
+    if (hasBoneBase) {
+      draw.boneBase = address(input.boneBaseBuffer);
+      args.boneBaseByteOffset += uint32_t(input.boneBaseBuffer.getDeviceAddress() & 3u);   // the one stream read by halves
+    }
+    if (hasTexcoordBounds) draw.texcoordBounds = address(input.texcoordBoundsBuffer);
+
+    draw.output = output.buffer->getDeviceAddress();
+    draw.args = args;
+    m_interleaveDraws.push_back(draw);
 
     uint32_t offset = 0;
 

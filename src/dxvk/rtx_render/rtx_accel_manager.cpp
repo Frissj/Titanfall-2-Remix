@@ -907,6 +907,17 @@ namespace dxvk {
     ++m_scenePass;
     m_routedBlasEntries.clear();
     m_nextStaticBlasFrame = kInvalidFrameIndex;
+
+    // This only reads, from memory spread over thousands of objects.
+    m_routes.resize(instances.size());
+    jobs::Counter routed;
+    jobs::parallelFor("blas.route", jobs::Priority::CriticalPath, uint32_t(instances.size()), 128u, [&](uint32_t i) {
+      const RtInstance& instance = *instances[i];
+      m_routes[i] = instance.isHidden() || instance.isMarkedForGC() || instance.getVkInstance().mask == 0 ? Route::Skip
+        : requestsOwnBlas(instance, *instance.getBlas()) ? Route::Own : Route::Merge;
+    }, routed);
+    jobs::flush(routed);
+
     const bool enabled = isStaticBlasEnabled();
     // Disabled static BLASes leave every decision stale, so isStaticBlas returns false without visiting the instances.
     // Geometries that had one are not in cached buckets, so no bucket needs re-routing.
@@ -918,8 +929,9 @@ namespace dxvk {
 
     // Skips the instances that the routing loop in mergeInstancesIntoBlas skips before it checks the bucket cache.
     // Instances in clean cached buckets count too, since they must take the same route as the rest of their geometry.
-    for (RtInstance* instance : instances) {
-      if (instance->isHidden() || instance->isMarkedForGC() || instance->getVkInstance().mask == 0) {
+    for (size_t at = 0; at < instances.size(); ++at) {
+      RtInstance* const instance = instances[at];
+      if (m_routes[at] == Route::Skip) {
         continue;
       }
       BlasEntry* blasEntry = instance->getBlas();
@@ -936,7 +948,7 @@ namespace dxvk {
         blasEntry->staticBlasOwnRequested = false;
       }
       blasEntry->staticBlas = blasEntry->staticBlas && instanceQualifies;
-      blasEntry->staticBlasOwnRequested = blasEntry->staticBlasOwnRequested || requestsOwnBlas(*instance, *blasEntry);
+      blasEntry->staticBlasOwnRequested = blasEntry->staticBlasOwnRequested || m_routes[at] == Route::Own;
     }
 
     // A mesh must get a BLAS of its own anyway, must not be skinned, and must go unchanged for a while.
@@ -1378,7 +1390,9 @@ namespace dxvk {
     g_propFadeCamera = cameraManager.getMainCamera().getPosition();
 
     markMrg(mrg_setup);
+    size_t at = 0;
     for (RtInstance* instance : sortedInstances) {
+      const Route route = m_routes[at++];
 
       if (instance->isHidden()) {
         continue;
@@ -1484,7 +1498,9 @@ namespace dxvk {
       // decideStaticBlasRouting decides this per geometry, so that all its instances take the same route.
       // Everything else that gives a mesh a BLAS of its own is in requestsOwnBlas.
       const bool staticBlas = isStaticBlas(*blasEntry);
-      if (staticBlas || requestsOwnBlas(*instance, *blasEntry)) {
+      // The routes were found before splitLayoutPass was, the only thing in requestsOwnBlas that has changed since.
+      const bool ownBlas = blasEntry->splitLayoutPass == m_scenePass ? requestsOwnBlas(*instance, *blasEntry) : route == Route::Own;
+      if (staticBlas || ownBlas) {
         // NV-DXVK [Perf.MergeP]: dynamic instances fill here (moved from the
         // unconditional pre-routing site) -- the dynBlas loop below consumes
         // buildGeometries/buildRanges this frame. Same per-instance call the
@@ -1498,6 +1514,11 @@ namespace dxvk {
         fillInstanceGeometryIndices(*instance, mrgWillSplitBb);
         // Since this loop is iterating over instances, and instances can share BLAS, we will build these later after identifying unique ones.
         const UniqueBlasKey uniqueBlasKey = { blasEntry, instance->getGeometryFlags() };
+        // Nearly every geometry has one group, which is found without a lookup.
+        if (blasEntry->ownBlasPass == m_scenePass && m_uniqueDynamicBlas[blasEntry->ownBlasGroup].geometryFlags == uniqueBlasKey.geometryFlags) {
+          m_uniqueDynamicBlas[blasEntry->ownBlasGroup].instances.push_back(instance);
+          continue;
+        }
         auto uniqueBlasIter = m_uniqueDynamicBlasIndex.find(uniqueBlasKey);
         if (uniqueBlasIter == m_uniqueDynamicBlasIndex.end()) {
           const uint32_t uniqueBlasIdx = m_uniqueDynamicBlasCount++;
@@ -1507,6 +1528,11 @@ namespace dxvk {
             m_uniqueDynamicBlas.push_back({});
           }
 
+          m_uniqueDynamicBlas[uniqueBlasIdx].sharesBlasEntry = blasEntry->ownBlasPass == m_scenePass;
+          if (blasEntry->ownBlasPass != m_scenePass) {
+            blasEntry->ownBlasPass = m_scenePass;
+            blasEntry->ownBlasGroup = uniqueBlasIdx;
+          }
           m_uniqueDynamicBlas[uniqueBlasIdx].blasEntry = blasEntry;
           m_uniqueDynamicBlas[uniqueBlasIdx].geometryFlags = uniqueBlasKey.geometryFlags;
           // ~29 instances a BLAS on average; size once rather than regrow.
@@ -1582,10 +1608,22 @@ namespace dxvk {
     // did. (A geometry whose instances use several sets of geometry flags has a
     // group for each and is filled by each; the dynBlas loop sets the flags of
     // the group it builds.)
-    for (uint32_t fillIdx = 0; fillIdx < m_uniqueDynamicBlasCount; ++fillIdx) {
-      const UniqueBlasInstances& fillGroup = m_uniqueDynamicBlas[fillIdx];
-      if (!fillGroup.instances.empty()) {
-        fillGeometryInfoFromBlasEntry(*fillGroup.blasEntry, *fillGroup.instances.back(), opacityMicromapManager);
+    // The first group of every geometry side by side, then the others in order.
+    const auto fill = [&](const UniqueBlasInstances& group) {
+      if (!group.instances.empty()) {
+        fillGeometryInfoFromBlasEntry(*group.blasEntry, *group.instances.back(), opacityMicromapManager);
+      }
+    };
+    jobs::Counter filled;
+    jobs::parallelFor("blas.fill", jobs::Priority::CriticalPath, m_uniqueDynamicBlasCount, 64u, [&](uint32_t i) {
+      if (!m_uniqueDynamicBlas[i].sharesBlasEntry) {
+        fill(m_uniqueDynamicBlas[i]);
+      }
+    }, filled);
+    jobs::flush(filled);
+    for (uint32_t i = 0; i < m_uniqueDynamicBlasCount; ++i) {
+      if (m_uniqueDynamicBlas[i].sharesBlasEntry) {
+        fill(m_uniqueDynamicBlas[i]);
       }
     }
     markMrg(mrg_loopInst);
@@ -2033,8 +2071,11 @@ namespace dxvk {
       // Record this dynamic BLAS so the full-skip cache path can touch it to prevent GC
       m_activeDynamicBlases.push_back(selectedBlas);
 
-      // Track the lifetime and states of the source geometry buffers
-      trackBlasBuildResources(ctx, execBarriers, blasEntry);
+      // Track the lifetime and states of the source geometry buffers. Only a build reads them here; for the shaders
+      // SceneManager's buffer table keeps them.
+      if (build || update) {
+        trackBlasBuildResources(ctx, execBarriers, blasEntry);
+      }
     }
     m_uncompactedBlasBytes = uncompactedBytes;
 
@@ -3175,11 +3216,13 @@ namespace dxvk {
     const std::vector<RaytraceBuffer>& bufferTable = sceneManager.getBufferTable();
     const uint32_t tableCount = static_cast<uint32_t>(bufferTable.size());
     const uint32_t frameId = m_device->getCurrentFrameId();
-    uint32_t staleSurfaces = 0;
-    uint32_t maxBufferIndex = 0;
-    uint32_t oobIndices = 0;
-    uint32_t deadIndices = 0;
-    uint32_t liveSurfaces = 0;
+    // What packing found. Every group of slots has its own, and the groups are packed side by side.
+    struct alignas(64) Tally {
+      uint32_t staleSurfaces = 0, maxBufferIndex = 0, oobIndices = 0, deadIndices = 0, liveSurfaces = 0, maxPreviousSurfaceIndex = 0;
+      uint32_t predicted = 0, skipped = 0, stored = 0;
+      std::vector<uint32_t> changed;   // slots to upload
+      std::vector<uint32_t> later;     // slots that have to be packed one after the other
+    };
 
     // NV-DXVK [GpuScene] slice 8b: THE CHANGED-SLOT PREDICTOR -- no full pack.
     //
@@ -3194,10 +3237,13 @@ namespace dxvk {
     //   - a mirror that still vouches for the device copy (not replaced, not
     //     GPU-rewritten, not invalidated)
     //   - no PointInstancer run (the template is GPU-rewritten every frame)
-    //   - an owner NOT stamped this frame. Every lifecycle path that updates an
-    //     instance stamps it, because garbageCollection reaps anything that is
-    //     not stamped: processDrawCallState, preserveInstance,
+    //   - an owner not stamped since the frame BEFORE the pack: one stamped in
+    //     the same frame may have been written after it. Every lifecycle path that
+    //     updates an instance stamps it, because garbageCollection reaps anything
+    //     that is not stamped: processDrawCallState, preserveInstance,
     //     ResidentScene::touch, the portal and view-model clones.
+    //   - or an owner that is held, and was at the pack. It reads as stamped in
+    //     every frame, but whoever holds it lets go before it changes.
     //   - the same linked BLAS at the same surfaceInputGen, which catches the
     //     one writer that does NOT stamp: SceneManager::syncLinkedInstances.
     //
@@ -3242,7 +3288,8 @@ namespace dxvk {
     // surfaces: those slices come from the game's own dynamic SRVs, so they
     // are the ones that actually churn, and a slot nobody reports a
     // reference for is a slot the sweep will reclaim.
-    auto observeRefs = [&](const auto& indices) {
+    auto observeRefs = [&](const auto& indices, Tally& tally) {
+        auto& [staleSurfaces, maxBufferIndex, oobIndices, deadIndices, liveSurfaces, maxPreviousSurfaceIndex, predicted, skipped, stored, changed, later] = tally;
         bool stale = false;
         for (const uint32_t idx : indices) {
           if (idx == kSurfaceInvalidBufferIndex) {
@@ -3274,12 +3321,18 @@ namespace dxvk {
     // mapping loop, and everything else. Published through
     // s_uploadSurfaceSplitUs for the line in buildBlases, which runs this.
     const auto tUpPack0 = std::chrono::steady_clock::now();
-    for (uint32_t i = 0; i < slotCount; ++i) {
+    const auto packSlot = [&](uint32_t i, Tally& tally, bool sideBySide) {
       RtInstance* const currentInstancePtr = m_reorderedSurfaces[i];
       if (currentInstancePtr == nullptr) {
-        continue;  // a hole: no run owns it and nothing references it
+        return;  // a hole: no run owns it and nothing references it
       }
-      ++liveSurfaces;
+      // Eyes are numbered in slot order, an index offset is added to the instance itself for a moment, and a score is
+      // logged: all of those one after the other.
+      if (sideBySide && (scoring || currentInstancePtr->surface.eyeParams || m_reorderedSurfacesFirstIndexOffset[i] != 0u)) {
+        tally.later.push_back(i);
+        return;
+      }
+      ++tally.liveSurfaces;
       const auto& currentInstance = *currentInstancePtr;
       RtSurface& currentSurface = currentInstancePtr->surface;
 
@@ -3304,18 +3357,19 @@ namespace dxvk {
             && m_surfaceDelta.vouches(i)
             && in.ownerIdent == currentInstance.getCacheIdentity()
             && in.firstIndexOffset == m_reorderedSurfacesFirstIndexOffset[i]
-            && currentInstance.getFrameLastUpdated() != frameId
+            && (currentInstance.isHeld() ? in.packedHeld : currentInstance.getFrameLastUpdated() < in.packedFrame)
             && in.blas == blas
             && in.blasGen == blas->surfaceInputGen;
         if (unchanged) {
-          ++m_surfPack.predicted;
+          ++tally.predicted;
         }
 
         if (unchanged && skipArmed) {
-          m_surfaceDelta.keep(i);
-          ++m_surfPack.skipped;
-          observeRefs(in.bufRefs);
+          ++tally.skipped;
+          observeRefs(in.bufRefs, tally);
         } else {
+          // Zeroed, because writeGPUPadding skips its bytes in a release build.
+          alignas(16) uint8_t row[kSurfaceGPUSize] = {};
           uint32_t eyeDataIndex = eyeDataIndexInvalid;
           if (currentSurface.eyeParams) {
             eyeDataIndex = static_cast<uint32_t>(eyeData.size());
@@ -3349,10 +3403,14 @@ namespace dxvk {
 
           // Split instance geometry need to have their first index offset set in their corresponding surface instances
           std::size_t dataOffset = 0;
-          currentSurface.firstIndex += m_reorderedSurfacesFirstIndexOffset[i];
+          if (!sideBySide) {
+            currentSurface.firstIndex += m_reorderedSurfacesFirstIndexOffset[i];
+          }
           // The material table is laid out per surface, so the material index equals the surface index
-          currentSurface.writeGPUData(m_surfaceDelta.scratch(), dataOffset, i, timeUs, i, eyeDataIndex);
-          currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
+          currentSurface.writeGPUData(row, dataOffset, i, timeUs, i, eyeDataIndex);
+          if (!sideBySide) {
+            currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
+          }
           assert(dataOffset == kSurfaceGPUSize);
 
           // Surface::skipsBackFace (data13.z bit 28): a blended surface whose back the game never draws.
@@ -3362,16 +3420,16 @@ namespace dxvk {
               (currentInstance.getVkInstance().flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) == 0) {
             constexpr size_t kTextureFlagsOffset = 13 * 16 + 8;
             uint32_t textureFlags;
-            std::memcpy(&textureFlags, m_surfaceDelta.scratch() + kTextureFlagsOffset, sizeof(textureFlags));
+            std::memcpy(&textureFlags, row + kTextureFlagsOffset, sizeof(textureFlags));
             textureFlags |= 1u << 28;
-            std::memcpy(m_surfaceDelta.scratch() + kTextureFlagsOffset, &textureFlags, sizeof(textureFlags));
+            std::memcpy(row + kTextureFlagsOffset, &textureFlags, sizeof(textureFlags));
           }
 
           // THE SCORE. `unchanged` implies the mirror vouched for this slot, so
           // comparing against it before commit overwrites it is exact.
           if (unchanged && scoring) {
             const uint8_t* was = m_surfaceDelta.mirrorAt(i);
-            const uint8_t* now = m_surfaceDelta.scratch();
+            const uint8_t* now = row;
             uint32_t rows = 0u;
             for (uint32_t r = 0; r < uint32_t(kSurfaceGPUSize / 16); ++r) {
               if (std::memcmp(was + r * 16u, now + r * 16u, 16u) != 0) {
@@ -3398,7 +3456,9 @@ namespace dxvk {
                 const bool prevIsCur = std::memcmp(&currentSurface.prevObjectToWorld,
                                                    &currentSurface.objectToWorld, sizeof(Matrix4)) == 0;
                 failDetail += str::format(
-                  " [slot=", i, " rows=0x", std::hex, rows,
+                  " [slot=", i, " held=", (currentInstance.isHeld() ? 1 : 0), " buffers=", in.bufRefs[0], ",", in.bufRefs[1], ",", in.bufRefs[2], ",", in.bufRefs[3], "->",
+                  currentSurface.positionBufferIndex, ",", currentSurface.previousPositionBufferIndex, ",", currentSurface.normalBufferIndex, ",", currentSurface.texcoordBufferIndex,
+                  " rows=0x", std::hex, rows,
                   " flags1=0x", f1Was, "->0x", f1Now, std::dec,
                   " pick=", pickWas, "->", pickNow,
                   " prevT=(", ptWas[0], ",", ptWas[1], ",", ptWas[2], ")->(",
@@ -3421,13 +3481,18 @@ namespace dxvk {
 
           // The PI template is written back by the culling shader (instance 0's
           // transform, in GPU float), so the mirror stops vouching for it.
-          m_surfaceDelta.commit(i, isPiRun);
+          ++tally.stored;
+          if (m_surfaceDelta.store(i, row, isPiRun)) {
+            tally.changed.push_back(i);
+          }
 
           const RtSurface& s = currentSurface;
           in.ownerIdent       = currentInstance.getCacheIdentity();
           in.blas             = blas;
           in.blasGen          = (blas != nullptr) ? blas->surfaceInputGen : 0u;
           in.firstIndexOffset = m_reorderedSurfacesFirstIndexOffset[i];
+          in.packedFrame      = frameId;
+          in.packedHeld       = currentInstance.isHeld();
           in.bufRefs = {
             s.positionBufferIndex, s.previousPositionBufferIndex, s.normalBufferIndex,
             s.texcoordBufferIndex, s.color0BufferIndex, s.indexBufferIndex,
@@ -3437,7 +3502,7 @@ namespace dxvk {
             s.texcoordBoundsBufferIndex,
             static_cast<uint32_t>(s.particlePickingBufferIndex),
           };
-          observeRefs(in.bufRefs);
+          observeRefs(in.bufRefs, tally);
         }
       }
 
@@ -3446,8 +3511,37 @@ namespace dxvk {
       // oversizing the mapping vector
       const uint32_t prevIdx = currentInstance.getPreviousSurfaceIndex();
       if (prevIdx != SURFACE_INDEX_INVALID) {
-        maxPreviousSurfaceIndex = std::max(maxPreviousSurfaceIndex, prevIdx);
+        tally.maxPreviousSurfaceIndex = std::max(tally.maxPreviousSurfaceIndex, prevIdx);
       }
+    };
+
+    constexpr uint32_t kGroup = 256u;
+    std::vector<Tally> tallies((slotCount + kGroup - 1u) / kGroup + 1u);   // the last one: slots packed one after the other
+    {
+      jobs::Counter packed;
+      jobs::parallelFor("surfaces.pack", jobs::Priority::CriticalPath, uint32_t(tallies.size() - 1u), 1u, [&](uint32_t group) {
+        for (uint32_t i = group * kGroup, end = std::min(slotCount, i + kGroup); i < end; ++i) {
+          packSlot(i, tallies[group], true);
+        }
+      }, packed);
+      jobs::flush(packed);
+    }
+    for (size_t group = 0; group + 1u < tallies.size(); ++group) {
+      for (const uint32_t i : tallies[group].later) {
+        packSlot(i, tallies.back(), false);
+      }
+    }
+    uint32_t staleSurfaces = 0, maxBufferIndex = 0, oobIndices = 0, deadIndices = 0, liveSurfaces = 0;
+    for (const Tally& tally : tallies) {
+      staleSurfaces += tally.staleSurfaces;
+      maxBufferIndex = std::max(maxBufferIndex, tally.maxBufferIndex);
+      oobIndices += tally.oobIndices;
+      deadIndices += tally.deadIndices;
+      liveSurfaces += tally.liveSurfaces;
+      maxPreviousSurfaceIndex = std::max(maxPreviousSurfaceIndex, tally.maxPreviousSurfaceIndex);
+      m_surfPack.predicted += tally.predicted;
+      m_surfPack.skipped += tally.skipped;
+      m_surfaceDelta.addStored(tally.stored, tally.skipped, tally.changed);
     }
 
     const auto tUpPack1 = std::chrono::steady_clock::now();

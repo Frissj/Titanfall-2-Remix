@@ -658,6 +658,11 @@ namespace dxvk {
       "engine.cull.propFadeReject.1B2476", "engine.dll",
       "0F 2F D8 0F 87 ?? ?? ?? ?? 0F 2F DA 41 0F 28 F2", nullptr, SymbolKind::CodeSite, 3 };
 
+    // Where the engine draws a range of the level's meshes (called by R_DrawWorldMeshes): the jump it takes when that is empty.
+    inline const SymbolDesc kLevelDrawRange {
+      "engine.level.drawRange.empty", "engine.dll",
+      "8B 2C 86 8B 3C 9E 3B FD 0F 84 ?? ?? ?? ?? 48 8B 0D", nullptr, SymbolKind::CodeSite, 8 };
+
     // ------------------------------------------------------------------
     // THE ENGINE'S CULL BRANCHES, in the order of kCullOffSites (d3d11_rtx.cpp),
     // which holds the bytes and the reasoning for each. `addend` is the patched
@@ -672,11 +677,12 @@ namespace dxvk {
     // neighbouring site, which stops matching once that neighbour is patched.
     // ------------------------------------------------------------------
     inline const SymbolDesc kCullOffSymbols[] {
+      // where the map says nothing can be seen from here
+      { "client.cull.unseenLeaf.1A87AF", "client.dll",
+        "FF 90 E8 00 00 00 85 C0 74 C5 42 F7 84 F3 ?? ?? ?? ?? 00 00 40 00", nullptr, SymbolKind::CodeSite, 8 },
       // frustum
       { "client.cull.frustumMainCall.1A883D", "client.dll",
         "EB 26 4D 8B C4 49 8B D5 48 8B CB E8 ?? ?? ?? ??", nullptr, SymbolKind::CodeSite, 11 },
-      { "client.cull.frustumSubView.1A8790", "client.dll",
-        "75 C3 8B CE B8 01 00 00 00 48 D3 E0", nullptr, SymbolKind::CodeSite, 0 },
       { "client.cull.frustumSimd.1A9DB4", "client.dll",
         "85 D2 0F 84 ?? ?? ?? ?? 41 8B C8 BA 01 00 00 00", nullptr, SymbolKind::CodeSite, 2 },
       { "client.cull.frustumScalar.1A9E9B", "client.dll",

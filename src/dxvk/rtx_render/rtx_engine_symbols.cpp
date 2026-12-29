@@ -266,6 +266,20 @@ namespace dxvk {
     }
 
     bool readable(const void* p, size_t bytes) {
+#ifdef _MSC_VER
+      // Reads a byte of every page. Asking Windows took the game's render thread 2% of its time, even with the answers kept.
+      if (uintptr_t(p) <= 0xFFFFu || bytes == 0 || uintptr_t(p) + bytes < uintptr_t(p))
+        return false;
+      __try {
+        const volatile uint8_t* const from = static_cast<const volatile uint8_t*>(p);
+        for (uintptr_t at = uintptr_t(p); at < uintptr_t(p) + bytes; at = (at | 0xFFFu) + 1u)
+          (void) from[at - uintptr_t(p)];
+        (void) from[bytes - 1u];
+      } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_GUARD_PAGE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+      }
+      return true;
+#endif
       constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
                             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
       return queryProtect(p, bytes, kRead);

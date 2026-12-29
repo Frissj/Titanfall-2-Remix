@@ -54,108 +54,54 @@ namespace dxvk {
     return m_tables[type][currentIdx()]->bindlessDescSet;
   }
 
-  template<VkDescriptorType Type, typename T, typename U>
-  void BindlessResourceManager::createDescriptorSet(const Rc<DxvkContext>& ctx, const std::vector<U>& engineObjects, const T& dummyDescriptor) {
-    const size_t numDescriptors = std::max((size_t) 1, engineObjects.size()); // Must always leave 1 to have a valid binding set
+  void BindlessResourceManager::updateTextureSlots(const std::vector<TextureRef>& textures) {
+    TextureTableStats stats;
+    std::string dropped;
+    m_changedTextureSlots.clear();
+
+    const size_t had = m_textureSlots.size();
+    m_textureSlots.resize(std::max(had, textures.size()));
+    for (size_t i = 0; i < m_textureSlots.size(); ++i) {
+      DxvkImageView* const now = i < textures.size() ? textures[i].getImageView() : nullptr;
+      DxvkImageView* const was = std::exchange(m_textureSlots[i].view, now);
+      if (now == was) {
+        continue;
+      }
+      m_changedTextureSlots.push_back(uint32_t(i));
+      if (i >= std::min(had, textures.size())) {
+        continue;
+      }
+      if (was == nullptr) {
+        ++stats.recovered;
+      } else if (now != nullptr) {
+        ++stats.changed;
+      } else if (++stats.dropped <= 8u) {
+        dropped += str::format(dropped.empty() ? "" : ",", i);
+      }
+    }
+    m_textureSlots.resize(textures.size());
+
+    // A slot that falls back to the dummy shows as a flicker of everything that uses it.
+    if (stats.dropped != 0u || stats.recovered != 0u) {
+      Logger::info(str::format("[BindlessDrop] f=", m_device->getCurrentFrameId(), " slots=", textures.size(),
+        " dropped=", stats.dropped, " recovered=", stats.recovered, " firstDropped=[", dropped, "]"));
+    }
+
+    stats.slots = uint32_t(textures.size());
+    stats.grew = uint32_t(textures.size() - std::min(had, textures.size()));
+    m_texTableStats = stats;
+  }
+
+  void BindlessResourceManager::writeSamplerDescriptorSet(const std::vector<Rc<DxvkSampler>>& samplers, const VkDescriptorImageInfo& dummyDescriptor) {
+    const size_t numDescriptors = std::max((size_t) 1, samplers.size()); // Must always leave 1 to have a valid binding set
     assert(numDescriptors <= kMaxBindlessResources);
 
-    std::vector<T> descriptorInfos(numDescriptors);
-    descriptorInfos[0] = dummyDescriptor; // we set the first descriptor to be a dummy (size is always at least 1) and overwrite it if there are valid engine objects
-
-    // NV-DXVK [BindlessDrop]: per-slot validity this frame (texture table only).
-    // NV-DXVK [MatChurn]: and the handle itself, so a slot swapping one live
-    // image for another is visible as well as a slot going dummy.
-    std::vector<uint8_t> curTexSlotValid;
-    std::vector<uint64_t> curTexSlotView;
-    if constexpr (Type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-      curTexSlotValid.assign(engineObjects.size(), 0u);
-      curTexSlotView.assign(engineObjects.size(), 0ull);
-    }
-
-    uint32_t idx = 0;
-    for (auto&& engineObject : engineObjects) {
-      descriptorInfos[idx] = dummyDescriptor;
-
-      if constexpr (Type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-        DxvkImageView* imageView = engineObject.getImageView();
-        if (imageView != nullptr) {
-          descriptorInfos[idx].sampler = nullptr;
-          descriptorInfos[idx].imageView = imageView->handle();
-          descriptorInfos[idx].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-          ctx->getCommandList()->trackResource<DxvkAccess::Read>(imageView);
-          curTexSlotValid[idx] = 1u;
-          curTexSlotView[idx] = reinterpret_cast<uint64_t>(imageView->handle());
-        }
-      } else if constexpr (Type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
-        if (engineObject.defined()) {
-          descriptorInfos[idx] = engineObject.getDescriptor().buffer;
-          ctx->getCommandList()->trackResource<DxvkAccess::Read>(engineObject.buffer());
-        }
-      } else if constexpr (Type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-        if (engineObject != nullptr) {
-          descriptorInfos[idx].sampler = engineObject->handle();
-          descriptorInfos[idx].imageView = nullptr;
-        }
-      } else {
-        static_assert(Type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || Type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || Type != VK_DESCRIPTOR_TYPE_SAMPLER, "Support for this descriptor type has not been implemented yet.");
-        return;
+    std::vector<VkDescriptorImageInfo> descriptorInfos(numDescriptors, dummyDescriptor);
+    for (size_t i = 0; i < samplers.size(); ++i) {
+      if (samplers[i] != nullptr) {
+        descriptorInfos[i].sampler = samplers[i]->handle();
+        descriptorInfos[i].imageView = nullptr;
       }
-
-      ++idx;
-    }
-
-    // NV-DXVK [BindlessDrop]: report texture slots that flipped valid->dummy
-    // since last frame. A drop means every surface whose material references
-    // that slot samples the DUMMY texture for exactly this frame — a
-    // one-frame, whole-group material flicker with geometry, VS attribution
-    // and surface bytes all provably intact (which is precisely the state
-    // every geometry-side probe of 2026-08-02 converged on). The game swaps/
-    // frees texture views asynchronously (see the getImageHash UAF finding),
-    // so transient null views here are expected to be the mechanism; this
-    // log makes each occurrence joinable to the on-screen flick by frame id.
-    if constexpr (Type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-      uint32_t dropped = 0u, recovered = 0u, changed = 0u;
-      uint32_t firstDropped[8] = {};
-      uint32_t nFirst = 0u;
-      const size_t nCompare = std::min(curTexSlotValid.size(), m_prevTexSlotValid.size());
-      for (size_t s = 0; s < nCompare; ++s) {
-        if (m_prevTexSlotValid[s] != 0u && curTexSlotValid[s] == 0u) {
-          ++dropped;
-          if (nFirst < 8u) { firstDropped[nFirst++] = uint32_t(s); }
-        } else if (m_prevTexSlotValid[s] == 0u && curTexSlotValid[s] != 0u) {
-          ++recovered;
-        } else if (curTexSlotValid[s] != 0u && m_prevTexSlotView[s] != curTexSlotView[s]) {
-          // NV-DXVK [MatChurn]: still valid, but pointing at a DIFFERENT image
-          // than last frame. Every material holding this slot index now samples
-          // something else, with nothing about the material itself having moved.
-          ++changed;
-        }
-      }
-      if (dropped != 0u || recovered != 0u) {
-        std::string slots;
-        for (uint32_t i = 0; i < nFirst; ++i) {
-          slots += (i ? "," : "");
-          slots += str::format(firstDropped[i]);
-        }
-        Logger::info(str::format(
-          "[BindlessDrop] f=", m_device->getCurrentFrameId(),
-          " slots=", curTexSlotValid.size(),
-          " dropped=", dropped,
-          " recovered=", recovered,
-          " firstDropped=[", slots, "]"));
-      }
-
-      // NV-DXVK [MatChurn]: published for the per-frame churn line. Slots past
-      // the previous table's length are new entries, not changes, so they are
-      // reported separately instead of inflating changed/recovered.
-      m_texTableStats.slots = uint32_t(curTexSlotValid.size());
-      m_texTableStats.changed = changed;
-      m_texTableStats.dropped = dropped;
-      m_texTableStats.recovered = recovered;
-      m_texTableStats.grew = uint32_t(curTexSlotValid.size() - nCompare);
-
-      m_prevTexSlotValid = std::move(curTexSlotValid);
-      m_prevTexSlotView = std::move(curTexSlotView);
     }
 
     // NV-DXVK [BindlessTail]: leave no undefined slot in the table.
@@ -184,16 +130,7 @@ namespace dxvk {
     // This does not fix a stale index -- it makes the read defined, so an
     // out-of-range index samples the dummy and gets counted instead of
     // killing the device.
-    Table tableType = Table::Count;
-    switch (Type) {
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:  tableType = Table::Textures; break;
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: tableType = Table::Buffers;  break;
-    case VK_DESCRIPTOR_TYPE_SAMPLER:        tableType = Table::Samplers; break;
-    default:
-      return;
-    }
-
-    BindlessTable* const table = m_tables[tableType][currentIdx()].get();
+    BindlessTable* const table = m_tables[Table::Samplers][currentIdx()].get();
 
     // createLayout declares every table -- samplers included -- for
     // kMaxBindlessResources, so that is the count that has to be defined.
@@ -210,13 +147,8 @@ namespace dxvk {
     memset(&descWrites, 0, sizeof(descWrites));
     descWrites.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     descWrites.descriptorCount = writeCount;
-    descWrites.descriptorType = Type;
-
-    if constexpr (std::is_same_v<T, VkDescriptorImageInfo>) {
-      descWrites.pImageInfo = &descriptorInfos[0];
-    } else if constexpr (std::is_same_v<T, VkDescriptorBufferInfo>) {
-      descWrites.pBufferInfo = &descriptorInfos[0];
-    }
+    descWrites.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    descWrites.pImageInfo = descriptorInfos.data();
 
     table->updateDescriptors(descWrites);
 
@@ -230,7 +162,7 @@ namespace dxvk {
       table->fullyInitialized = true;
       table->liveSlots = liveCount;
 
-      TableStats& stats = m_tableStats[tableType];
+      TableStats& stats = m_tableStats[Table::Samplers];
       stats.live = liveCount;
       stats.peakLive = std::max(stats.peakLive, liveCount);
       // The one-time fill covers the whole table and would report a
@@ -260,84 +192,89 @@ namespace dxvk {
 
     {
       ScopedCpuProfileZoneN("Bindless Textures");
-      createDescriptorSet<VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE>(ctx, rtTextures, dummyImage);
+      updateTextureSlots(rtTextures);
+      m_textureMirror.update(m_textureSlots, m_changedTextureSlots, dummyImage);
+      writeMirroredDescriptorSet<VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE>(Table::Textures, m_textureMirror, std::max(uint32_t(rtTextures.size()), 1u), dummyImage);
     }
     {
       ScopedCpuProfileZoneN("Bindless Buffers");
       m_bufferMirror.update(rtBuffers, updatedBufferSlots, dummyBuffer);
-      trackRetiredBufferResources(ctx);
+      trackRetiredResources(ctx);
       // Slot 0 is always live, the mirror keeps the dummy there for an empty table.
-      writeBufferDescriptorSet(std::max(static_cast<uint32_t>(rtBuffers.size()), 1u), dummyBuffer);
+      writeMirroredDescriptorSet<VK_DESCRIPTOR_TYPE_STORAGE_BUFFER>(Table::Buffers, m_bufferMirror, std::max(static_cast<uint32_t>(rtBuffers.size()), 1u), dummyBuffer);
     }
     {
       ScopedCpuProfileZoneN("Bindless Samplers");
-      createDescriptorSet<VK_DESCRIPTOR_TYPE_SAMPLER>(ctx, samplers, dummySampler);
+      writeSamplerDescriptorSet(samplers, dummySampler);
     }
 
     m_frameLastUpdated = m_device->getCurrentFrameId();
     return true;
   }
 
-  void BindlessResourceManager::trackRetiredBufferResources(const Rc<DxvkContext>& ctx) {
-    std::vector<Rc<DxvkResource>> retired = m_bufferMirror.takeRetired();
-    if (retired.empty()) {
-      return;
+  void BindlessResourceManager::trackRetiredResources(const Rc<DxvkContext>& ctx) {
+    for (auto& retired : { m_bufferMirror.takeRetired(), m_textureMirror.takeRetired() }) {
+      if (!retired.empty()) {
+        ctx->getCommandList()->trackResource<DxvkAccess::None>(Rc<DxvkResource>(new ResourceSnapshot(std::vector<Rc<DxvkResource>>(retired))));
+      }
     }
-
-    ctx->getCommandList()->trackResource<DxvkAccess::None>(Rc<DxvkResource>(new BufferResourceSnapshot(std::move(retired))));
   }
 
-  void BindlessResourceManager::writeBufferDescriptorSet(uint32_t liveCount, const VkDescriptorBufferInfo& dummyDescriptor) {
-    BindlessTable* const table = m_tables[Table::Buffers][currentIdx()].get();
+  template<VkDescriptorType Type, typename Mirror, typename Descriptor>
+  void BindlessResourceManager::writeMirroredDescriptorSet(Table tableType, Mirror& mirror, uint32_t liveCount, const Descriptor& dummyDescriptor) {
+    BindlessTable* const table = m_tables[tableType][currentIdx()].get();
 
-    m_bufferWrites.clear();
-
-    // NV-DXVK [BindlessTail]: leave no undefined slot in the table. Same two
-    // windows as in createDescriptorSet: the whole table once per set, then only
-    // the slots that were live and are now past the count (a scene clear). The
-    // mirror writes [0, liveCount), so these never overlap its writes.
-    const uint32_t definedCount = table->fullyInitialized ? table->liveSlots : kMaxBindlessResources;
-    std::vector<VkDescriptorBufferInfo> tail;
-    if (definedCount > liveCount) {
-      tail.assign(definedCount - liveCount, dummyDescriptor);
-      VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-      write.dstArrayElement = liveCount;
-      write.descriptorCount = static_cast<uint32_t>(tail.size());
-      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      write.pBufferInfo = tail.data();
-      m_bufferWrites.push_back(write);
-    }
-
-    TableStats& stats = m_tableStats[Table::Buffers];
-    stats.live = liveCount;
-    stats.peakLive = std::max(stats.peakLive, liveCount);
-    // The one-time fill is not a shrink, see createDescriptorSet.
-    stats.reDummied = table->fullyInitialized ? static_cast<uint32_t>(tail.size()) : 0u;
-
-    m_bufferMirror.takeWrites(currentIdx(), [this](uint32_t firstSlot, uint32_t count, const VkDescriptorBufferInfo* pDescriptors) {
+    m_mirrorWrites.clear();
+    const auto write = [this](uint32_t firstSlot, uint32_t count, const Descriptor* pDescriptors) {
       VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
       write.dstArrayElement = firstSlot;
       write.descriptorCount = count;
-      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      write.pBufferInfo = pDescriptors;
-      m_bufferWrites.push_back(write);
-    });
-    if (m_bufferWrites.empty()) {
+      write.descriptorType = Type;
+      if constexpr (std::is_same_v<Descriptor, VkDescriptorImageInfo>) {
+        write.pImageInfo = pDescriptors;
+      } else {
+        write.pBufferInfo = pDescriptors;
+      }
+      m_mirrorWrites.push_back(write);
+    };
+
+    // NV-DXVK [BindlessTail]: leave no undefined slot in the table. Same two
+    // windows as in writeSamplerDescriptorSet: the whole table once per set, then only
+    // the slots that were live and are now past the count (a scene clear). The
+    // mirror writes [0, liveCount), so these never overlap its writes.
+    const uint32_t definedCount = table->fullyInitialized ? table->liveSlots : kMaxBindlessResources;
+    std::vector<Descriptor> tail;
+    if (definedCount > liveCount) {
+      tail.assign(definedCount - liveCount, dummyDescriptor);
+      write(liveCount, static_cast<uint32_t>(tail.size()), tail.data());
+    }
+
+    TableStats& stats = m_tableStats[tableType];
+    stats.live = liveCount;
+    stats.peakLive = std::max(stats.peakLive, liveCount);
+    // The one-time fill is not a shrink, see writeSamplerDescriptorSet.
+    stats.reDummied = table->fullyInitialized ? static_cast<uint32_t>(tail.size()) : 0u;
+
+    mirror.takeWrites(currentIdx(), write);
+    if (m_mirrorWrites.empty()) {
       return;
     }
 
-    table->updateDescriptors(static_cast<uint32_t>(m_bufferWrites.size()), m_bufferWrites.data());
+    table->updateDescriptors(static_cast<uint32_t>(m_mirrorWrites.size()), m_mirrorWrites.data());
     table->fullyInitialized = true;
     table->liveSlots = liveCount;
   }
 
   void BindlessResourceManager::releaseBufferDescriptors(const Rc<DxvkContext>& ctx, bool gpuIdle) {
     m_bufferMirror.release();
+    m_textureMirror.release();
+    m_textureSlots.clear();
 
     if (gpuIdle) {
       m_bufferMirror.takeRetired();
+      m_textureMirror.takeRetired();
     } else if (ctx != nullptr) {
-      trackRetiredBufferResources(ctx);
+      trackRetiredResources(ctx);
     }
   }
 

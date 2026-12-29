@@ -21,6 +21,7 @@
 */
 #pragma once
 
+#include <atomic>
 #include <sstream>
 #include <iomanip>
 #include <cassert>
@@ -35,6 +36,7 @@
 #include "../util/util_quat.h"
 #include "../util/util_pack.h"
 #include "../util/util_fast_cache.h"
+#include "../util/util_jobs.h"
 #include "dxvk_bind_mask.h"
 #include <type_traits>
 #include <unordered_map>
@@ -299,9 +301,11 @@ struct BufferSlotTable {
   // let the buffer go and an instance that was not redrawn is still carrying the
   // index. Reviving on that would mean no slot with any surviving surface could
   // ever be freed.
+  //
+  // Surfaces are packed on several threads, which may all mark the same slot with the same frame.
   void markReferenced(uint32_t idx, uint32_t frameId) {
     if (idx < m_lastRefFrame.size()) {
-      m_lastRefFrame[idx] = frameId;
+      reinterpret_cast<std::atomic<uint32_t>&>(m_lastRefFrame[idx]).store(frameId, std::memory_order_relaxed);
     }
   }
 
@@ -350,12 +354,26 @@ struct BufferSlotTable {
   // slice without changing the DxvkBuffer object, so its slot never changes hands
   // and the table would keep serving the text of an earlier frame.
   const std::vector<uint32_t>& getUpdatedSlots() {
-    for (const auto& [buffer, idx] : m_map) {
-      const DxvkBufferSliceHandle slice = buffer.getSliceHandle();
-      if (!(slice == m_writtenSlices[idx])) {
-        m_writtenSlices[idx] = slice;
-        m_updatedSlots.push_back(idx);
+    // The table has what the map has, without the walk. A buffer only tells if it is asked, and there are thousands.
+    constexpr uint32_t kGroup = 512u;
+    const uint32_t count = static_cast<uint32_t>(m_table.size());
+    std::vector<std::vector<uint32_t>> updated((count + kGroup - 1u) / kGroup);
+    jobs::Counter compared;
+    jobs::parallelFor("buffers.compare", jobs::Priority::CriticalPath, static_cast<uint32_t>(updated.size()), 1u, [&](uint32_t group) {
+      for (uint32_t idx = group * kGroup, end = std::min(count, idx + kGroup); idx < end; ++idx) {
+        if (!m_table[idx].defined()) {
+          continue;
+        }
+        const DxvkBufferSliceHandle slice = m_table[idx].getSliceHandle();
+        if (!(slice == m_writtenSlices[idx])) {
+          m_writtenSlices[idx] = slice;
+          updated[group].push_back(idx);
+        }
       }
+    }, compared);
+    jobs::flush(compared);
+    for (const auto& slots : updated) {
+      m_updatedSlots.insert(m_updatedSlots.end(), slots.begin(), slots.end());
     }
     return m_updatedSlots;
   }

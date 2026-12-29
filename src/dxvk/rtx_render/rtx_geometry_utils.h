@@ -25,8 +25,11 @@
 #include "dxvk_context.h"
 #include "dxvk_pipemanager.h"
 
+#include <unordered_set>
+
 #include "../util/util_matrix.h"
 #include "rtx/pass/gen_tri_list_index_buffer_indices.h"
+#include "rtx/pass/interleave_geometry_indices.h"
 #include "rtx/pass/terrain_baking/decode_and_add_opacity_binding_indices.h"
 #include "rtx_types.h"
 #include "rtx_common_object.h"
@@ -51,6 +54,12 @@ namespace dxvk {
     std::unique_ptr<RtxStagingDataAlloc> m_pSmoothNormalsHashData;
     Rc<DxvkContext> m_skinningContext;
     uint32_t m_skinningCommands = 0;
+
+    // Asked for by interleaveGeometry, sent by flushInterleave. Render thread only.
+    std::vector<InterleaveGeometryDraw> m_interleaveDraws;
+    std::vector<Rc<DxvkBuffer>> m_interleaveInputs;
+    struct BufferHash { size_t operator()(const Rc<DxvkBuffer>& b) const { return std::hash<const void*>()(b.ptr()); } };
+    std::unordered_set<Rc<DxvkBuffer>, BufferHash> m_interleaveOutputs;
 
   public:
     explicit RtxGeometryUtils(DxvkDevice* pDevice);
@@ -225,13 +234,16 @@ namespace dxvk {
     void dispatchGenTriList(const Rc<DxvkContext>& ctx, const GenTriListArgs& args, const DxvkBufferSlice& dst, const RasterBuffer* srcBuffer) const;
     
     /**
-      * \brief Execute a compute shader to interleave vertex data into a single buffer
+      * \brief Interleaves vertex data into a single buffer, with a compute shader
+      *
+      * The buffer is written by the next flushInterleave, which comes before anything that reads it.
       */
+    void flushInterleave(const Rc<DxvkContext>& ctx);
     void interleaveGeometry(
       const Rc<DxvkContext>& ctx,
       const RasterGeometry& input,
       InterleavedGeometryDescriptor& output,
-      bool forceNormals = false) const;
+      bool forceNormals = false);
 
     /**
       * \brief Execute a compute shader to generate smooth normals on the GPU

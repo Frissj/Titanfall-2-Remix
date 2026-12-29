@@ -181,9 +181,9 @@ namespace dxvk {
     
     std::unique_ptr<BindlessTable> m_tables[Table::Count][kMaxFramesInFlight];
 
-    // Keeps replaced buffers alive until the command lists that may still read them have finished.
-    struct BufferResourceSnapshot : public DxvkResource {
-      explicit BufferResourceSnapshot(std::vector<Rc<DxvkResource>>&& resources)
+    // Keeps replaced buffers and images alive until the command lists that may still read them have finished.
+    struct ResourceSnapshot : public DxvkResource {
+      explicit ResourceSnapshot(std::vector<Rc<DxvkResource>>&& resources)
         : m_resources(std::move(resources)) { }
 
       const std::vector<Rc<DxvkResource>> m_resources;
@@ -203,24 +203,29 @@ namespace dxvk {
 
     // Each frame in flight owns a descriptor set, so the mirror queues every changed slot for each of them.
     BufferMirror m_bufferMirror { kMaxFramesInFlight, kMaxBindlessResources };
-    std::vector<VkWriteDescriptorSet> m_bufferWrites;
+    std::vector<VkWriteDescriptorSet> m_mirrorWrites;
+
+    struct TextureSlot {
+      DxvkImageView* view = nullptr;
+      bool defined() const { return view != nullptr; }
+    };
+    struct TextureMirrorTraits {
+      using Buffer = TextureSlot;
+      using Descriptor = VkDescriptorImageInfo;
+      using Resource = Rc<DxvkResource>;
+
+      static Descriptor descriptor(const Buffer& slot) { return { VK_NULL_HANDLE, slot.view->handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; }
+      static Resource resource(const Buffer& slot) { return Resource(slot.view); }
+      static bool isSameResource(const Resource& stored, const Buffer& slot) { return stored.ptr() == slot.view; }
+    };
+
+    BindlessBufferMirror<TextureMirrorTraits> m_textureMirror { kMaxFramesInFlight, kMaxBindlessResources };
+    // What each slot shows. The mirror holds on to these views, so no other view can have the same address.
+    std::vector<TextureSlot> m_textureSlots;
+    std::vector<uint32_t> m_changedTextureSlots;
 
     uint32_t m_globalBindlessDescSetIdx = 0;
     uint32_t m_frameLastUpdated = UINT_MAX;
-
-    // NV-DXVK [BindlessDrop]: per-texture-slot validity from the previous
-    // frame's descriptor build. A slot that was valid last frame and falls
-    // back to the dummy descriptor this frame means every surface sampling
-    // that texture renders with the dummy for exactly this frame — the
-    // one-frame group "material flicker" shape. Tracks valid->dummy and
-    // dummy->valid transitions; see createDescriptorSet.
-    std::vector<uint8_t> m_prevTexSlotValid;
-
-    // NV-DXVK [MatChurn]: the actual VkImageView handle each texture slot held
-    // last frame. m_prevTexSlotValid can only see a slot fall back to the dummy;
-    // this sees a slot swap one real image for another, which is the streaming
-    // rename case and leaves validity untouched.
-    std::vector<uint64_t> m_prevTexSlotView;
 
     TextureTableStats m_texTableStats;
 
@@ -238,11 +243,14 @@ namespace dxvk {
 
     void createGlobalBindlessDescPool();
 
-    template<VkDescriptorType Type, typename T, typename U>
-    void createDescriptorSet(const Rc<DxvkContext>& ctx, const std::vector<U>& engineObjects, const T& dummyDescriptor);
+    void writeSamplerDescriptorSet(const std::vector<Rc<DxvkSampler>>& samplers, const VkDescriptorImageInfo& dummyDescriptor);
 
-    void trackRetiredBufferResources(const Rc<DxvkContext>& ctx);
+    // Finds the texture slots that show another view than last frame.
+    void updateTextureSlots(const std::vector<TextureRef>& textures);
 
-    void writeBufferDescriptorSet(uint32_t liveCount, const VkDescriptorBufferInfo& dummyDescriptor);
+    void trackRetiredResources(const Rc<DxvkContext>& ctx);
+
+    template<VkDescriptorType Type, typename Mirror, typename Descriptor>
+    void writeMirroredDescriptorSet(Table tableType, Mirror& mirror, uint32_t liveCount, const Descriptor& dummyDescriptor);
   };
 } // namespace dxvk 

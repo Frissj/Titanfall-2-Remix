@@ -147,6 +147,11 @@ namespace dxvk {
 
     // A GPU pass owns this element; the CPU does not write it and the mirror
     // stops vouching for it (PointInstancer duplicate slots).
+    // commit in two halves, for packing from several threads: store takes an element's bytes and says whether they
+    // changed, any number of elements at a time. addStored then counts them and queues the changed ones.
+    bool store(uint32_t index, const uint8_t* bytes, bool gpuRewritesAfter);
+    void addStored(uint32_t elements, uint32_t kept, const std::vector<uint32_t>& changed);
+
     void gpuOwned(uint32_t index) { if (index < m_valid.size()) m_valid[index] = 0; }
 
     // Slice 8b. Whether the device buffer holds exactly the mirror's bytes for

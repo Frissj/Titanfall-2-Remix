@@ -131,8 +131,8 @@ namespace dxvk {
     if (m_deviceAddress == 0) {
       VkBufferDeviceAddressInfo bufferInfo { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
       bufferInfo.buffer = m_physSlice.handle;
-      m_deviceAddress = vkd->vkGetBufferDeviceAddress(vkd->device(), &bufferInfo);
-      m_deviceAddress += getDynamicOffset(0);
+      // In one go: several threads may ask for the same buffer.
+      m_deviceAddress = vkd->vkGetBufferDeviceAddress(vkd->device(), &bufferInfo) + getDynamicOffset(0);
     }
     return m_deviceAddress;
   }

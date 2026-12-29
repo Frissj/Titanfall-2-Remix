@@ -636,7 +636,12 @@ namespace dxvk {
                                   : ib->GetImmutableData().size() == ib->Desc()->ByteWidth ? ib->GetImmutableData().data() : nullptr;
       first = 0;
       last = INT32_MAX;
-      if (mapped != nullptr) {
+      // Vertices that stay are there in full already: for an outline that was every index of a whole model, each frame.
+      const bool anew = layout != nullptr && std::any_of(layout->elements.begin(), layout->elements.end(), [&](const D3D11_INPUT_ELEMENT_DESC& e) {
+        D3D11Buffer* const vb = st.ia.vertexBuffers[e.InputSlot].buffer.ptr();
+        return vb != nullptr && e.InputSlotClass != D3D11_INPUT_PER_INSTANCE_DATA && vb->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT;
+      });
+      if (mapped != nullptr && anew) {
         m_indices.resize(to - from);
         memcpyFromWC(m_indices.data(), mapped + from, m_indices.size());
         uint32_t least = UINT32_MAX, most = 0u;

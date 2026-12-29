@@ -69,6 +69,9 @@ namespace dxvk {
     inline static std::atomic<uint32_t> s_gameFrame { 0u };
     static uint32_t gameFrame() { return s_gameFrame.load(std::memory_order_relaxed); }
 
+    // Called for what the scene has of the view that is being drawn.
+    void beginScene();
+
     uint32_t getDrawCallID() const { return m_drawCallID; }
     // NV-DXVK: Cross-context draw-count transfer. Deferred contexts record
     // draws onto their own D3D11Rtx instance, so their m_drawCallID is

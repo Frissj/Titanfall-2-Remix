@@ -266,17 +266,29 @@ namespace dxvk {
     m_stats.fullBytes += bytes;
   }
 
-  bool DeltaUploadTable::commit(uint32_t index, bool gpuRewritesAfter) {
+  bool DeltaUploadTable::store(uint32_t index, const uint8_t* bytes, bool gpuRewritesAfter) {
     assert(index < m_count);
     uint8_t* dst = m_mirror.data() + size_t(index) * m_elementSize;
-    ++m_stats.elements;
-    bool dirty = false;
-    if (!m_valid[index] || std::memcmp(dst, m_scratch.data(), m_elementSize) != 0) {
-      std::memcpy(dst, m_scratch.data(), m_elementSize);
-      m_dirty.push_back(index);
-      dirty = true;
+    const bool dirty = !m_valid[index] || std::memcmp(dst, bytes, m_elementSize) != 0;
+    if (dirty) {
+      std::memcpy(dst, bytes, m_elementSize);
     }
     m_valid[index] = gpuRewritesAfter ? uint8_t(0) : uint8_t(1);
+    return dirty;
+  }
+
+  void DeltaUploadTable::addStored(uint32_t elements, uint32_t kept, const std::vector<uint32_t>& changed) {
+    m_stats.elements += elements;
+    m_stats.kept += kept;
+    m_dirty.insert(m_dirty.end(), changed.begin(), changed.end());
+  }
+
+  bool DeltaUploadTable::commit(uint32_t index, bool gpuRewritesAfter) {
+    ++m_stats.elements;
+    const bool dirty = store(index, m_scratch.data(), gpuRewritesAfter);
+    if (dirty) {
+      m_dirty.push_back(index);
+    }
     // writeGPUPadding skips its bytes in a release build, so without this an
     // element's padding would hold whatever the previous element packed there and
     // an unchanged element would compare as changed.

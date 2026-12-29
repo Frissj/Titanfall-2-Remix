@@ -1326,8 +1326,9 @@ namespace dxvk {
       friend class ImGUI;
       friend class RtxOptions;
 
-      RTX_OPTION("rtx.gpuScene", bool, verify, true,
-                 "THE ACCEPTANCE GATE FOR SLICE 8. Every frame: every TLAS surface index and every\n"
+      RTX_OPTION("rtx.gpuScene", bool, verify, false,
+                 "Off since 2026-12-29: no wrong prediction in four levels. Unchanged surfaces and materials are then\n"
+                 "not packed again; every 64th frame packs them all and checks. On, every frame: every TLAS surface index and every\n"
                  "PointInstancer range must land on a slot this frame's walk owns, and no slot may be\n"
                  "claimed twice. Every rtx.gpuScene.verifyInterval frames: the surface and surface-material\n"
                  "device buffers are copied back and compared byte-for-byte against the delta mirrors,\n"

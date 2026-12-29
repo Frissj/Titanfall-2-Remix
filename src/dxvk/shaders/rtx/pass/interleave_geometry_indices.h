@@ -135,7 +135,35 @@ struct InterleaveGeometryArgs {
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(InterleaveGeometryArgs) <= 128, "InterleaveGeometryArgs must fit in MaxPushConstantSize.");
+#define INTERLEAVE_GEOMETRY_ADDRESS(T) uint64_t
+#else
+#define INTERLEAVE_GEOMETRY_ADDRESS(T) T*
+#endif
+
+// One mesh: its layout, and the device addresses of its buffers, each a multiple of 4. Only what args names is read.
+struct InterleaveGeometryDraw {
+  InterleaveGeometryArgs args;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) output;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) position;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) normal;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) texcoord;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) color0;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) texcoordBounds;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) boneMatrix;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) boneIndex;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) boneWeight;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) texcoord1;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) vguiTexcoord3;
+  INTERLEAVE_GEOMETRY_ADDRESS(float) vguiGlyphDims;
+  INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) boneBase;
+};
+
+struct InterleaveGeometryPush {
+  uint32_t draw;   // in the table
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(InterleaveGeometryDraw) == 128 + 13 * 8, "the shader's layout");
 #endif
 
 // NV-DXVK: bit positions for InterleaveGeometryArgs::flags. Defined as
@@ -166,25 +194,4 @@ static_assert(sizeof(InterleaveGeometryArgs) <= 128, "InterleaveGeometryArgs mus
 // NV-DXVK (DX11 port): shift past the D3D11 graphics slot range (0..1151) so
 // m_rc[] slots don't collide with PS CB slots. See gpu_skinning_binding_indices.h
 // for the full rationale.
-#define INTERLEAVE_GEOMETRY_BINDING_OUTPUT           1170
-#define INTERLEAVE_GEOMETRY_BINDING_POSITION_INPUT   1171
-#define INTERLEAVE_GEOMETRY_BINDING_NORMAL_INPUT     1172
-#define INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_INPUT   1173
-#define INTERLEAVE_GEOMETRY_BINDING_COLOR0_INPUT     1174
-#define INTERLEAVE_GEOMETRY_BINDING_BONE_MATRIX      1175
-#define INTERLEAVE_GEOMETRY_BINDING_BONE_INDEX       1176
-#define INTERLEAVE_GEOMETRY_BINDING_BONE_WEIGHT      1177
-// NV-DXVK: lightmap UV (TEXCOORD1) input. Bound only when
-// args.texcoord1StrideFormat is non-zero; placeholder buffer otherwise.
-#define INTERLEAVE_GEOMETRY_BINDING_TEXCOORD1_INPUT  1178
-// NV-DXVK: TF2 worldspace VGUI int4 stream (semantic TEXCOORD3 per the
-// D3D11 input layout). Bound only when flags & VGUI_LAYOUT_ENABLE is set;
-// placeholder buffer otherwise. See InterleaveGeometryArgs::vguiTexcoord3*.
-#define INTERLEAVE_GEOMETRY_BINDING_VGUI_TEXCOORD3   1179
-// NV-DXVK: TF2 VGUI glyph dimensions input (TEXCOORD2, R32G32_SFLOAT).
-// Bound only when flags & VGUI_LAYOUT_ENABLE is set; placeholder otherwise.
-#define INTERLEAVE_GEOMETRY_BINDING_VGUI_GLYPH_DIMS  1180
-// NV-DXVK: per-instance bone-base buffer (the COLOR1/I R16G16B16A16_UINT stream).
-// Bound only when the draw has a per-instance COLOR1 base; placeholder otherwise.
-#define INTERLEAVE_GEOMETRY_BINDING_BONE_BASE        1181
-#define INTERLEAVE_GEOMETRY_BINDING_TEXCOORD_BOUNDS_INPUT 1182
+#define INTERLEAVE_GEOMETRY_BINDING_DRAWS 1170

@@ -1920,6 +1920,9 @@ struct BlasEntry {
   // Holds the scene pass in which an instance of this geometry splits it into one build geometry per billboard, to bind opacity micromaps per billboard.
   // A BLAS of its own holds one build geometry, so in that pass all instances of the geometry are merged, whatever their geometry flags.
   uint32_t splitLayoutPass = 0;
+  // The last scene pass that gave this geometry a BLAS of its own.
+  uint32_t ownBlasPass = 0;
+  uint32_t ownBlasGroup = 0;   // and which one was the first, in AccelManager::m_uniqueDynamicBlas
 
   std::vector<VkAccelerationStructureGeometryKHR> buildGeometries;
   std::vector<VkAccelerationStructureBuildRangeInfoKHR> buildRanges;
