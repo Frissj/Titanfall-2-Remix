@@ -21,7 +21,7 @@ VisibilityResult evalVolumeNEEVisibility(
   // objects, and ray portals. This excludes ViewModel geometry. Translucent objects are disabled by
   // default because evaluating their material transmittance increases visibility ray cost.
   const bool enableTranslucentShadows = cb.volumeArgs.enableTranslucentShadows != 0;
-  uint8_t rayMask = OBJECT_MASK_OPAQUE | OBJECT_MASK_ALPHA_BLEND;
+  uint8_t rayMask = OBJECT_MASK_OPAQUE | (cb.enableDirectAlphaBlendShadows ? OBJECT_MASK_ALPHA_BLEND : 0);
   rayMask |= enableTranslucentShadows ? OBJECT_MASK_TRANSLUCENT : 0;
 
   // Note: Culling disabled via visibilityModeDisableCulling to avoid light leaking through geometry as this is especially

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 
 #ifndef DXVK_ENABLE_NSIGHT_GRAPHICS_CAPTURE
@@ -134,6 +135,9 @@ namespace dxvk {
     settings.captureDefaultHotkey = false;
     settings.terminateAfterCapture = false;
     settings.noStreamlineCapture = true;
+    // The interface is drawn by Windows' D3D11 into shared images, so the capture layer always reports
+    // VK_KHR_external_memory_win32. Its message box stops the game until someone presses OK, which looks like a hang.
+    settings.noBlockOnFirstIncompatibility = true;
 
     const std::wstring installPathWide = str::tows(install.c_str());
     NGFX_GraphicsCapture_Inject_Vulkan_Params injectParams = { NGFX_GraphicsCapture_Inject_Vulkan_Params_VER };
@@ -230,6 +234,11 @@ namespace dxvk {
 
   void NsightGraphicsCapture::processPendingCaptureRequest() {
 #if DXVK_ENABLE_NSIGHT_GRAPHICS_CAPTURE
+    // A script can ask for a capture by creating this file next to the captures. Removing it is the test for it.
+    if (s_available && std::remove((graphicsCaptureOutputDir() + "/capture.request").c_str()) == 0) {
+      requestGraphicsCapture(graphicsCaptureFramesToCapture());
+    }
+
     const uint32_t framesToCapture = s_pendingFramesToCapture.exchange(0);
     if (framesToCapture == 0) {
       return;

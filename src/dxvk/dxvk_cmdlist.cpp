@@ -75,6 +75,14 @@ namespace dxvk {
   DxvkCommandList::~DxvkCommandList() {
     this->reset();
 
+    // NV-DXVK start: Nsight Graphics capture
+    // The capture layer keeps the queue's past submissions, and looks up their command buffers when a capture begins. One
+    // that was freed fails the capture with "failed to lookup device dispatch object". The recycler has room for 16 lists
+    // and a level load uses more, so while the layer is attached the Vulkan objects of a list are left alive.
+    if (NsightGraphicsCapture::isAvailable())
+      return;
+    // NV-DXVK end
+
     m_vkd->vkDestroySemaphore(m_vkd->device(), m_sdmaSemaphore, nullptr);
     
     m_vkd->vkDestroyCommandPool(m_vkd->device(), m_graphicsPool, nullptr);

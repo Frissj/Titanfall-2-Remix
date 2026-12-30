@@ -706,6 +706,12 @@ namespace dxvk {
       m_missShaderBindingTable.deviceAddress = m_raygenShaderBindingTable.deviceAddress + m_raygenShaderBindingTable.size;
       m_callableShaderBindingTable.deviceAddress = m_missShaderBindingTable.deviceAddress + m_missShaderBindingTable.size;
       m_hitShaderBindingTable.deviceAddress = m_callableShaderBindingTable.deviceAddress + m_callableShaderBindingTable.size;
+
+      // The sizes above include the padding that aligns the next table. A trace reads its table by size and stride, so
+      // from here on they cover the written entries only: the padding is not a shader, and Nsight fails to patch it.
+      m_missShaderBindingTable.size = missCount * handleSizeAligned;
+      m_callableShaderBindingTable.size = callableCount * handleSizeAligned;
+      m_hitShaderBindingTable.size = hitCount * handleSizeAligned;
     }
 
     // Map the SBT buffer and write in the handles

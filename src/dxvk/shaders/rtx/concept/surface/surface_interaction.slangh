@@ -45,6 +45,9 @@ static const uint kFootprintFromRayOrigin = 0u;
 static const uint kFootprintFromRayDirection = 1u;
 static const uint kFootprintFromTextureCoordDiff = 2u;
 static const uint kFootprintFromRayOriginClamped = 3u;
+// NV-DXVK: One pixel of the ray's own cone. The other cone modes project the triangle on the screen first. Particle layers
+// are small quads that a pixel can cross a hundred of, and what a bounce sees of them has nothing to do with the screen.
+static const uint kFootprintFromRayConePixel = 4u;
 
 static const bool SurfaceGenerateTangents = true;
 static const bool SurfaceIgnoreTangents = false;
@@ -123,96 +126,37 @@ bool computeFragmentDdxDdyPerspective(
     return false;
   }
 
-  // NV-DXVK: fp64 promotion for the cancellation-prone arithmetic.
-  //
-  // What stays fp32: clip.w extraction (matrix mul of cb.camera × position
-  // is fp32, no point doing it twice), hit-point screen projection, and
-  // the final outDdx/outDdy cast (the SampleGrad call is fp32 anyway).
-  //
-  // What goes fp64: every multiply/subtract that suffers cancellation when
-  // operands have similar magnitude.
-  //   - screen-space det (cross of two screen edges, both ~hundreds of px)
-  //   - 1/det
-  //   - barycentric solve
-  //   - sum-of-(bary × invW) for interpInvW and ddx_invW / ddy_invW
-  //   - the centred uvW products (uv × invW where uv ~ edge spans, invW ~ 1/clipW)
-  //   - the *catastrophic* subtraction `ddx_uvW − uvHitC·ddx_invW`
-  //   - final divide by interpInvW
-  //
-  // Cost: ~12 fp64 muls + ~6 fp64 adds + 2 fp64 divs per opaque hit. On
-  // consumer NVIDIA the fp64 throughput is 1/64 fp32, so this is roughly
-  // 1280 fp32-equivalent ops per hit. At 1080p × ~0.5 RPP primary that's
-  // <1ms per frame on RTX 3060+. Worth it: this is the precision floor
-  // for the entire mip-selection pipeline.
-  const double invW0d = double(1.0) / double(clipV0.w);
-  const double invW1d = double(1.0) / double(clipV1.w);
-  const double invW2d = double(1.0) / double(clipV2.w);
-
-  // Screen-space coordinates: do the perspective divide in double then
-  // scale, so the screen positions feeding the det are precise.
-  const double resXd = double(cb.camera.resolution.x);
-  const double resYd = double(cb.camera.resolution.y);
-  const double2 sP0d = double2((double(clipV0.x) * invW0d * double(0.5) + double(0.5)) * resXd, (double(clipV0.y) * invW0d * -double(0.5) + double(0.5)) * resYd);
-  const double2 sP1d = double2((double(clipV1.x) * invW1d * double(0.5) + double(0.5)) * resXd, (double(clipV1.y) * invW1d * -double(0.5) + double(0.5)) * resYd);
-  const double2 sP2d = double2((double(clipV2.x) * invW2d * double(0.5) + double(0.5)) * resXd, (double(clipV2.y) * invW2d * -double(0.5) + double(0.5)) * resYd);
-  const double  invHwD = double(1.0) / double(clipH.w);
-  const double2 sPHd = double2((double(clipH.x) * invHwD * double(0.5) + double(0.5)) * resXd, (double(clipH.y) * invHwD * -double(0.5) + double(0.5)) * resYd);
-
-  const double2 sE1d = sP1d - sP0d;
-  const double2 sE2d = sP2d - sP0d;
-  const double  detD = sE1d.x * sE2d.y - sE1d.y * sE2d.x;
-  if (abs(detD) <= double(1.0)) {
+  // A triangle of less than a pixel has no use for a derivative across it.
+  const vec2 halfResolution = vec2(cb.camera.resolution) * 0.5f;
+  const vec2 screen0 = clipV0.xy / clipV0.w * halfResolution;
+  const vec2 screenEdge1 = clipV1.xy / clipV1.w * halfResolution - screen0;
+  const vec2 screenEdge2 = clipV2.xy / clipV2.w * halfResolution - screen0;
+  if (abs(screenEdge1.x * screenEdge2.y - screenEdge1.y * screenEdge2.x) <= 1.0f) {
     outFailCode = 2;
     return false;
   }
-  const double invDetD = double(1.0) / detD;
 
-  const double ddx_b1d =  sE2d.y * invDetD;
-  const double ddx_b2d = -sE1d.y * invDetD;
-  const double ddx_b0d = -ddx_b1d - ddx_b2d;
-  const double ddy_b1d = -sE2d.x * invDetD;
-  const double ddy_b2d =  sE1d.x * invDetD;
-  const double ddy_b0d = -ddy_b1d - ddy_b2d;
+  // One pixel to the side at the hit's depth, then along the view ray back onto the triangle: how far the hit moves from
+  // one pixel to the next. In barycentrics that is the change of the texture coordinates. The same number as the
+  // derivative of the perspective interpolation, but nothing large cancels in it, so floats do. That one took doubles,
+  // which cost some 3 of 35 ms a frame over all rays (2026-12-30). Compared on 140,000 triangles, slivers included: the
+  // median difference is 1e-6 of the value, and the worst 5%.
+  const mat4 worldFromView = transpose(cb.camera.viewToWorld);
+  const vec3 fromCamera = intersectionPoint - worldFromView[3].xyz;
+  const vec3 pixelRight = worldFromView[0].xyz * (2.0f * clipH.w / (float(cb.camera.resolution.x) * cb.camera.viewToProjection[0][0]));
+  const vec3 pixelDown = worldFromView[1].xyz * (-2.0f * clipH.w / (float(cb.camera.resolution.y) * cb.camera.viewToProjection[1][1]));
+  const vec3 edge1 = positions[1] - positions[0];
+  const vec3 edge2 = positions[2] - positions[0];
+  const vec3 areaNormal = cross(edge1, edge2);
+  const float invFacing = 1.0f / dot(areaNormal, fromCamera);
+  const vec3 moveX = pixelRight - fromCamera * (dot(areaNormal, pixelRight) * invFacing);
+  const vec3 moveY = pixelDown - fromCamera * (dot(areaNormal, pixelDown) * invFacing);
+  const vec3 perArea = areaNormal / dot(areaNormal, areaNormal);
+  const vec2 uvEdge1 = txcoords[1] - txcoords[0];
+  const vec2 uvEdge2 = txcoords[2] - txcoords[0];
+  const vec2 ddxOut = uvEdge1 * dot(cross(moveX, edge2), perArea) + uvEdge2 * dot(cross(edge1, moveX), perArea);
+  const vec2 ddyOut = uvEdge1 * dot(cross(moveY, edge2), perArea) + uvEdge2 * dot(cross(edge1, moveY), perArea);
 
-  const double2 hitOffD = sPHd - sP0d;
-  const double  bary1D = (hitOffD.x * sE2d.y - hitOffD.y * sE2d.x) * invDetD;
-  const double  bary2D = (hitOffD.y * sE1d.x - hitOffD.x * sE1d.y) * invDetD;
-  const double  bary0D = double(1.0) - bary1D - bary2D;
-
-  const double interpInvWD = bary0D * invW0d + bary1D * invW1d + bary2D * invW2d;
-  if (abs(interpInvWD) <= double(1.0e-12)) {
-    outFailCode = 3;
-    return false;
-  }
-  const double invInterpInvWD = double(1.0) / interpInvWD;
-
-  const double ddx_invWD = ddx_b0d * invW0d + ddx_b1d * invW1d + ddx_b2d * invW2d;
-  const double ddy_invWD = ddy_b0d * invW0d + ddy_b1d * invW1d + ddy_b2d * invW2d;
-
-  // NV-DXVK: PRE-CENTERED UV math (now in fp64).
-  //
-  // Pre-centring + fp64 stack together. Pre-centring shrank operand
-  // magnitudes from ~8000 to ~edge-span (~155); fp64 then preserves a full
-  // 15-16 decimal digits even on those reduced operands. Cancellation of
-  // `ddx_uvW − uvHitC·ddx_invW` (which routinely kills 5 fp32 digits when
-  // one vertex sits near clip.w=1 and another at clip.w=many-thousands)
-  // now leaks at most 1 ULP of the fp64 answer — well below anything that
-  // can affect mip selection.
-  //
-  // uvW0 still collapses to 0 (pivot vertex's centred UV is zero) so its
-  // contribution to ddx_uvW / ddy_uvW remains absent.
-  const double2 uvHitCd = double2(uvHit       - txcoords[0]);
-  const double2 uv1Cd   = double2(txcoords[1] - txcoords[0]);
-  const double2 uv2Cd   = double2(txcoords[2] - txcoords[0]);
-  const double2 uvW1d   = uv1Cd * invW1d;
-  const double2 uvW2d   = uv2Cd * invW2d;
-  const double2 ddx_uvWD = ddx_b1d * uvW1d + ddx_b2d * uvW2d;
-  const double2 ddy_uvWD = ddy_b1d * uvW1d + ddy_b2d * uvW2d;
-
-  const double2 ddxOutD = (ddx_uvWD - uvHitCd * ddx_invWD) * invInterpInvWD;
-  const double2 ddyOutD = (ddy_uvWD - uvHitCd * ddy_invWD) * invInterpInvWD;
-  const vec2    ddxOut  = vec2(ddxOutD);
-  const vec2    ddyOut  = vec2(ddyOutD);
 
   // NV-DXVK: sanity cap.
   //
@@ -1682,7 +1626,15 @@ void surfaceInteractionCreateIntoImpl<let GenerateTangents : bool, let ComputeMo
     // stubbing the expensive one keeps every consumer of textureGradientX/Y fed
     // with plausible values, so the timing delta is attributable to the gradient
     // computation itself and not to downstream code changing behaviour on zeros.
-    if (footprintMode != kFootprintFromTextureCoordDiff
+    if (footprintMode == kFootprintFromRayConePixel)
+    {
+      // The cone radius covers half a pixel; a derivative is the step over a whole one.
+      computeRayConeAnisotropicGradient(
+        f16vec3(triangleNormal), f16vec3(ray.direction), float16_t(2.0f * rayInteraction.coneRadius),
+        worldPositions, texcoords[1] - texcoords[0], texcoords[2] - texcoords[0], 1.0f,
+        surfaceInteraction.textureGradientX, surfaceInteraction.textureGradientY);
+    }
+    else if (footprintMode != kFootprintFromTextureCoordDiff
 #if REMIX_ENABLE_PERF_LADDERS
         && cb.perfCheapTextureGradients == 0
 #endif

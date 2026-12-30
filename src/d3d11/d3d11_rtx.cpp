@@ -4833,6 +4833,9 @@ namespace dxvk {
     static int s_count = 0;
     if (props == nullptr || n <= 0 || n > 0xFFFF)
       return;
+    // The engine gathers for several views at once, each on a thread of its own.
+    static std::mutex s_mu;
+    std::lock_guard<std::mutex> shipsLock(s_mu);
     const auto numberOf = [&](int i) {
       uint16_t number = 0u;
       return props[i].mover != nullptr && engineRead(props[i].mover + 48, &number, sizeof(number)) ? number : uint16_t(0);
@@ -10745,6 +10748,191 @@ namespace dxvk {
     return source;
   }
 
+  // Where a particle's picture has anything in it, so that its card need not reach over the empty border. A ray pays for
+  // every card it crosses, and it crosses about seven per pixel where a battle is on.
+  struct CardPicture {
+    uint32_t width = 0, height = 0;
+    std::vector<uint32_t> covers, glows;   // texels above and left of a corner that cover, or give light; (width + 1) by (height + 1)
+
+    // How far the card must reach, -1 to 1 each way: { left, right, top, bottom } along the corners' su and sv.
+    // margin: texels to keep around what is found. False when there is nothing in this frame of the picture.
+    bool reach(bool byLight, const float (&frame)[4], float margin, float (&range)[4]) const {
+      const std::vector<uint32_t>& sums = byLight ? glows : covers;
+      const float u0 = std::min(frame[0], frame[2]), u1 = std::max(frame[0], frame[2]), v0 = std::min(frame[1], frame[3]), v1 = std::max(frame[1], frame[3]);
+      if (!(u0 >= 0.0f && v0 >= 0.0f && u1 <= 1.0f && v1 <= 1.0f && u1 > u0 && v1 > v0))
+        return true;   // repeats the picture
+      const uint32_t left = uint32_t(u0 * width), right  = std::min(uint32_t(std::ceil(u1 * width)),  width);
+      const uint32_t top  = uint32_t(v0 * height), bottom = std::min(uint32_t(std::ceil(v1 * height)), height);
+      const auto empty = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        const size_t row = width + 1u;
+        return sums[y1 * row + x1] + sums[y0 * row + x0] == sums[y0 * row + x1] + sums[y1 * row + x0];
+      };
+      if (empty(left, top, right, bottom))
+        return false;
+      // The furthest that each side can come in with nothing behind it.
+      const auto furthest = [](uint32_t length, const auto& emptyFor) {
+        uint32_t low = 0u, high = length;
+        while (low < high) {
+          const uint32_t middle = (low + high + 1u) / 2u;
+          if (emptyFor(middle)) low = middle; else high = middle - 1u;
+        }
+        return float(low);
+      };
+      const float fromLeft   = furthest(right - left, [&](uint32_t n) { return empty(left, top, left + n, bottom); });
+      const float fromRight  = furthest(right - left, [&](uint32_t n) { return empty(right - n, top, right, bottom); });
+      const float fromTop    = furthest(bottom - top, [&](uint32_t n) { return empty(left, top, right, top + n); });
+      const float fromBottom = furthest(bottom - top, [&](uint32_t n) { return empty(left, bottom - n, right, bottom); });
+      const float su0 = std::max((left + fromLeft - margin) / width, u0),   su1 = std::min((right - fromRight + margin) / width, u1);
+      const float sv0 = std::max((top + fromTop - margin) / height, v0),    sv1 = std::min((bottom - fromBottom + margin) / height, v1);
+      // The corner at 1 has frame[0] and frame[1], the one at -1 frame[2] and frame[3].
+      const auto along = [](float x, float from, float to) { return std::clamp(2.0f * (x - from) / (to - from) - 1.0f, -1.0f, 1.0f); };
+      const float a = along(su0, frame[2], frame[0]), b = along(su1, frame[2], frame[0]);
+      const float c = along(sv0, frame[3], frame[1]), d = along(sv1, frame[3], frame[1]);
+      range[0] = std::min(a, b); range[1] = std::max(a, b);
+      range[2] = std::min(c, d); range[3] = std::max(c, d);
+      return true;
+    }
+  };
+
+  struct CardPictures {
+    std::mutex lock;
+    std::unordered_map<const DxvkImage*, std::shared_ptr<const CardPicture>> ready;
+    std::shared_ptr<const CardPicture> find(const Rc<DxvkImageView>& view) {
+      std::lock_guard<std::mutex> guard(lock);
+      const auto found = view != nullptr ? ready.find(view->image().ptr()) : ready.end();
+      return found != ready.end() ? found->second : nullptr;
+    }
+  };
+  static CardPictures& cardPictures() {
+    static CardPictures s_pictures;
+    return s_pictures;
+  }
+
+  // Fetches the picture for the cards to come: copied once, at 256 texels or less, and read some frames later. CS thread only.
+  static void takeCardPicture(DxvkContext* ctx, const Rc<DxvkImageView>& view) {
+    struct Copy { Rc<DxvkImage> source; Rc<DxvkBuffer> buffer; VkExtent3D extent = {}; uint32_t asked = 0, used = 0; bool done = false; };
+    static std::map<const DxvkImage*, Copy>& s_copies = *new std::map<const DxvkImage*, Copy>();   // must not outlive the device at exit
+    static uint32_t s_frame = 0, s_copied = 0, s_swept = 0;
+    const uint32_t frame = ctx->getDevice()->getCurrentFrameId();
+    if (frame != s_frame) {
+      s_frame = frame;
+      s_copied = 0;
+    }
+    if (frame - s_swept >= 256u) {
+      s_swept = frame;
+      std::lock_guard<std::mutex> guard(cardPictures().lock);
+      for (auto it = s_copies.begin(); it != s_copies.end();) {
+        if (frame - it->second.used < 1024u) { ++it; continue; }
+        cardPictures().ready.erase(it->first);
+        it = s_copies.erase(it);
+      }
+    }
+    if (view == nullptr)
+      return;
+    const Rc<DxvkImage>& source = view->image();
+    const auto known = s_copies.find(source.ptr());
+    if (known == s_copies.end()) {
+      if (s_copied >= 4u)
+        return;
+      Copy copy;
+      copy.source = source;   // held, so that the pointer stays this image's
+      copy.asked = copy.used = frame;
+      uint32_t level = 0u;
+      while (level + 1u < source->info().mipLevels && std::max(source->mipLevelExtent(level).width, source->mipLevelExtent(level).height) > 256u)
+        ++level;
+      copy.extent = source->mipLevelExtent(level);
+      // One that is drawn to changes. One that is large and has no smaller one is not worth it.
+      if (source->info().type != VK_IMAGE_TYPE_2D || source->info().sampleCount != VK_SAMPLE_COUNT_1_BIT || (source->info().usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+          || std::max(copy.extent.width, copy.extent.height) > 1024u) {
+        copy.done = true;
+        Logger::info(str::format("[CardPicture] refused ", source->info().extent.width, "x", source->info().extent.height, " levels=", source->info().mipLevels,
+          " format=", uint32_t(source->info().format), " usage=0x", std::hex, uint32_t(source->info().usage), std::dec));
+        s_copies.emplace(source.ptr(), std::move(copy));
+        return;
+      }
+      ++s_copied;
+      DxvkImageCreateInfo info = {};
+      info.type        = VK_IMAGE_TYPE_2D;
+      info.format      = VK_FORMAT_R32G32B32A32_SFLOAT;
+      info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+      info.extent      = copy.extent;
+      info.numLayers   = 1;
+      info.mipLevels   = 1;
+      info.usage       = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      info.stages      = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      info.access      = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+      info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+      const Rc<DxvkImage> plain = ctx->getDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "card picture");
+      DxvkBufferCreateInfo bufferInfo = {};
+      bufferInfo.size   = VkDeviceSize(copy.extent.width) * copy.extent.height * 16u;
+      bufferInfo.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      bufferInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+      bufferInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+      copy.buffer = ctx->getDevice()->createBuffer(bufferInfo,
+        VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), DxvkMemoryStats::Category::RTXBuffer, "card picture copy");
+      VkImageBlit region = {};
+      region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, view->info().minLayer, 1 };
+      region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      region.srcOffsets[1] = region.dstOffsets[1] = { int32_t(copy.extent.width), int32_t(copy.extent.height), 1 };
+      ctx->blitImage(plain, VkComponentMapping(), source, VkComponentMapping(), region, VK_FILTER_NEAREST);
+      ctx->copyImageToBuffer(copy.buffer, 0, 16u, 16u, plain, region.dstSubresource, { 0, 0, 0 }, copy.extent);
+      s_copies.emplace(source.ptr(), std::move(copy));
+      return;
+    }
+
+    Copy& copy = known->second;
+    copy.used = frame;
+    if (copy.done || frame - copy.asked < 4u || copy.buffer->isInUse())
+      return;
+    copy.done = true;
+    std::vector<float> texels(size_t(copy.extent.width) * copy.extent.height * 4u);
+    memcpyFromWC(texels.data(), copy.buffer->mapPtr(0), texels.size() * sizeof(float));
+    copy.buffer = nullptr;
+    const auto picture = std::make_shared<CardPicture>();
+    picture->width = copy.extent.width;
+    picture->height = copy.extent.height;
+    const size_t row = picture->width + 1u;
+    picture->covers.resize(row * (picture->height + 1u));
+    picture->glows.resize(row * (picture->height + 1u));
+    for (size_t y = 0; y < picture->height; ++y) {
+      uint32_t covers = 0u, glows = 0u;
+      for (size_t x = 0; x < picture->width; ++x) {
+        // As the shaders see it: smoke is often a single channel that the view reads as opacity.
+        const float* const raw = &texels[(y * picture->width + x) * 4u];
+        const VkComponentMapping& from = view->info().swizzle;
+        const auto channel = [raw](VkComponentSwizzle s, int own) {
+          return s == VK_COMPONENT_SWIZZLE_ZERO ? 0.0f : s == VK_COMPONENT_SWIZZLE_ONE ? 1.0f
+               : raw[s == VK_COMPONENT_SWIZZLE_IDENTITY ? own : int(s) - int(VK_COMPONENT_SWIZZLE_R)];
+        };
+        const float t[4] = { channel(from.r, 0), channel(from.g, 1), channel(from.b, 2), channel(from.a, 3) };
+        covers += t[3] > 1.0f / 1024.0f ? 1u : 0u;
+        glows  += std::max(t[0], std::max(t[1], t[2])) * t[3] > 1.0e-4f ? 1u : 0u;
+        picture->covers[(y + 1u) * row + x + 1u] = picture->covers[y * row + x + 1u] + covers;
+        picture->glows [(y + 1u) * row + x + 1u] = picture->glows [y * row + x + 1u] + glows;
+      }
+    }
+    Logger::info(str::format("[CardPicture] ", source->info().extent.width, "x", source->info().extent.height, " read at ", picture->width, "x", picture->height,
+      " format=", uint32_t(source->info().format), " of 100 texels ", 100u * picture->covers.back() / (picture->width * picture->height), " cover and ",
+      100u * picture->glows.back() / (picture->width * picture->height), " glow"));
+    // Nothing at all in it means that it was not there yet, not that the game draws nothing.
+    if (picture->covers.back() == 0u)
+      return;
+    // Opacity alone: the colour comes from the ramp or the point.
+    if (picture->glows.back() == 0u)
+      picture->glows = picture->covers;
+    std::lock_guard<std::mutex> guard(cardPictures().lock);
+    cardPictures().ready[source.ptr()] = picture;
+  }
+
+  // What noteCards prints of the cards the workers made, by the screen they cover, which is what a ray pays for: all, those
+  // left out because their opacity rounds to nothing, those at 2 of 255 or less, and what CardPicture cut away.
+  struct CardCounts { std::atomic<uint32_t> made { 0u }, clear { 0u }, faint { 0u }, cut { 0u }; };
+  static CardCounts& cardCounts() {
+    static CardCounts s_counts;
+    return s_counts;
+  }
+
   static void makeCards(CardSource& source, CardLight& light) {
     FireCards& cards = source.cards;
     const bool points = source.points, gun = source.gun;
@@ -10779,6 +10967,8 @@ namespace dxvk {
                      model[8] * q.x + model[9] * q.y + model[10] * q.z + model[11] + camera[2]);
     };
     cards.vertices.reserve(points ? size_t(count) * 4 : size_t(count));
+    // The muzzle flash's light goes by the size of its cards, so those keep theirs.
+    const std::shared_ptr<const CardPicture> picture = points && !gun ? cardPictures().find(cards.texture) : nullptr;
 
     for (UINT i = 0; !points && i < count; ++i) {
       float where[4] = {}, curve[4][4], end[4];
@@ -10843,10 +11033,37 @@ namespace dxvk {
       const Vector3 v = right * (-cw * sy) + up * cy + forward * (sw * sy);
       // The game mixes two frames of the picture. Here each is a card of its own, with its share of the opacity.
       const float share = std::memcmp(uv, uvNext, sizeof(uv)) == 0 ? 0.0f : std::clamp(shape[0], 0.0f, 1.0f);
+      // How much of the screen the card covers, in 1/10000, for noteCards. The turn of the card is left out.
+      uint32_t screenArea = 0u;
+      const Vector3 toCard = at - Vector3(camera[0], camera[1], camera[2]);
+      const float depth = dot(toCard, forward);
+      if (depth > 1.0f && nearFade > 0.0f && !source.sky) {
+        const float zoomX = length(Vector3(clip[0], clip[1], clip[2])) / depth, zoomY = length(Vector3(clip[4], clip[5], clip[6])) / depth;
+        const float size = std::min(wide, limits[1] * distance), x = dot(toCard, right) * zoomX, y = dot(toCard, up) * zoomY;
+        const float across  = std::min(x + size * zoomX, 1.0f) - std::max(x - size * zoomX, -1.0f);
+        const float upwards = std::min(y + size * zoomY, 1.0f) - std::max(y - size * zoomY, -1.0f);
+        if (across > 0.0f && upwards > 0.0f) screenArea = uint32_t(across * upwards * 2500.0f + 0.5f);
+      }
       for (int next = 0; next < 2; ++next) {
         const float weight = next == 0 ? 1.0f - share : share;
         if (weight < 1.0f / 255.0f) continue;
         const float (&frame)[4] = next == 0 ? uv : uvNext;
+        const uint32_t alpha = byte(opacity * farFade * nearFade * weight);
+        cardCounts().made.fetch_add(screenArea, std::memory_order_relaxed);
+        if (alpha == 0u) cardCounts().clear.fetch_add(screenArea, std::memory_order_relaxed);
+        if (alpha <= 2u) cardCounts().faint.fetch_add(screenArea, std::memory_order_relaxed);
+        if (byte(opacity * farFade * weight) == 0u) continue;
+        float range[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
+        if (picture != nullptr) {
+          // A small card is read from a smaller picture, whose texels reach further. 800: pixels up the screen, about.
+          const float pixels = wide * length(Vector3(clip[4], clip[5], clip[6])) / std::max(distance, 1.0f) * 800.0f;
+          const float texels = std::max(std::abs(frame[0] - frame[2]) * picture->width, std::abs(frame[1] - frame[3]) * picture->height);
+          if (!picture->reach(cards.additive && cards.ramp == nullptr, frame, 1.0f + std::ceil(texels / std::max(pixels, 1.0f)), range)) {
+            cardCounts().cut.fetch_add(screenArea, std::memory_order_relaxed);
+            continue;
+          }
+          cardCounts().cut.fetch_add(uint32_t(float(screenArea) * (1.0f - 0.25f * (range[1] - range[0]) * (range[3] - range[2]))), std::memory_order_relaxed);
+        }
         for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
           cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
         // As light, then as seen. The game fades a card's colour as well as its opacity; colours are kept as roots.
@@ -10854,8 +11071,9 @@ namespace dxvk {
           const float fade = seen ? farFade * nearFade : farFade, size = !seen ? wide : nearFade > 0.0f ? std::min(wide, limits[1] * distance) : 0.0f;
           const float root = std::sqrt(fade);
           for (int corner = 0; corner < 4; ++corner) {
-            const float su = corner == 1 || corner == 2 ? 1.0f : -1.0f, sv = corner >= 2 ? 1.0f : -1.0f;
-            add(at + (u * su + v * sv) * size, c[0] * root, c[1] * root, c[2] * root, opacity * fade * weight, su > 0.0f ? frame[0] : frame[2], sv > 0.0f ? frame[1] : frame[3]);
+            const float su = range[corner == 1 || corner == 2 ? 1 : 0], sv = range[corner >= 2 ? 3 : 2];
+            add(at + (u * su + v * sv) * size, c[0] * root, c[1] * root, c[2] * root, opacity * fade * weight,
+              frame[2] + (frame[0] - frame[2]) * (0.5f + 0.5f * su), frame[3] + (frame[1] - frame[3]) * (0.5f + 0.5f * sv));
             if (!seen) {
               light.vertices.push_back(cards.vertices.back());
               cards.vertices.pop_back();
@@ -11035,7 +11253,8 @@ namespace dxvk {
     if (now - s_since < std::chrono::seconds(10))
       return;
     s_since = now;
-    Logger::info(str::format("[Particles] in 10 s: draws=", std::exchange(s_draws, 0u), " cards=", std::exchange(s_cards, 0u), " not shown=", std::exchange(s_lost, 0u)));
+    Logger::info(str::format("[Particles] in 10 s: draws=", std::exchange(s_draws, 0u), " cards=", std::exchange(s_cards, 0u), " not shown=", std::exchange(s_lost, 0u),
+      " | in 1/10000 of the screen: made=", cardCounts().made.exchange(0u), " clear=", cardCounts().clear.exchange(0u), " faint=", cardCounts().faint.exchange(0u), " cut=", cardCounts().cut.exchange(0u)));
     for (const auto& lost : s_lostBy)
       Logger::warn(str::format("[Particles]   not shown ", lost.second, "x ", lost.first));
     s_lostBy.clear();
@@ -11133,6 +11352,8 @@ namespace dxvk {
 
   static void commitCards(RtxContext* ctx, D3D11Rtx::FramePacket& packet) {
     for (const auto& draw : packet.cards) {
+      if (draw->source->points && !draw->source->gun)
+        takeCardPicture(ctx, draw->source->cards.texture);
       if (!draw->shown)
         continue;
       const FireCards& cards = draw->source->cards;

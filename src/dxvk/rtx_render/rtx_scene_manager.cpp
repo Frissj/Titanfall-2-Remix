@@ -2926,6 +2926,26 @@ namespace dxvk {
     return instance;
   }
 
+  // A stage failed, so nothing says which objects are whole. All that the scene did not keep as they were go in one by
+  // one instead, when they are committed. A failure there ends the game with a message, as it does for any other object.
+  static void redoFailedBatch(InstanceManager& instances, std::vector<SceneManager::ShardedDrawBatchItem>& batch) {
+    t_shardPhase = ShardedInstancePhase {};   // the job that failed may have run on this thread
+    for (SceneManager::ShardedDrawBatchItem& item : batch) {
+      ShardedDrawInfo& info = *item.info;
+      if (info.route == ShardedDrawInfo::Route::kResidentServed) {
+        continue;
+      }
+      for (const DeferredSpatialOp& op : info.spatialOps) {   // these instances have moved already
+        instances.applyDeferredSpatialOp(op);
+      }
+      const bool cameraDone = info.cameraDone;
+      info = ShardedDrawInfo {};
+      info.route = ShardedDrawInfo::Route::kLegacyCS;
+      info.cameraDone = cameraDone;
+    }
+    Logger::err(str::format("[Jobs] a scene stage failed: ", batch.size(), " objects of this frame go in one by one"));
+  }
+
   // The object stages of the frame graph. Objects that share geometry share a shard and stay in order, so a
   // shard owns its geometry and the instances on it. What it may not touch, it leaves for the tail.
   void SceneManager::processDeferredDrawBatch(std::vector<ShardedDrawBatchItem>& batch) {
@@ -2949,10 +2969,11 @@ namespace dxvk {
     const bool shardable = !RtxOptions::enableInstanceDebuggingTools()
       && (m_bufferCacheLastFrameCount + (m_bufferCacheLastFrameCount >> 3)) < kBufferCacheLimit;
 
-    jobs::Graph graph(jobs::Priority::RenderPath);   // last, so that it is finished before anything above goes away
+    bool finished = false;   // set by the last stage, which does not run when one before it failed
+    std::optional<jobs::Graph> graph(std::in_place, jobs::Priority::RenderPath);   // last, so that it is finished before anything above goes away
 
     // Everything that depends on the object alone.
-    graph.parallelFor("scene.look", static_cast<uint32_t>(batch.size()), 8u, [&](uint32_t i) {
+    graph->parallelFor("scene.look", static_cast<uint32_t>(batch.size()), 8u, [&](uint32_t i) {
       DrawCallState& dcs = *batch[i].dcs;
       Look& look = looks[i];
       if (!(look.ready = dcs.finalizePendingFutures(nullptr))) {
@@ -2972,7 +2993,7 @@ namespace dxvk {
     });
 
     // The shared tables, in order: camera, fog, resident records and the geometry cache.
-    graph.next().run("scene.admit", [&] {
+    graph->next().run("scene.admit", [&] {
       for (uint32_t i = 0; i < batch.size(); ++i) {
         DrawCallState& dcs = *batch[i].dcs;
         ShardedDrawInfo& info = *batch[i].info;
@@ -3036,7 +3057,7 @@ namespace dxvk {
 
     // What the shards could not do themselves: new instances, and moves between places in the spatial map. In order,
     // so that the result does not depend on which worker was first.
-    graph.next().run("scene.tail", [&] {
+    graph->next().run("scene.tail", [&] {
       const auto sharded = [](const ShardedDrawBatchItem& item) {
         return item.info->route == ShardedDrawInfo::Route::kSharded && item.info->pBlas != nullptr;
       };
@@ -3053,6 +3074,7 @@ namespace dxvk {
           runShardedDrawTail(item);
         }
       }
+      finished = true;
     });
 
     // The stages above never touch a lamp, so this thread adds them in the meantime.
@@ -3069,6 +3091,11 @@ namespace dxvk {
       m_notServedFrames = 0u;
     }
     addQueuedLights();
+
+    graph.reset();
+    if (!finished) {
+      redoFailedBatch(m_instanceManager, batch);
+    }
   }
 
   // NV-DXVK [Phase2b]: one arena item's shard-task body — geom decide + CPU

@@ -1023,6 +1023,61 @@ bool isAlphaBlendDissolveFadeCut(float fade, vec3 position, inout RNG rng)
 
 // Opaque Surface Material Interaction Functions
 
+// All of a particle card (isFireCard). Smoke is thousands of layers a frame, and none of them needs anything else of
+// opaqueSurfaceMaterialInteractionCreate.
+void fireCardInteractionCreate(
+  const OpaqueSurfaceMaterial            opaqueSurfaceMaterial,
+  const SurfaceInteraction               surfaceInteraction,
+  const vec3                             viewDirection,
+  inout OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction)
+{
+  // The sprite pixel shaders: texture, or the ramp's colour at the texture's alpha, times brightness and the point's
+  // colour squared, times both alphas. An additive card covers nothing.
+  const SubsurfaceMaterial card = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
+  const SubsurfaceMaterial card2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
+  vec4 color = vec4(0.0f);
+  if (!surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.albedoOpacityTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, color, 0.0f, true))
+  {
+    color = vec4(0.0f);
+  }
+  if (card2.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
+  {
+    vec4 ramp = vec4(0.0f);
+    SurfaceInteraction rampInteraction = surfaceInteraction;
+    rampInteraction.textureCoordinates = vec2(color.a);
+    rampInteraction.textureGradientX = vec2(0.0f);
+    rampInteraction.textureGradientY = vec2(0.0f);
+    surfaceMaterialInteractionTextureReadHelper(card2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, rampInteraction, ramp);
+    color.rgb = ramp.rgb;
+  }
+  const vec3 pointColor = vec3(surfaceInteraction.vertexColor.rgb);
+  const float alpha = saturate(color.a * float(surfaceInteraction.vertexColor.a));
+  const vec3 cardColor = color.rgb * pointColor * pointColor * vec3(card.volumetricAttenuationCoefficient);
+  const bool additive = card2.volumetricAnisotropy > 0.0f;
+  // Up to white a card that covers is smoke or dust: it glows with nothing, and the froxels light it
+  // (evaluateOpaqueApproximations). What is brighter than white is its own light.
+  const vec3 lit = additive ? vec3(0.0f) : cardColor / max(max(cardColor.r, max(cardColor.g, cardColor.b)), 1.0f);
+  vec3 light = fireLight((cardColor - lit) * alpha);
+#ifndef RAY_TRACING_PRIMARY_RAY
+  // Blue is hotter than orange: an electric arc or a welding spark outshines a flame many times over, and is much thinner.
+  const float hottest = max(light.r, max(light.g, light.b));
+  light *= lerp(1.0f, kArcLightGain, saturate(2.0f * (light.b - light.r) / max(hottest, 1e-3f)));
+#endif
+  opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
+  opaqueSurfaceMaterialInteraction.albedo = lit * alpha;
+  opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
+  opaqueSurfaceMaterialInteraction.opacity = additive ? 0.0f : alpha;
+
+  // A card has no normal map.
+  opaqueSurfaceMaterialInteraction.shadingNormal = getBentNormal(surfaceInteraction.geometryNormal, surfaceInteraction.geometryNormal, -viewDirection);
+  opaqueSurfaceMaterialInteraction.normalDetail = 0.0f;
+  opaqueSurfaceMaterialInteraction.thinFilmThickness = 0.0f;
+  const float roughness = saturate(opaqueSurfaceMaterial.roughnessConstant * cb.opaqueMaterialArgs.roughnessScale + cb.opaqueMaterialArgs.roughnessBias);
+  calcRoughness(roughness, opaqueSurfaceMaterial.anisotropy,
+    opaqueSurfaceMaterialInteraction.isotropicRoughness,
+    opaqueSurfaceMaterialInteraction.anisotropicRoughness);
+}
+
 // Note: enablePom can be false for callers that do not need the parallax-displaced texture coordinates, such as visibility rays.
 // A constant false removes the POM code once the shader is optimized.
 //
@@ -1096,6 +1151,12 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialInteraction.flags = 0;
   // Set here because the additive, unlit sheet and VGUI surfaces below return early.
   opaqueSurfaceMaterialInteraction.dlssControlMask = opaqueSurfaceMaterial.dlssControlMask;
+
+  if (isFireCard(opaqueSurfaceMaterial))
+  {
+    fireCardInteractionCreate(opaqueSurfaceMaterial, surfaceInteraction, minimalRayInteraction.viewDirection, opaqueSurfaceMaterialInteraction);
+    return opaqueSurfaceMaterialInteraction;
+  }
 
   // NV-DXVK [Perf.MatLadder]: the rungs below return a partially-built
   // interaction. Zero the fields the callers read unconditionally so an early
@@ -2626,43 +2687,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     return opaqueSurfaceMaterialInteraction;
   }
 #endif
-
-  if (isFireCard(opaqueSurfaceMaterial))
-  {
-    // The sprite pixel shaders: texture, or the ramp's colour at the texture's alpha, times brightness and the point's
-    // colour squared, times both alphas. An additive card covers nothing.
-    const SubsurfaceMaterial card = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.screenSpaceEmissiveMaskTextureIndex)]);
-    const SubsurfaceMaterial card2 = subsurfaceMaterialCreate(surfaceMaterialExtensions[uint(opaqueSurfaceMaterial.cloudMaskTextureIndex)]);
-    vec4 color = albedoOpacityLoaded ? vec4(albedoOpacitySample) : vec4(0.0f);
-    if (card2.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
-    {
-      vec4 ramp = vec4(0.0f);
-      SurfaceInteraction rampInteraction = surfaceInteraction;
-      rampInteraction.textureCoordinates = vec2(color.a);
-      rampInteraction.textureGradientX = vec2(0.0f);
-      rampInteraction.textureGradientY = vec2(0.0f);
-      surfaceMaterialInteractionTextureReadHelper(card2.subsurfaceTransmittanceTextureIndex, opaqueSurfaceMaterial.samplerIndex, rampInteraction, ramp);
-      color.rgb = ramp.rgb;
-    }
-    const vec3 pointColor = vec3(surfaceInteraction.vertexColor.rgb);
-    const float alpha = saturate(color.a * float(surfaceInteraction.vertexColor.a));
-    const vec3 cardColor = color.rgb * pointColor * pointColor * vec3(card.volumetricAttenuationCoefficient);
-    const bool additive = card2.volumetricAnisotropy > 0.0f;
-    // Up to white a card that covers is smoke or dust: it glows with nothing, and the froxels light it
-    // (evaluateOpaqueApproximations). What is brighter than white is its own light.
-    const vec3 lit = additive ? vec3(0.0f) : cardColor / max(max(cardColor.r, max(cardColor.g, cardColor.b)), 1.0f);
-    vec3 light = fireLight((cardColor - lit) * alpha);
-#ifndef RAY_TRACING_PRIMARY_RAY
-    // Blue is hotter than orange: an electric arc or a welding spark outshines a flame many times over, and is much thinner.
-    const float hottest = max(light.r, max(light.g, light.b));
-    light *= lerp(1.0f, kArcLightGain, saturate(2.0f * (light.b - light.r) / max(hottest, 1e-3f)));
-#endif
-    opaqueSurfaceMaterialInteraction.emissiveRadiance = light;
-    opaqueSurfaceMaterialInteraction.albedo = lit * alpha;
-    opaqueSurfaceMaterialInteraction.baseReflectivity = vec3(0.0f);
-    opaqueSurfaceMaterialInteraction.opacity = additive ? 0.0f : alpha;
-    return opaqueSurfaceMaterialInteraction;
-  }
 
   if (isTwoTextureGlow(opaqueSurfaceMaterial))
   {

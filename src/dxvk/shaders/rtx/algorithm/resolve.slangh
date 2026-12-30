@@ -191,7 +191,8 @@ bool evaluateOpaqueApproximations(
   // Note: Only perform the lighting approximation on particles using opacity, not just every surface using opacity.
   const bool opacityLightingApprox = surface.isParticle || packedFlagGet(resolveMode, resolveModeForceOpacityLightingApprox);
 
-  if (opacityLightingApprox)
+  // NV-DXVK: Flames and other glow-only layers have no colour for the light to fall on, so they skip the lookup.
+  if (opacityLightingApprox && any(opaqueSurfaceMaterialInteraction.albedo > 0.0f))
   {
     const uint froxelVolumeHint = portalSpaceToVolumeHint(portalSpace);
 
@@ -1383,7 +1384,8 @@ float resolveVertexUnorderedParticles<
     // NV-DXVK: the engine's additive and unlit sheets also fade by the geometry normal, which is built either way.
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray,
+        false, kFootprintFromRayConePixel);
     }
 
 #if REMIX_ENABLE_PERF_LADDERS
@@ -1934,7 +1936,8 @@ void resolveVertexUnordered<
       // NV-DXVK [Perf.ShaderClock]: this function is timed from the INSIDE, as
       // regions 3..7, so the partition stays flat. A wrapping region here would
       // nest and double-count.
-      surfaceInteractionCreateIntoWithoutMotion<SurfaceGenerateTangents>(surface, perfFetchInteraction, ray, surfaceInteraction);
+      surfaceInteractionCreateIntoWithoutMotion<SurfaceGenerateTangents>(surface, perfFetchInteraction, ray, surfaceInteraction,
+        false, isDecal ? kFootprintFromRayDirection : kFootprintFromRayConePixel);
     }
 
     // NV-DXVK [Perf.SubLadder] rung 2: hit info, ray interaction and the full

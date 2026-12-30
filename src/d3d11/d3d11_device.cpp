@@ -9,6 +9,7 @@
 
 #include "../dxvk/dxvk_adapter.h"
 #include "../dxvk/dxvk_instance.h"
+#include "../dxvk/rtx_render/rtx_nsight_capture.h"
 
 #include "d3d11_buffer.h"
 #include "d3d11_class_linkage.h"
@@ -3128,7 +3129,11 @@ namespace dxvk {
     m_d3d11Video    (this, &m_d3d11Device),
     m_metaDevice    (this),
     m_wineFactory   (this, &m_d3d11Device) {
-
+    // The game makes a device to look at the adapter and releases it at once. The capture layer also wraps that Release and
+    // does not see the Vulkan objects destroyed inside it, so it still tracks them, and a capture crashes in
+    // vkGetFenceStatus on the first dead fence. So while it is attached no device is ever destroyed.
+    if (NsightGraphicsCapture::isAvailable())
+      AddRefPrivate();
   }
   
   

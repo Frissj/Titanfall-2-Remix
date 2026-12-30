@@ -130,6 +130,10 @@ namespace dxvk {
       // The froxels light the game's smoke, which stands far beyond the 20 meters of the default, mostly under open sky.
       { "rtx.volumetrics.froxelMaxDistanceMeters", "150.0" },
       { "rtx.volumetrics.environmentLightSamplingEnabled", "True" },
+      // The game's blended materials cast no shadow: of 332 in one level, the 300 solid ones name a depth_shadow material
+      // and the 32 blended ones (decals, dirt, glass, clouds) name none. Shading them on every shadow ray took 6 of 33 ms.
+      { "rtx.enableDirectAlphaBlendShadows",   "False" },
+      { "rtx.enableIndirectAlphaBlendShadows", "False" },
     }} },
     /* Dark Souls Remastered                      */
     { R"(\\DarkSoulsRemastered\.exe$)", {{

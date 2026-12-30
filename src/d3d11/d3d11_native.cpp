@@ -6,6 +6,7 @@
 
 #include "../dxvk/dxvk_context.h"
 #include "../dxvk/rtx_render/rtx_game_particles.h"
+#include "../dxvk/rtx_render/rtx_nsight_capture.h"
 
 namespace dxvk {
 
@@ -131,8 +132,11 @@ namespace dxvk {
       std::lock_guard<std::mutex> lock(m_imageMutex);
       images = m_images;
     }
-    ctx->EmitCs([images = std::move(images), semaphore = m_semaphore, value = m_value](DxvkContext* c) {
-      c->takeBack(images, semaphore, value);
+    ctx->EmitCs([images = std::move(images), semaphore = m_semaphore, value = m_value, fence = m_fence](DxvkContext* c) {
+      // Nsight's capture layer cannot see D3D11 signal the semaphore, so to it a wait for that never ends, and a capture
+      // that holds one cannot be replayed. While it is attached the wait goes through D3D11, which it does not record.
+      const bool waited = NsightGraphicsCapture::isAvailable() && SUCCEEDED(fence->SetEventOnCompletion(value, nullptr));
+      c->takeBack(images, waited ? VK_NULL_HANDLE : semaphore, value);
     });
   }
 

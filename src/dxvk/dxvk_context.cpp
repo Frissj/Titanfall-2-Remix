@@ -318,7 +318,8 @@ namespace dxvk {
       0, 0, nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data());
     for (const Rc<DxvkImage>& image : images)
       m_cmd->trackResource<DxvkAccess::Write>(image);
-    m_cmd->addWaitSemaphore(semaphore, value);
+    if (semaphore != VK_NULL_HANDLE)
+      m_cmd->addWaitSemaphore(semaphore, value);
   }
 
 
