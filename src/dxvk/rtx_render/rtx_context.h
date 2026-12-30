@@ -212,17 +212,16 @@ namespace dxvk {
       m_skipBackbufferBlitThisFrame = true;
     }
 
-    // NV-DXVK [HUD-Option5 v4]: blit the POST-tonemap scratch over TF2's
+    // NV-DXVK [HUD-Option5 v4]: blit the last tonemapped picture over TF2's
     // composite-output target (the backbuffer image). Queued from the
     // D3D11Rtx side right after TF2's composite PS writes its tonemapped
     // RGB to the backbuffer, BEFORE TF2's HUD rasterizes on top, so HUD
     // draws land directly onto our RT.
-    void blitPostTonemapScratchToCompositeOut(Rc<DxvkImage> compositeOut);
+    void blitLastPictureToCompositeOut(Rc<DxvkImage> compositeOut);
     // Marks the current frame as intercepted; injectRTX skips its own
     // backbuffer blit (TF2's native present-time copy carries the full
     // RT+HUD frame to the swap chain).
     inline void requestCompositeIntercept() { m_compositeInterceptedThisFrame = true; }
-    inline bool rtFinalPostTonemapScratchHasContent() const { return m_rtFinalPostTonemapScratchHasContent; }
 
 
   protected:
@@ -657,14 +656,9 @@ namespace dxvk {
     float m_metricsGpuIdleTimeMs = 0.0f;
     bool m_skipBackbufferBlitThisFrame = false;
 
-    // NV-DXVK [HUD-Option5 v4]: persistent scratch that saves POST-tonemap
-    // m_finalOutput each frame. Read next frame by the D3D11Rtx-side
-    // blit lambda that queues between TF2's composite draw and its HUD
-    // rasters. One-frame RT lag is inherent here.
-    Rc<DxvkImage>      m_rtFinalPostTonemapScratch;
-    VkExtent3D         m_rtFinalPostTonemapScratchExtent = { 0, 0, 0 };
-    VkFormat           m_rtFinalPostTonemapScratchFormat = VK_FORMAT_UNDEFINED;
-    bool               m_rtFinalPostTonemapScratchHasContent = false;
+    // The last ray traced picture, tone mapped. Read in the next frame by the blit
+    // that D3D11Rtx queues between TF2's composite draw and its HUD, so it is one frame late.
+    Rc<DxvkImage>      m_lastPicture;
     bool               m_compositeInterceptedThisFrame = false;
     bool m_captureStateForRTX = true;
 

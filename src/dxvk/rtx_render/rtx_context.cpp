@@ -2392,25 +2392,24 @@ namespace dxvk {
   }
 #endif
 
-  void RtxContext::blitPostTonemapScratchToCompositeOut(Rc<DxvkImage> compositeOut) {
+  void RtxContext::blitLastPictureToCompositeOut(Rc<DxvkImage> compositeOut) {
     static uint64_t sBlitCount = 0;
     static uint64_t sNoContent = 0;
     ++sBlitCount;
-    if (!m_rtFinalPostTonemapScratchHasContent || m_rtFinalPostTonemapScratch == nullptr || compositeOut == nullptr) {
+    if (m_lastPicture == nullptr || compositeOut == nullptr) {
       ++sNoContent;
       if (sBlitCount <= 3 || (sBlitCount & 0xFF) == 0) {
         Logger::info(str::format(
           "[CompositeOut v4] blit skipped count=", sBlitCount,
           " noContent=", sNoContent,
-          " hasContent=", (m_rtFinalPostTonemapScratchHasContent ? 1 : 0),
-          " scratchNull=", (m_rtFinalPostTonemapScratch == nullptr ? 1 : 0),
+          " pictureNull=", (m_lastPicture == nullptr ? 1 : 0),
           " dstNull=", (compositeOut == nullptr ? 1 : 0)));
       }
       return;
     }
-    blitImageHelper(this, m_rtFinalPostTonemapScratch, compositeOut, VK_FILTER_LINEAR);
+    blitImageHelper(this, m_lastPicture, compositeOut, VK_FILTER_LINEAR);
     if (sBlitCount <= 3 || (sBlitCount & 0xFF) == 0) {
-      const auto& si = m_rtFinalPostTonemapScratch->info();
+      const auto& si = m_lastPicture->info();
       const auto& di = compositeOut->info();
       Logger::info(str::format(
         "[CompositeOut v4] blit #", sBlitCount,
@@ -3331,52 +3330,12 @@ namespace dxvk {
         using clk = std::chrono::steady_clock;
         const auto tBlitStart = clk::now();
 
-        // NV-DXVK [HUD-Option5 v4]: save the POST-tonemap srcImage
-        // (= m_finalOutput, linear [0,1] SFLOAT16) into a persistent
-        // scratch so the d3d11-side SubmitDraw blit can read it next
-        // frame. The blit runs mid-frame between TF2's composite and
-        // its HUD rasters, so last-frame's RT is blitted over this
-        // frame's composite output, then HUD draws layer on top. One-
-        // frame RT lag is unavoidable here but is barely perceptible.
+        // The next frame puts this picture under its HUD (blitLastPictureToCompositeOut). Only ray tracing writes
+        // the image again, and that comes after, so it is kept and not copied.
         if (!skipBlit) {
           ScopedGpuProfileZone(this, "Blit to Game");
 
-          {
-            const auto& postInfo = srcImage->info();
-            const bool needsAlloc =
-              m_rtFinalPostTonemapScratch == nullptr ||
-              m_rtFinalPostTonemapScratchExtent.width  != postInfo.extent.width ||
-              m_rtFinalPostTonemapScratchExtent.height != postInfo.extent.height ||
-              m_rtFinalPostTonemapScratchFormat != postInfo.format;
-            if (needsAlloc) {
-              DxvkImageCreateInfo info;
-              info.type = VK_IMAGE_TYPE_2D;
-              info.format = postInfo.format;
-              info.flags = 0;
-              info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-              info.extent = { postInfo.extent.width, postInfo.extent.height, 1 };
-              info.numLayers = 1;
-              info.mipLevels = 1;
-              info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-              info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
-              info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-              info.tiling = VK_IMAGE_TILING_OPTIMAL;
-              info.layout = VK_IMAGE_LAYOUT_GENERAL;
-              info.shared = VK_FALSE;
-              m_rtFinalPostTonemapScratch = m_device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "rt-final-post-tonemap-scratch");
-              m_rtFinalPostTonemapScratchExtent = postInfo.extent;
-              m_rtFinalPostTonemapScratchFormat = postInfo.format;
-              m_rtFinalPostTonemapScratchHasContent = false;
-            }
-            VkImageCopy region = {};
-            region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            region.extent = postInfo.extent;
-            copyImage(m_rtFinalPostTonemapScratch, region.dstSubresource, VkOffset3D{ 0, 0, 0 },
-                      srcImage,                    region.srcSubresource, VkOffset3D{ 0, 0, 0 },
-                      region.extent);
-            m_rtFinalPostTonemapScratchHasContent = true;
-          }
+          m_lastPicture = srcImage;
 
           if (m_compositeInterceptedThisFrame) {
             // v4 already blitted our RT onto the game's composite output
@@ -3504,15 +3463,15 @@ namespace dxvk {
       constexpr uint32_t kHeldFrames = 3u;
       const bool compiling = isCameraValid && asyncShaderCompilationActive;
       if (isRaytracingEnabled && !skipBackbufferBlit && !m_skipBackbufferBlitThisFrame
-          && (compiling || (m_framesWithoutValidScene <= kHeldFrames && m_rtFinalPostTonemapScratchHasContent))) {
+          && (compiling || (m_framesWithoutValidScene <= kHeldFrames && m_lastPicture != nullptr))) {
         const auto& color = m_state.om.renderTargets.color[0].view;
         const Rc<DxvkImage> shown = targetImage != nullptr ? targetImage : color != nullptr ? color->image() : Rc<DxvkImage>();
         if (shown != nullptr) {
-          const bool held = m_rtFinalPostTonemapScratchHasContent && m_rtFinalPostTonemapScratch->info().extent == shown->info().extent;
+          const bool held = m_lastPicture != nullptr && m_lastPicture->info().extent == shown->info().extent;
           this->spillRenderPass(false);
           this->unbindComputePipeline();
           if (held)
-            blitImageHelper(this, m_rtFinalPostTonemapScratch, shown, VK_FILTER_NEAREST);
+            blitImageHelper(this, m_lastPicture, shown, VK_FILTER_NEAREST);
           else
             DxvkContext::clearColorImage(shown, VkClearColorValue { }, VkImageSubresourceRange { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u });
           static uint32_t s_lastHeldFrame = 0u;

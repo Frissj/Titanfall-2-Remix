@@ -1903,6 +1903,89 @@ void surfaceInteractionCreateInto<let GenerateTangents : bool>(
     surface, rayInteraction, ray, surfaceInteraction, usePreviousPositions, footprintMode, computePreviousTextureBasis);
 }
 
+// A particle that uses none of what most of surfaceInteractionCreateIntoImpl is for. The game's particle cards are all
+// like this, and they lie several layers deep over the whole screen.
+bool surfaceIsPlainSheet(const Surface surface)
+{
+  return surface.isParticle &&
+         surface.normalBufferIndex == BINDING_INDEX_INVALID &&
+         surface.indexBufferIndex != BINDING_INDEX_INVALID &&
+         surface.texcoordBufferIndex != BINDING_INDEX_INVALID &&
+         surface.color0BufferIndex != BINDING_INDEX_INVALID &&
+         surface.texcoordGenerationMode == uint(TexGenMode::None) &&
+         surface.texcoordEncoding != 1u &&
+         surface.spriteSheetFPS == 0 &&
+         (!cb.enableUvBoundsLooping || surface.texcoordBoundsBufferIndex == BINDING_INDEX_INVALID) &&
+         !surface.hasLightmap && !surface.isVgui && !surface.isEye;
+}
+
+// What surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents> makes of a plain sheet, with kFootprintFromRayConePixel.
+// A change to how these fields are made there has to be made here too.
+SurfaceInteraction plainSheetInteractionCreate(const Surface surface, const RayInteraction rayInteraction, const Ray ray)
+{
+  SurfaceInteraction result;
+  result.shadowTerminatorOffset = 0.0f;
+  result.cutoutFacingNormal = vec3(0.0f);
+  result.textureCoordinateBounds = vec4(0.0f);
+  result.previousTextureBasisValid = false;
+  result.motion = vec3(0.0f);
+
+  vec3 positions[3];
+  vec2 texcoords[3];
+  vec4 colors[3];
+
+  [unroll]
+  for (uint i = 0; i < 3; i++)
+  {
+    const uint indexIndex = rayInteraction.primitiveIndex * 3 + i + surface.firstIndex;
+    const uint index = surface.indexStride == 4 ?
+      BUFFER_ARRAY(indices32, surface.indexBufferIndex, indexIndex) :
+      uint(BUFFER_ARRAY(indices, surface.indexBufferIndex, indexIndex));
+
+    const uint positionElement = (index * uint(surface.positionStride) + surface.positionOffset) / 4;
+    const vec3 position = vec3(
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, positionElement + 0),
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, positionElement + 1),
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, positionElement + 2));
+    positions[i] = mul(surface.objectToWorld, vec4(position, 1.0f));
+
+    const uint texcoordElement = (index * uint(surface.texcoordStride) + surface.texcoordOffset) / 4;
+    const vec2 texcoord = vec2(
+      BUFFER_ARRAY(geometries, surface.texcoordBufferIndex, texcoordElement + 0),
+      BUFFER_ARRAY(geometries, surface.texcoordBufferIndex, texcoordElement + 1));
+    texcoords[i] = mul(surface.textureTransform, vec4(texcoord, 1.0f, 1.0f));
+
+    const uint colorElement = (index * uint(surface.color0Stride) + surface.color0Offset) / 4;
+    const uint colorBits = floatBitsToUint(BUFFER_ARRAY(geometries, surface.color0BufferIndex, colorElement));
+    colors[i] = vec4(
+      unorm8ToF32(uint8_t(colorBits >> 16)),
+      unorm8ToF32(uint8_t(colorBits >> 8)),
+      unorm8ToF32(uint8_t(colorBits)),
+      unorm8ToF32(uint8_t(colorBits >> 24)));
+  }
+
+  const vec3 bary = uintToBarycentrics(rayInteraction.barycentricCoordinates);
+
+  result.position = interpolateHitAttribute(positions, bary);
+  result.positionError = calculatePositionError(result.position);
+  result.vertexColor = interpolateHitAttribute(colors, bary);
+  result.textureCoordinates = sanitize(interpolateHitAttribute(texcoords, bary), vec2(0.0f));
+  result.lightmapTextureCoordinates = result.textureCoordinates;
+
+  const vec3 triangleVector = cross(positions[1] - positions[0], positions[2] - positions[0]);
+  const vec3 triangleNormal = safeNormalize(triangleVector, vec3(0.0f, 0.0f, 1.0f));
+  result.triangleArea = dot(triangleVector, triangleNormal) * 0.5f;
+  result.triangleNormal = dot(triangleNormal, rayInteraction.viewDirection) >= 0.0f ? triangleNormal : -triangleNormal;
+  result.geometryNormal = result.triangleNormal;
+
+  computeRayConeAnisotropicGradient(
+    f16vec3(triangleNormal), f16vec3(ray.direction), float16_t(2.0f * rayInteraction.coneRadius),
+    positions, texcoords[1] - texcoords[0], texcoords[2] - texcoords[0], 1.0f,
+    result.textureGradientX, result.textureGradientY);
+
+  return result;
+}
+
 // As surfaceInteractionCreateWithoutMotion, for a caller-owned SurfaceInteraction.
 void surfaceInteractionCreateIntoWithoutMotion<let GenerateTangents : bool>(
   Surface surface, RayInteraction rayInteraction, Ray ray,

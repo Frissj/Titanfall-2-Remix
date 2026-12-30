@@ -39,18 +39,24 @@
 #include "interleave_geometry_indices.h"
 #include "interleave_geometry.h"
 
-// One dispatch per mesh. All of a batch share this table, which has the buffers as addresses, so nothing is bound between them.
+// One dispatch for all the meshes of a batch. The table has their buffers as addresses. Both tables and some of the
+// streams are in system memory, so a group mostly waits: with a dispatch per mesh hardly any two waited at the same time.
 layout(binding = INTERLEAVE_GEOMETRY_BINDING_DRAWS)
 StructuredBuffer<InterleaveGeometryDraw> draws;
+
+layout(binding = INTERLEAVE_GEOMETRY_BINDING_GROUPS)
+StructuredBuffer<InterleaveGeometryGroup> groups;
 
 layout(push_constant)
 ConstantBuffer<InterleaveGeometryPush> push;
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
-void main(uint idx : SV_DispatchThreadID)
+[numthreads(INTERLEAVE_GEOMETRY_GROUP_SIZE, 1, 1)]
+void main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
 {
-  const InterleaveGeometryDraw draw = draws[push.draw];
+  const InterleaveGeometryGroup group = groups[push.firstGroup + groupId.x];
+  const uint idx = group.firstVertex + thread;
+  const InterleaveGeometryDraw draw = draws[group.draw];
   if (idx >= draw.args.vertexCount)
   {
     return;

@@ -196,7 +196,9 @@ namespace dxvk {
     }
     if (m_depthImage == nullptr) return false;
     if (m_ours && m_depthReady) return true;
-    giveBack(ctx);   // Vulkan must have run this before the depth is read
+    // Vulkan clears a new image here, and that must have run before the depth is read. After that it only writes the depth
+    // where it traces, which is over whenever D3D11 has the images.
+    if (std::exchange(m_depthGiven, m_depthImage) != m_depthImage) giveBack(ctx);
     ctx->EmitCs([given = m_depthImage, depth](DxvkContext* c) {
       GameParticles& particles = GameParticles::get();
       if (particles.sceneDepth != given) {
@@ -438,7 +440,7 @@ namespace dxvk {
     view->GetResource(&theirs);
     D3D11CommonTexture* const texture = GetCommonTexture(theirs.ptr());
     if (texture == nullptr || !(texture->native.owned || texture->native.shared)) return;
-    if (texture->native.shared) take(ctx);
+    if (texture->native.shared) { take(ctx); m_screenTouched = true; }
     if (ID3D11RenderTargetView* const mine = targetOf(view)) m_context->ClearRenderTargetView(mine, color);
   }
 
@@ -453,7 +455,7 @@ namespace dxvk {
     ID3D11Texture2D* const source = textureOf(ctx, from);
     ID3D11Texture2D* const target = own(to);
     if (source == nullptr || target == nullptr) return true;
-    if (to->native.shared) take(ctx);
+    if (to->native.shared) { take(ctx); m_screenTouched = true; }
     for (uint32_t i = 0; i < toLayers.layerCount; ++i)
       m_context->CopySubresourceRegion(target, D3D11CalcSubresource(toLayers.mipLevel, toLayers.baseArrayLayer + i, to->Desc()->MipLevels), at.x, at.y, at.z,
         source, D3D11CalcSubresource(fromLayers.mipLevel, fromLayers.baseArrayLayer + i, from->Desc()->MipLevels), &box);
@@ -493,7 +495,7 @@ namespace dxvk {
     if (st.vs.shader == nullptr || st.gs.shader != nullptr || st.hs.shader != nullptr || st.ds.shader != nullptr) return refuse("other stages");
     ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     D3D11CommonTexture* screen = nullptr;
-    bool shared = d.overScene;
+    bool shared = d.overScene, onScreen = false;
     for (size_t i = 0; i < st.om.renderTargetViews.size(); ++i) {
       D3D11RenderTargetView* const view = st.om.renderTargetViews[i].ptr();
       if (view == nullptr) continue;
@@ -502,9 +504,14 @@ namespace dxvk {
       D3D11CommonTexture* const texture = GetCommonTexture(into.ptr());
       if (texture == nullptr) return refuse("a target it cannot have");
       if (screen == nullptr) screen = texture;
-      shared |= texture->native.shared;
+      onScreen |= texture->native.shared;
     }
     if (screen == nullptr) return refuse("no target");
+    shared |= onScreen;
+    // One that reads nothing at all fills a picture of the scene before the game draws into it, which it does not.
+    if (d.traced && !shared && !d.outlines && d.count <= 6u && st.ps.shader != nullptr && st.ps.shader->GetCommonShader()->GetCbuffers().empty()
+        && st.ps.shader->GetCommonShader()->GetResourceNamesAndSlots().empty() && st.rs.viewports[0].Width >= float(screen->Desc()->Width)
+        && st.rs.viewports[0].Height >= float(screen->Desc()->Height)) { ++m_passes; return false; }
     // A pass of the scene's over the whole screen (ambient occlusion): it reads pictures that were never drawn.
     if (d.traced && !shared && !d.outlines && st.ps.shader != nullptr)
       for (const auto& [name, slot] : st.ps.shader->GetCommonShader()->GetResourceNamesAndSlots()) {
@@ -678,6 +685,7 @@ namespace dxvk {
 
     if ((byScene || d.depthSlot != UINT_MAX) && !prepareDepth(ctx, depth)) return refuse("no shared depth");
     if (shared) take(ctx);
+    m_screenTouched |= onScreen && !d.overScene;
 
     ID3D11DeviceContext4* const c = m_context.ptr();
     c->IASetInputLayout(layout != nullptr ? static_cast<ID3D11InputLayout*>(layout->native.ptr()) : nullptr);

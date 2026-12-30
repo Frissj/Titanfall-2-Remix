@@ -885,8 +885,10 @@ void integratePathVertex(
     
     const bool oldInsideMedium = pathState.insideMedium;
     // Held in half precision across the light sampling. sampleDirection clamps it below float16Max.
-    f16vec3 sampledContinuationThroughput;
+    f16vec3 sampledContinuationThroughput = f16vec3(0.0h);
     uint8_t continuationLobe = 0;
+    // A path that SHaRC answered ends after its direct lighting, so it needs no new direction.
+    if (!hasSharcIndirectRadiance)
     {
       // Sample a new direction
       float sampledLobePdf, solidAnglePdf;

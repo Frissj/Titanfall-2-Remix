@@ -158,8 +158,16 @@ struct InterleaveGeometryDraw {
   INTERLEAVE_GEOMETRY_ADDRESS(uint32_t) boneBase;
 };
 
+#define INTERLEAVE_GEOMETRY_GROUP_SIZE 128
+
+// What one workgroup does: INTERLEAVE_GEOMETRY_GROUP_SIZE vertices of a mesh.
+struct InterleaveGeometryGroup {
+  uint32_t draw;          // in the table
+  uint32_t firstVertex;
+};
+
 struct InterleaveGeometryPush {
-  uint32_t draw;   // in the table
+  uint32_t firstGroup;
 };
 
 #ifdef __cplusplus
@@ -195,3 +203,4 @@ static_assert(sizeof(InterleaveGeometryDraw) == 128 + 13 * 8, "the shader's layo
 // m_rc[] slots don't collide with PS CB slots. See gpu_skinning_binding_indices.h
 // for the full rationale.
 #define INTERLEAVE_GEOMETRY_BINDING_DRAWS 1170
+#define INTERLEAVE_GEOMETRY_BINDING_GROUPS 1171

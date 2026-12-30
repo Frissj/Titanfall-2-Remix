@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include "rtx/utility/build_switches.h"
+
 // Ray Interaction Functions
 
 // Note: Copies members over from RayHitInfo helper struct, this is fine as it's only a struct to move
@@ -82,7 +84,7 @@ RayInteraction rayInteractionCreate(Ray ray, RayHitInfo rayHitInfo)
   // 5/6 burnt on a prior misdiagnosis we reverted). Gated on
   // RAY_TRACING_PRIMARY_RAY because SurfaceCoverageBuffer is only
   // bound in primary-ray pipelines (matches the existing convention).
-#ifdef RAY_TRACING_PRIMARY_RAY
+#if defined(RAY_TRACING_PRIMARY_RAY) && REMIX_ENABLE_PERF_LADDERS
   // Only while the readback runs: every camera ray hit queued up for the same few addresses here, 9 ms of a frame (2026-12-26).
   if (cb.perfCoverageWrites != 0)
   {

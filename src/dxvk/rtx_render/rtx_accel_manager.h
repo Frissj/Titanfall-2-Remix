@@ -296,6 +296,12 @@ public:
     uint32_t skip = 0;      // content unchanged: no GPU build
     uint32_t update = 0;
     uint32_t build = 0;
+    // Full builds of buckets with micromaps, which can neither refit nor skip.
+    uint32_t ommBuild = 0;
+    uint32_t ommSame = 0;     // ... whose geometry and micromaps match what the BLAS already holds
+    uint32_t ommRebound = 0;  // ... whose geometry matches, but not the micromaps
+    uint64_t buildTris = 0;   // triangles in all full builds
+    uint64_t ommSameTris = 0; // triangles in the ommSame builds
   };
   const MergedBlasStats& getMergedBlasStats() const { return m_mergedBlasStats; }
   const DeltaUploadTable& getInstanceDelta() const { return m_instanceDelta; }

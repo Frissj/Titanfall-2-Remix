@@ -70,6 +70,9 @@ namespace dxvk {
               D3D11CommonTexture* from, const VkImageSubresourceLayers& fromLayers, const D3D11_BOX& box);
     void makeMips(D3D11DeviceContext* ctx, D3D11ShaderResourceView* view);
     void giveBack(D3D11DeviceContext* ctx);
+    bool hasImages() const { return m_ours; }
+    // Whether anything went into the back buffer since the last time this was asked.
+    bool takeScreenTouched() { return std::exchange(m_screenTouched, false); }
 
     // What the game changes of things it has drawn with. `known`: these bytes are the change.
     void updateBuffer(D3D11Buffer* buffer, UINT offset, UINT length, const void* known);
@@ -103,6 +106,7 @@ namespace dxvk {
     VkSemaphore                  m_semaphore = VK_NULL_HANDLE;   // the same one
     uint64_t                     m_value = 0ull;
     bool                         m_ours = false;                 // D3D11 has the shared images
+    bool                         m_screenTouched = false;
 
     std::mutex                   m_imageMutex;
     std::vector<Rc<DxvkImage>>   m_images;
@@ -111,7 +115,7 @@ namespace dxvk {
     Com<ID3D11Texture2D>         m_depthShared, m_depth;
     Com<ID3D11DepthStencilView>  m_depthView;
     Com<ID3D11ShaderResourceView> m_depthRead;
-    Rc<DxvkImageView>            m_depthImage;
+    Rc<DxvkImageView>            m_depthImage, m_depthGiven;     // that Vulkan was last told of
     uint32_t                     m_depthWidth = 0u, m_depthHeight = 0u;
     bool                         m_depthReady = false;           // copied since D3D11 last got the images
 

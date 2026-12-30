@@ -1177,6 +1177,8 @@ float resolveVertexUnorderedParticles<
   out uint numInteractions,
   out int surfaceIndex,
   inout bool decalCandidateSeen,
+  // Lowered to the nearest decal seen, so that the decal walk of the same ray can start there.
+  inout float nearestDecalDistance,
   out float backgroundTransmittance)
 {
   surfaceIndex = -1;
@@ -1377,6 +1379,7 @@ float resolveVertexUnorderedParticles<
     if (isTriangle && surfaceIsDecal(surface))
     {
       decalCandidateSeen = true;
+      nearestDecalDistance = min(nearestDecalDistance, rayHitInfo.hitDistance);
       continue;
     }
 
@@ -1384,8 +1387,15 @@ float resolveVertexUnorderedParticles<
     // NV-DXVK: the engine's additive and unlit sheets also fade by the geometry normal, which is built either way.
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray,
-        false, kFootprintFromRayConePixel);
+      if (surfaceIsPlainSheet(surface))
+      {
+        surfaceInteraction = plainSheetInteractionCreate(surface, rayInteraction, ray);
+      }
+      else
+      {
+        surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray,
+          false, kFootprintFromRayConePixel);
+      }
     }
 
 #if REMIX_ENABLE_PERF_LADDERS
@@ -1525,6 +1535,7 @@ float resolveVertexUnorderedParticles<
   if (step == kMaxUnorderedResolveSteps)
   {
     decalCandidateSeen = true;
+    nearestDecalDistance = 0.0f;
   }
 
   if (numInteractions == 0)
@@ -1586,7 +1597,8 @@ void resolveVertexUnordered<
   inout bool decalEncountered,
   inout uint4 decalMemory,
   inout f16vec3 decalEmissiveRadiance,
-  inout int surfaceIndex)
+  inout int surfaceIndex,
+  float rayTMin = 0.0f)
 {
   // Early out if approximations are not desired to be separated out
 
@@ -1613,7 +1625,7 @@ void resolveVertexUnordered<
     RayDesc rayDesc;
     rayDesc.Origin = ray.origin;
     rayDesc.Direction = ray.direction;
-    rayDesc.TMin = 0;
+    rayDesc.TMin = rayTMin;
     rayDesc.TMax = ray.tMax;
     rayQuery.TraceRayInline(unorderedTLAS, RAY_FLAGS, rayMask, rayDesc);
   }
@@ -1929,7 +1941,11 @@ void resolveVertexUnordered<
     }
 #endif
 
-    if (isTriangle)
+    if (isTriangle && !isDecal && surfaceIsPlainSheet(surface))
+    {
+      surfaceInteraction = plainSheetInteractionCreate(surface, perfFetchInteraction, ray);
+    }
+    else if (isTriangle)
     {
       // Decals need tangents for their normals and displacement.
       // NV-DXVK [Perf.ZeroInit]: writes into the hoisted struct, no second init.

@@ -2536,6 +2536,7 @@ namespace dxvk {
       }
 
       assert(selectedBlas);
+      const bool sameTopology = selectedBlas->topologyHash == newTopologyHash;
       selectedBlas->frameLastTouched = currentFrame;
       selectedBlas->topologyHash = newTopologyHash;
 
@@ -2583,6 +2584,9 @@ namespace dxvk {
       const bool canSkipBuild = (buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) &&
                                  (selectedBlas->contentHash == newContentHash) &&
                                  (newContentHash != kEmptyHash);
+      const bool sameContent = sameTopology && newContentHash != kEmptyHash &&
+                               selectedBlas->contentHash == newContentHash &&
+                               selectedBlas->primitiveCounts == bucket->primitiveCounts;
       selectedBlas->contentHash = newContentHash;
       if (canSkipBuild) {
         ++m_mergedBlasStats.skip;
@@ -2590,6 +2594,24 @@ namespace dxvk {
         ++m_mergedBlasStats.update;
       } else {
         ++m_mergedBlasStats.build;
+
+        // Measures how much of the full build work repeats what the BLAS already holds.
+        uint64_t triangles = 0;
+        for (const uint32_t count : bucket->primitiveCounts) {
+          triangles += count;
+        }
+        m_mergedBlasStats.buildTris += triangles;
+        if (bucket->hasOmmInstances) {
+          ++m_mergedBlasStats.ommBuild;
+          if (sameContent && selectedBlas->hasOmmAttachments) {
+            if (selectedBlas->getBoundOmms() == bucket->boundOmmBuffers) {
+              ++m_mergedBlasStats.ommSame;
+              m_mergedBlasStats.ommSameTris += triangles;
+            } else {
+              ++m_mergedBlasStats.ommRebound;
+            }
+          }
+        }
       }
 
       if (!canSkipBuild) {

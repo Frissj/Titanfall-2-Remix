@@ -2095,7 +2095,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // slangc's optimizer crashes (access violation, no diagnostic) when the
   // GetDimensions + SVD + struct-store sequence is inlined into closesthit
   // variants. Same workaround pattern as computeFragmentDdxDdyPerspective.
-  if (cb.sceneDumpEnabled != 0u)
+  if (REMIX_ENABLE_PERF_LADDERS && cb.sceneDumpEnabled != 0u)
   {
     // NV-DXVK [perf]: the path code and clip-w diagnostics are only carried
     // per-pixel when REMIX_SI_DEBUG_FIELDS is on. The dump itself still runs and

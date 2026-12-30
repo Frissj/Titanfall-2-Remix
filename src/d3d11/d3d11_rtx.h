@@ -154,6 +154,8 @@ namespace dxvk {
     // `ThisFrame` is a sticky copy reset in EndFrame.
     Rc<DxvkImage>                        m_compositeOutputPending;
     Rc<DxvkImage>                        m_compositeOutputThisFrame;
+    Rc<DxvkImage>                        m_compositeOutputLastFrame;
+    Rc<DxvkImage>                        m_pictureEarly;             // has this frame's picture already (putPictureEarly)
     // NV-DXVK: Raw draw counter incremented on every OnDraw* call BEFORE
     // any filtering.  Used purely for diagnostics so the EndFrame log can
     // distinguish "game issued no draws" from "game issued N draws but all
@@ -207,6 +209,7 @@ namespace dxvk {
     void takeDraw(const GameDraw& d);
     DrawUse classifyDraw(const GameDraw& d);
     void takePictureDraws();   // post-processing and HUD composites that Remix hooks into
+    void putPictureEarly();
     bool drawsHud(const GameDraw& d) const;
 
     // NV-DXVK [engine-post forward]: if the current draw is the host game's

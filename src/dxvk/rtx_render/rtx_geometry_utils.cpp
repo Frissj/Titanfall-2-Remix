@@ -148,6 +148,7 @@ namespace dxvk {
 
       BEGIN_PARAMETER()
       STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_DRAWS)
+      STRUCTURED_BUFFER(INTERLEAVE_GEOMETRY_BINDING_GROUPS)
       END_PARAMETER()
     };
 
@@ -1224,9 +1225,24 @@ namespace dxvk {
     }
     ScopedGpuProfileZone(ctx, "interleaveGeometry");
 
-    const size_t bytes = m_interleaveDraws.size() * sizeof(InterleaveGeometryDraw);
-    const DxvkBufferSlice table = m_pCbData->alloc(256, bytes);
-    std::memcpy(table.mapPtr(0), m_interleaveDraws.data(), bytes);
+    std::vector<InterleaveGeometryGroup> groups;
+    for (uint32_t draw = 0; draw < m_interleaveDraws.size(); ++draw) {
+      for (uint32_t vertex = 0; vertex < m_interleaveDraws[draw].args.vertexCount; vertex += INTERLEAVE_GEOMETRY_GROUP_SIZE) {
+        groups.push_back({ draw, vertex });
+      }
+    }
+    if (groups.empty()) {
+      groups.push_back({ 0u, 0u });   // meshes without a vertex: a group that writes nothing
+    }
+    // Both tables in one allocation: until a command uses the buffer, the next alloc() may start over at its beginning.
+    const size_t drawBytes = m_interleaveDraws.size() * sizeof(InterleaveGeometryDraw);
+    const size_t groupBytes = groups.size() * sizeof(InterleaveGeometryGroup);
+    const size_t groupsAt = align(drawBytes, 256);
+    const DxvkBufferSlice tables = m_pCbData->alloc(256, groupsAt + groupBytes);
+    const DxvkBufferSlice table = tables.subSlice(0, drawBytes), groupTable = tables.subSlice(groupsAt, groupBytes);
+    std::memcpy(table.mapPtr(0), m_interleaveDraws.data(), drawBytes);
+    std::memcpy(groupTable.mapPtr(0), groups.data(), groupBytes);
+
     for (const Rc<DxvkBuffer>& buffer : m_interleaveInputs) {
       ctx->getCommandList()->trackResource<DxvkAccess::Read>(buffer);
     }
@@ -1243,11 +1259,13 @@ namespace dxvk {
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
     ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_DRAWS, table);
+    ctx->bindResourceBuffer(INTERLEAVE_GEOMETRY_BINDING_GROUPS, groupTable);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, InterleaveGeometryShader::getShader());
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-    for (InterleaveGeometryPush push { 0u }; push.draw < m_interleaveDraws.size(); ++push.draw) {
+    constexpr uint32_t kMostGroups = 65535u;   // of a dispatch, on any device
+    for (InterleaveGeometryPush push { 0u }; push.firstGroup < groups.size(); push.firstGroup += kMostGroups) {
       ctx->pushConstants(0, sizeof(push), &push);
-      ctx->dispatch((m_interleaveDraws[push.draw].args.vertexCount + 127u) / 128u, 1, 1);
+      ctx->dispatch(std::min(uint32_t(groups.size()) - push.firstGroup, kMostGroups), 1, 1);
     }
 
     ctx->emitMemoryBarrier(0,

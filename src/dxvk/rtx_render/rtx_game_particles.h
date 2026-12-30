@@ -14,18 +14,14 @@ namespace dxvk {
     Rc<DxvkImageView> layer;             // rgb = light added, a = how much of the scene is left
     Rc<DxvkImageView> sceneDepth;        // Remix's depth as the game would have stored it
     Rc<DxvkImageView> given, givenLayer; // to be sceneDepth and layer: shared with the D3D11 that draws the interface (D3D11Native)
-    Rc<DxvkImageView> depthTarget;       // the same, as a depth buffer
-    Rc<DxvkBuffer>    depthCopy;         // carries sceneDepth into depthTarget
     float zNear        = 0.0f;           // c_zNear
     float viewportMaxZ = 0.0f;           // c_viewportMaxZ
     bool  pending      = false;          // drawn since the last time it was applied
-    bool  depthReady   = false;          // depthTarget has what sceneDepth has
     static float gunZNear;               // the same two for the gun's camera, 0 until it was seen
     static float gunViewportMaxZ;
 
-    // Makes the layer ready for a draw; clears it on the first one of a frame.
-    void prepare(DxvkContext* ctx, VkExtent3D extent);
-    // The two depths alone: this frame's once it is traced, before that the last one's.
+    // Makes the layer and the depth when there are none of this size. The depth is this frame's once it is traced, before
+    // that the last one's.
     void prepareDepth(DxvkContext* ctx, VkExtent3D extent);
 
     static GameParticles& get();

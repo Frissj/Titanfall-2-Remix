@@ -4120,16 +4120,32 @@ namespace dxvk {
       captureSkyFog(st);
   }
 
+  // The outlines are drawn before the game's final pass, by D3D11 as the HUD is. With the picture put in ahead of them,
+  // where the last frame had it, D3D11 keeps the images until the HUD is done, and the GPU changes sides once.
+  void D3D11Rtx::putPictureEarly() {
+    D3D11Native* const native = D3D11Native::get();
+    if (native == nullptr || native->hasImages() || m_pictureEarly != nullptr || m_compositeOutputLastFrame == nullptr || m_compositeOutputThisFrame != nullptr)
+      return;
+    m_pictureEarly = m_compositeOutputLastFrame;
+    native->takeScreenTouched();
+    m_context->EmitCs([dst = m_pictureEarly](DxvkContext* ctx) {
+      static_cast<RtxContext*>(ctx)->blitLastPictureToCompositeOut(dst);
+    });
+  }
+
   // Remix's picture replaces the game's own at the end of its post-processing, below the HUD.
   void D3D11Rtx::takePictureDraws() {
     const D3D11ContextState& st = m_context->m_state;
     // The last draw was the game's final pass: put our picture over its output, ahead of this draw of the HUD.
     if (m_compositeOutputPending != nullptr) {
-      if (D3D11Native* const native = D3D11Native::get())
+      D3D11Native* const native = D3D11Native::get();
+      const bool there = m_pictureEarly == m_compositeOutputPending && native != nullptr && !native->takeScreenTouched();
+      if (native != nullptr && !there)
         native->giveBack(m_context);
-      m_context->EmitCs([dst = std::exchange(m_compositeOutputPending, nullptr)](DxvkContext* ctx) {
+      m_context->EmitCs([dst = std::exchange(m_compositeOutputPending, nullptr), there](DxvkContext* ctx) {
         auto* rtx = static_cast<RtxContext*>(ctx);
-        rtx->blitPostTonemapScratchToCompositeOut(dst);
+        if (!there)
+          rtx->blitLastPictureToCompositeOut(dst);
         rtx->requestCompositeIntercept();
       });
     }
@@ -4302,8 +4318,10 @@ namespace dxvk {
       if (object || (d.count <= 6u && psc->FindResourceSlot("idBuffer") != UINT32_MAX)) {
         drawn.outlines = true;
         drawn.depthSlot = object ? UINT32_MAX : psc->FindResourceSlot("primaryDepthBuffer");
-        if (native != nullptr && outlined() && (drawn.depthSlot == UINT32_MAX || m_sceneMaxZ > 0.0f))
+        if (native != nullptr && outlined() && (drawn.depthSlot == UINT32_MAX || m_sceneMaxZ > 0.0f)) {
+          putPictureEarly();
           native->draw(m_context, drawn, { m_screenExtent.width, m_screenExtent.height, m_sceneNear, m_sceneMaxZ });
+        }
         return;
       }
     }
@@ -14890,7 +14908,8 @@ namespace dxvk {
     // (no post-composite draw happened this frame). Avoids dangling
     // ref across frames.
     m_compositeOutputPending = nullptr;
-    m_compositeOutputThisFrame = nullptr;
+    m_compositeOutputLastFrame = std::exchange(m_compositeOutputThisFrame, nullptr);
+    m_pictureEarly = nullptr;
   }
 
   void D3D11Rtx::OnPresent(const Rc<DxvkImage>& swapchainImage) {

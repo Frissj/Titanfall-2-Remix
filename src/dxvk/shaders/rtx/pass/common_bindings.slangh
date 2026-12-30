@@ -26,6 +26,7 @@
 // concepts are included to avoid dependencies on bindings within these includes.
 
 #include "rtx/pass/common_binding_indices.h"
+#include "rtx/utility/build_switches.h"
 
 #include "rtx/pass/raytrace_args.h"
 #include "rtx/concept/surface/surface.h"
@@ -190,7 +191,7 @@ RWStructuredBuffer<uint> ShaderClockBuffer;
 // handled.
 void resolveCensusCount(uint region, uint surfaceIndex)
 {
-  if (cb.enableResolveCensus == 0)
+  if (!REMIX_ENABLE_PERF_LADDERS || cb.enableResolveCensus == 0)
   {
     return;
   }
@@ -209,7 +210,7 @@ void resolveCensusCount(uint region, uint surfaceIndex)
 // disagreement is itself the signal being measured.
 void resolveCensusStore(uint region, uint surfaceIndex, uint value)
 {
-  if (cb.enableResolveCensus == 0)
+  if (!REMIX_ENABLE_PERF_LADDERS || cb.enableResolveCensus == 0)
   {
     return;
   }

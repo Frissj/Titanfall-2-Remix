@@ -25,8 +25,18 @@
 // shader code, as opposed to the cb.perf* knobs which remove executed
 // instructions while leaving the code in the binary.
 //
-// BOTH DEFAULT TO 1. The hypothesis they were built to test is REFUTED. Read
-// this whole comment before setting either to 0 - the experiment has been run.
+// compile_shaders.py sets both. The ladders are OFF since 2026-12-30.
+//
+// THE REFUTATION BELOW NO LONGER HOLDS. It dates from when gb_primaryRays took
+// 24 ms and something else limited it. On an Nsight capture of 2026-12-30, where
+// it takes 6.9 ms, 33% of its shader samples and 43% of the bounce shader's wait
+// for instructions. Same frame, shaders swapped, repeatable to 0.03 ms:
+//
+//   ladders and clock   gb_primaryRays   whole frame
+//   in                  6.85 ms          32.4 ms
+//   out                 6.17 ms          31.2 ms
+//
+// So code size is a lever: keep diagnostics behind REMIX_ENABLE_PERF_LADDERS.
 //
 // ---------------------------------------------------------------------------
 // THE HYPOTHESIS (2026-07-26)
@@ -143,6 +153,9 @@
 // slang/DXC dead-code-eliminates the probe branch AND its body. The RtxOptions
 // and the CPU-side sweep driver are untouched; the knobs simply stop doing
 // anything, which means rtx.perfAutoSweep reports the baseline for every rung.
+//
+// It also compiles out the counters behind rtx.logSurfaceCoverage and
+// rtx.logResolveCensus, and the scene dump. With this at 0 those logs read zero.
 #ifndef REMIX_ENABLE_PERF_LADDERS
 #define REMIX_ENABLE_PERF_LADDERS 1
 #endif

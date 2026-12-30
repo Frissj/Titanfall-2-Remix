@@ -2730,6 +2730,8 @@ void geometryResolverVertex(
 
   float opacityTransmittance = 1.0f;
   float backgroundTransmittance = 1.0f;
+  // Where the decal walk below may start. Zero is the whole camera-to-surface span.
+  float nearestDecalDistance = 0.0f;
 
   // Unordered geometry contributes attenuation and emissive radiance, and the lean variant writes neither.
   // Skipping it keeps a second traversal off every pixel, which is the point of running a lean variant at all.
@@ -2741,6 +2743,7 @@ void geometryResolverVertex(
     bool decalCandidateSeen =
       geometryResolverState.decalCandidateSeen ||
       geometryResolverState.accumulatedHitDistance > 0.0f;
+    nearestDecalDistance = decalCandidateSeen ? 0.0f : floatMax;
 
     opacityTransmittance = resolveVertexUnorderedParticles<
       GBUFFER_RAY_FLAGS>(
@@ -2750,7 +2753,7 @@ void geometryResolverVertex(
       geometryResolverState.pixelCoordinate,
       geometryResolverState.accumulatedRotation, geometryResolverState.accumulatedHitDistance, 1.0f,
       radianceAttenuation, emissiveRadiance,
-      numUnorderedInteractions, surfaceIndex, decalCandidateSeen, backgroundTransmittance);
+      numUnorderedInteractions, surfaceIndex, decalCandidateSeen, nearestDecalDistance, backgroundTransmittance);
 
     geometryResolverState.decalCandidateSeen = decalCandidateSeen;
   }
@@ -3285,7 +3288,7 @@ void geometryResolverVertex(
     if (geometryResolverResolveDecalBeforePSR(
           geometryResolverState.pixelCoordinate, rayInteraction, surfaceInteraction,
           geometryResolverState.accumulatedHitDistance, geometryResolverState.portalSpace,
-          geometryResolverState.rayMask, rayInteraction.isViewModel,
+          geometryResolverState.rayMask, rayInteraction.isViewModel, nearestDecalDistance,
           polymorphicSurfaceMaterialInteraction))
     {
       geometryResolverState.decalCandidateSeen = false;
@@ -4832,7 +4835,8 @@ bool resolveDecalAtSurface(
   uvec2 pixelCoordinate,
   out uint numUnorderedInteractions,
   out int surfaceIndex,
-  out DecalMaterialInteraction decalMaterialInteraction)
+  out DecalMaterialInteraction decalMaterialInteraction,
+  float nearestDecalDistance = 0.0f)
 {
   numUnorderedInteractions = 0;
   surfaceIndex = -1;
@@ -4883,7 +4887,9 @@ bool resolveDecalAtSurface(
       0.0f, 1.0f,
       radianceAttenuation, emissiveRadiance,
       numUnorderedInteractions,
-      decalEncountered, decalMemory, decalEmissiveRadiance, surfaceIndex);
+      decalEncountered, decalMemory, decalEmissiveRadiance, surfaceIndex,
+      // This ray is rebuilt from the surface, so its distances differ from the particle walk's by a rounding error.
+      nearestDecalDistance * 0.999f);
 
     decalMaterialMemory.packed = decalMemory;
     decalMaterialMemory.emissiveRadiance = decalEmissiveRadiance;
@@ -4951,6 +4957,7 @@ bool geometryResolverResolveDecalBeforePSR(
   PortalSpace2BitsType portalSpace,
   uint8_t primaryRayMask,
   bool isViewModel,
+  float nearestDecalDistance,
   inout PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction)
 {
   const uint8_t materialType = polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction);
@@ -4978,7 +4985,8 @@ bool geometryResolverResolveDecalBeforePSR(
     pixelCoordinate,
     numUnorderedInteractions,
     surfaceIndex,
-    decalMaterialInteraction);
+    decalMaterialInteraction,
+    nearestDecalDistance);
 
   geometryResolverOutputDecalDebugViewAndPicking(
     pixelCoordinate, decalEncountered, decalMaterialInteraction, numUnorderedInteractions, surfaceIndex);

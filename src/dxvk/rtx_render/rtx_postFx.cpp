@@ -393,42 +393,13 @@ namespace dxvk {
       const auto fits = [&](const Rc<DxvkImageView>& v) { return v != nullptr && v->imageInfo().extent.width == extent.width && v->imageInfo().extent.height == extent.height; };
       layer       = fits(givenLayer) ? givenLayer : makeView(VK_FORMAT_R16G16B16A16_SFLOAT, target, target, VK_IMAGE_ASPECT_COLOR_BIT, "game particles layer");
       sceneDepth  = fits(given) ? given : makeView(VK_FORMAT_R32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, storage, VK_IMAGE_ASPECT_COLOR_BIT, "game particles scene depth");
-      depthTarget = makeView(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "game particles depth");
-
-      DxvkBufferCreateInfo info = {};
-      info.size   = VkDeviceSize(extent.width) * extent.height * sizeof(float);
-      info.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
-      info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-      depthCopy = ctx->getDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "game particles depth copy");
 
       // Nothing in front of the particles until the first frame has written its depth.
       VkClearColorValue farAway = {};
       farAway.float32[0] = 1.0f;
       ctx->clearColorImage(sceneDepth->image(), farAway, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
-      pending = depthReady = false;
+      pending = false;
     }
-
-    if (depthReady) {
-      return;
-    }
-    depthReady = true;
-    ctx->copyImageToBuffer(depthCopy, 0, 4u, 4u, sceneDepth->image(), { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent);
-    ctx->copyBufferToImage(depthTarget->image(), { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, { 0, 0, 0 }, extent, depthCopy, 0, 4u, 4u);
-  }
-
-  void GameParticles::prepare(DxvkContext* ctx, VkExtent3D extent) {
-    prepareDepth(ctx, extent);
-    if (pending) {
-      return;
-    }
-    pending = true;
-
-    // The base class's clear: RtxContext's own takes every colour clear for the sky's.
-    VkClearValue clear = {};
-    clear.color.float32[3] = 1.0f;
-    ctx->DxvkContext::clearRenderTarget(layer, VK_IMAGE_ASPECT_COLOR_BIT, clear);
   }
 
   GunEffectLayer& GunEffectLayer::flash() {
@@ -517,7 +488,7 @@ namespace dxvk {
     args.gunFlashDistance = flash.drawn.distance;
     args.gunFlashMiddle   = { flash.drawn.u, flash.drawn.v };
     args.gunSmokeDistance = smoke.show(false, smokeScale) > 0.0f ? smoke.drawn.distance : 0.0f;
-    particles.pending = particles.depthReady = false;
+    particles.pending = false;
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     ctx->pushConstants(0, sizeof(args), &args);

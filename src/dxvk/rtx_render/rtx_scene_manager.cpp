@@ -4579,6 +4579,10 @@ namespace dxvk {
       " szHit=", perFrame(mb.sizeHit, mb.frames), " skip=", perFrame(mb.skip, mb.frames),
       " upd=", perFrame(mb.update, mb.frames), " build=", perFrame(mb.build, mb.frames),
       " new=", mb.created, "}",
+      // Window totals, except the triangles, which are per frame.
+      // same ~ build: the micromap builds repeat themselves and can be skipped. same ~ 0: they are real work.
+      " ommBlas{build=", mb.ommBuild, " same=", mb.ommSame, " rebound=", mb.ommRebound,
+      " tris=", perFrame(mb.buildTris, mb.frames), " sameTris=", perFrame(mb.ommSameTris, mb.frames), "}",
       " verify{on=", (RtxOptions::GpuScene::verify() ? 1 : 0),
       " struct=", vfy.structFail, " dbl=", vfy.doubleClaim,
       " tlasRefs=", perFrame(vfy.tlasRefs, vfy.frames), " pi=", perFrame(vfy.piRanges, vfy.frames),

@@ -612,7 +612,12 @@ namespace dxvk {
         } else if (driverID == VK_DRIVER_ID_AMD_PROPRIETARY) {
           Logger::info("AMD driver detected, setting default raytrace modes to Trace Ray (Indirect Integrate) and Ray Query (GBuffer, Direct Integrate)");
         } else {
-          Logger::info("NVIDIA architecture detected, setting default raytrace modes to Trace Ray (Indirect Integrate) and Ray Query (GBuffer, Direct Integrate)");
+          Logger::info("NVIDIA architecture detected, setting default raytrace modes to Trace Ray (Indirect Integrate), Ray Query in a raygen shader (GBuffer) and Ray Query (Direct Integrate)");
+          // The same resolver as the compute version. Measured on an RTX 4080 Laptop by switching back
+          // and forth on a held camera: primary rays took 5.7-6.9 ms in compute, 4.4-5.8 ms in raygen,
+          // 5.2-5.6 ms with TraceRay and 6.4-6.6 ms with TraceRay and reordering. The direct pass is
+          // the other way round: 0.75 ms in compute, 1.1 ms in raygen.
+          preferredGBufferRaytraceMode = DxvkPathtracerGbuffer::RaytraceMode::RayQueryRayGen;
         }
 
         preferredIntegrateIndirectRaytraceMode = DxvkPathtracerIntegrateIndirect::RaytraceMode::TraceRay;
