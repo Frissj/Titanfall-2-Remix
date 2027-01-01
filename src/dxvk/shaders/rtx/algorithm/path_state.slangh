@@ -585,6 +585,13 @@ struct PathState : IBasePayloadState
              : 1.0f;
   }
 
+  // A near mirror shows particle cards one by one, so it shades each of them. Anything rougher, and any diffuse bounce (a pdf
+  // up to 1/pi, see isEngineSkyLit), blurs them together and shades a few (SHADE_FEW_CARDS in resolve.slangh).
+  bool seesEachCard()
+  {
+    return gbufferPerceptualRoughness < 0.15f && abs(float(solidAnglePdf)) > 1.001f / pi;
+  }
+
 #if defined(RAY_PIPELINE) && defined(RT_SHADER_EXECUTION_REORDERING)
   bool shouldReorder(out uint coherenceHints, out uint numCoherenceHints)
   {
@@ -594,7 +601,10 @@ struct PathState : IBasePayloadState
     if (cb.enableSeparateUnorderedApproximations &&
         cb.enableUnorderedResolveInIndirectRays) 
     {
-      addCoherenceHintAsLeastImportant1Bit(getSeparateUnorderedApproximationsActive(), coherenceHints, numCoherenceHints);
+      const bool resolvesCards = getSeparateUnorderedApproximationsActive();
+      addCoherenceHintAsLeastImportant1Bit(resolvesCards, coherenceHints, numCoherenceHints);
+      // Long and short card loops apart: a batch takes as long as its longest.
+      addCoherenceHintAsLeastImportant1Bit(resolvesCards && seesEachCard(), coherenceHints, numCoherenceHints);
     }
 
 #if ENABLE_NRC

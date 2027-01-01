@@ -131,11 +131,15 @@ public:
    * blended sky draw accumulates over previous frames. Copying a cached cube in
    * reproduces today's starting state exactly, so correctness does not depend on
    * assumptions about the game's blend state.
+   *
+   * Resets the faces asked for. Returns true if the sky had changed: then all six were computed and reset.
    */
-  void dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
+  bool dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
                               const Rc<DxvkImageView>* cubePlaneStorageViews,
                               uint32_t cubeFaceSize,
-                              const Rc<DxvkImage>& cubeSkyImage);
+                              const Rc<DxvkImage>& cubeSkyImage,
+                              uint32_t firstFace,
+                              uint32_t faceCount);
 
 private:
   void createLutResources(Rc<DxvkContext> ctx);

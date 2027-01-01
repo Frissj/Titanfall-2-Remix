@@ -109,11 +109,13 @@ public:
   void rasterizeDome(
     RtxContext* ctx,
     const DomeLight& dome);
-  // Into the six faces, as seen from cameraPosition and through the game's fog.
+  // Into some of the six faces, as seen from cameraPosition and through the game's fog.
   void rasterizeSkyModels(
     RtxContext* ctx,
     const std::vector<SkyModel>& models,
     const std::array<Rc<DxvkImageView>, 6>& targets,
+    uint32_t firstFace,
+    uint32_t faceCount,
     const Vector3& cameraPosition,
     const EngineFog::Params& fog,
     float gameTime);

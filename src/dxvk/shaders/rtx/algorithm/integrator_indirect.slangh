@@ -416,7 +416,8 @@ void integratePathVertex(
       pathState.accumulatedHitDistance, pathState.getUnorderedApproximationSelectionProbability(),
       radianceAttenuation, emissiveRadiance,
       numUnorderedInteractions, 
-      pathState.decalEncountered, decalMemory, decalEmissiveRadiance, unorderedSurfaceIndex);
+      pathState.decalEncountered, decalMemory, decalEmissiveRadiance, unorderedSurfaceIndex,
+      /* rayTMin = */ 0.0f, /* shadeEveryCard = */ pathState.seesEachCard());
 
     if ((cb.debugView == DEBUG_VIEW_SECONDARY_UNORDERED_INTERACTIONS 
          || cb.debugView == DEBUG_VIEW_SECONDARY_RAY_AND_UNORDERED_INTERACTIONS)

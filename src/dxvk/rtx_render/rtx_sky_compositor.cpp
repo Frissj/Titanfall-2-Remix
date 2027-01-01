@@ -424,6 +424,8 @@ void RtxSkyCompositor::rasterizeSkyModels(
     RtxContext* ctx,
     const std::vector<SkyModel>& models,
     const std::array<Rc<DxvkImageView>, 6>& targets,
+    uint32_t firstFace,
+    uint32_t faceCount,
     const Vector3& cameraPosition,
     const EngineFog::Params& fog,
     float gameTime) {
@@ -455,7 +457,7 @@ void RtxSkyCompositor::rasterizeSkyModels(
     Vector4(0.f, 1.f, 0.f, 0.f),
     Vector4(0.f, 0.f, 1.f, 1.f),
     Vector4(0.f, 0.f, 0.f, 0.f));
-  for (uint32_t face = 0; face < targets.size(); face++) {
+  for (uint32_t face = firstFace; face < firstFace + faceCount; face++) {
     const Matrix4 worldToProjection =
       projection * makeViewMatrixForCubePlane(face, Vector3(0.f, 0.f, 0.f));
     rasterizeSkyMeshesToTarget(

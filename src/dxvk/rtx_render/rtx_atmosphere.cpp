@@ -525,14 +525,16 @@ void RtxAtmosphere::dispatchMultiscatteringLut(Rc<DxvkContext> ctx) {
 // compute. TF2's own sky-shader draws then overlay this as a background
 // where they have geometry; faces with no TF2 coverage retain the analytic
 // content.
-void RtxAtmosphere::dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
+bool RtxAtmosphere::dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
                                            const Rc<DxvkImageView>* cubePlaneStorageViews,
                                            uint32_t cubeFaceSize,
-                                           const Rc<DxvkImage>& cubeSkyImage) {
+                                           const Rc<DxvkImage>& cubeSkyImage,
+                                           uint32_t firstFace,
+                                           uint32_t faceCount) {
   ScopedGpuProfileZone(ctx, "Atmosphere Cube Sky Prefill");
 
   if (cubePlaneStorageViews == nullptr || cubeFaceSize == 0u) {
-    return;
+    return false;
   }
 
   AtmosphereArgs args = getAtmosphereArgs();
@@ -672,14 +674,14 @@ void RtxAtmosphere::dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
   }
 
   if (cacheUsable) {
-    // Replay: copy all 6 cached faces back into the probe cube. This restores
+    // Replay: copy the cached faces back into the probe cube. This restores
     // exactly the state the dispatches would have produced, so TF2's sky draws
     // that follow start from the same background as before.
     VkImageSubresourceLayers sub = {};
     sub.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
     sub.mipLevel       = 0u;
-    sub.baseArrayLayer = 0u;
-    sub.layerCount     = 6u;
+    sub.baseArrayLayer = firstFace;
+    sub.layerCount     = faceCount;
 
     const VkExtent3D extent = { cubeFaceSize, cubeFaceSize, 1u };
 
@@ -811,6 +813,7 @@ void RtxAtmosphere::dispatchCubeSkyPrefill(Rc<DxvkContext> ctx,
         }()));
     }
   }
+  return !cacheUsable;
 }
 
 void RtxAtmosphere::dispatchSkyViewLut(Rc<DxvkContext> ctx) {

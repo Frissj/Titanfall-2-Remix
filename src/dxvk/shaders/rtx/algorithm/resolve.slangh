@@ -1577,6 +1577,12 @@ float resolveVertexUnorderedParticles<
   return opacityTransmittance;
 }
 
+// A bounce ray crosses many particle cards, and shading each of them took most of the bounce pass. Every card is still found
+// and counted, but only this many, chosen at random, are shaded and stand for the rest. The sum after the loop is for two.
+#if !defined(RAY_TRACING_PRIMARY_RAY) && defined(UNORDERED_RESOLVE_WBOIT)
+#define SHADE_FEW_CARDS 2
+#endif
+
 // Handles unordered Resolve operations within the resolve loop which do not depend on the typical ordered execution
 // for the resolve logic.
 void resolveVertexUnordered<
@@ -1598,7 +1604,8 @@ void resolveVertexUnordered<
   inout uint4 decalMemory,
   inout f16vec3 decalEmissiveRadiance,
   inout int surfaceIndex,
-  float rayTMin = 0.0f)
+  float rayTMin = 0.0f,
+  bool shadeEveryCard = true)
 {
   // Early out if approximations are not desired to be separated out
 
@@ -1665,7 +1672,7 @@ void resolveVertexUnordered<
   float minDecalSample = -1.f;
   uint maxOpaqueSortOrder = 0;
   uint sampledSortOrder = 0;
-  const uint kMaxUnorderedResolveSteps = 32;
+  const uint kMaxUnorderedResolveSteps = 128;   // 32 cut dense smoke short: it took about a fifth too little light away
 #endif
 
   // NV-DXVK [Perf.UnorderedSteps]: raw candidate count for this pixel. The cut
@@ -1705,7 +1712,60 @@ void resolveVertexUnordered<
 
   REMIX_CLOCK_BEGIN(clkTraversal);
 
+#ifdef SHADE_FEW_CARDS
+  const bool shadeFew = ENABLE_PARTICLES && !shadeEveryCard;
+  RayHitInfo picks[SHADE_FEW_CARDS + 2];   // the cards, then the decals, which are few and all kept
+  uint cardsFound = 0;
+  uint decalsFound = 0;
+  if (shadeFew)
+  {
+    uint seed = (floatBitsToUint(ray.direction.x) * 1664525u) ^ (floatBitsToUint(ray.direction.y) * 22695477u) ^ (cb.frameIdx * 2654435769u);
+    for (uint walk = 0; walk < kMaxUnorderedResolveSteps && rayQuery.Proceed(); walk++)
+    {
+      RayHitInfo hit;
+      if ((RAY_FLAGS & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) || rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+      {
+        RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(hit, rayQuery)
+        if (surfaceIsDecal(surfaces[calculateSurfaceIndex(hit)]))
+        {
+          if (ENABLE_DECALS && decalsFound < 2)
+          {
+            picks[SHADE_FEW_CARDS + decalsFound] = hit;
+            decalsFound++;
+          }
+          continue;
+        }
+      }
+      else
+      {
+        hit = (RayHitInfo)0;
+        hit.customIndex = rayQuery.CandidateInstanceID();   // the billboard, hasHit marks it
+      }
+
+      uint place = cardsFound;
+      if (cardsFound >= SHADE_FEW_CARDS)
+      {
+        seed = seed * 747796405u + 2891336453u;
+        const uint word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+        place = ((word >> 22u) ^ word) % (cardsFound + 1);
+      }
+      cardsFound++;
+      if (place < SHADE_FEW_CARDS)
+      {
+        picks[place] = hit;
+      }
+    }
+  }
+  const uint cardsPicked = min(cardsFound, SHADE_FEW_CARDS);
+  const bool picksStandForMore = cardsFound > SHADE_FEW_CARDS;
+  vec3 pickLight[2] = { vec3(0.0f), vec3(0.0f) };
+  vec2 pickAlpha = vec2(0.0f);
+  vec2 pickDepthWeight = vec2(0.0f);
+
+  for (uint step = 0; step < (shadeFew ? cardsPicked + decalsFound : kMaxUnorderedResolveSteps) && (shadeFew || rayQuery.Proceed()); step++)
+#else
   for (uint step=0 ; step<kMaxUnorderedResolveSteps && rayQuery.Proceed() ; step++)
+#endif
   {
     REMIX_CLOCK_END(clkTraversal, SHADER_CLOCK_UNO_TRAVERSAL);
 
@@ -1734,11 +1794,25 @@ void resolveVertexUnordered<
     REMIX_CLOCK_BEGIN(clkHitInfo);
 
     // Note: Using template parameter here, which should eliminate this branch for gbuffer (since we dont use intersection AABBs there in most cases).
+#ifdef SHADE_FEW_CARDS
+    if (shadeFew)
+    {
+      rayHitInfo = picks[step < cardsPicked ? step : SHADE_FEW_CARDS + step - cardsPicked];
+    }
+    const bool isTriangle = (RAY_FLAGS & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) ||
+      (shadeFew ? rayHitInfo.hasHit : rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE);
+#else
     const bool isTriangle = (RAY_FLAGS & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) || rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE;
+#endif
 
     if (isTriangle)
     {
-      RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(rayHitInfo, rayQuery)
+#ifdef SHADE_FEW_CARDS
+      if (!shadeFew)
+#endif
+      {
+        RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(rayHitInfo, rayQuery)
+      }
 
       // Create a Ray Interaction from the hit info
 
@@ -1746,8 +1820,12 @@ void resolveVertexUnordered<
     }
     else
     {
+#ifdef SHADE_FEW_CARDS
+      MemoryBillboard billboard = billboards[shadeFew ? rayHitInfo.customIndex : rayQuery.CandidateInstanceID()];
+#else
       MemoryBillboard billboard = billboards[rayQuery.CandidateInstanceID()];
-      
+#endif
+
       float3 normal;
 
       if (packedFlagGet(billboard.flags, billboardFlagIsBeam))
@@ -1947,6 +2025,16 @@ void resolveVertexUnordered<
         const float3 src = cardRadiance * float3(radianceAttenuation) *
           calcVolumetricAttenuation(cb.volumeArgs, none, false, rayHitInfo.hitDistance, ray.origin, ray.direction);
         const float alphaVal = saturate(1.f - cardAttenuation);
+#ifdef SHADE_FEW_CARDS
+        if (shadeFew && picksStandForMore)
+        {
+          pickLight[step] = src;
+          pickAlpha[step] = alphaVal;
+          pickDepthWeight[step] = oitDepthWeight(rayHitInfo.hitDistance, ray.tMax);
+          numInteractions += 1;
+          continue;
+        }
+#endif
         if (alphaVal > 0.0f)
         {
           const float w = oitDepthWeight(rayHitInfo.hitDistance, ray.tMax);
@@ -2246,6 +2334,17 @@ void resolveVertexUnordered<
       // Extinction-based alpha
       float alphaVal = saturate(1.f - currentRadianceAttenuation);
 
+#ifdef SHADE_FEW_CARDS
+      if (shadeFew && picksStandForMore)
+      {
+        pickLight[step] = src;
+        pickAlpha[step] = alphaVal;
+        pickDepthWeight[step] = w;
+        numInteractions += 1;
+        continue;
+      }
+#endif
+
       // src is premultiplied; see the other WBOIT accumulation above.
       if (alphaVal > 0.0f)
       {
@@ -2385,6 +2484,25 @@ void resolveVertexUnordered<
   if (ENABLE_PARTICLES)
   {
 #ifdef UNORDERED_RESOLVE_WBOIT
+#ifdef SHADE_FEW_CARDS
+  if (shadeFew && picksStandForMore)
+  {
+    // The blend below for all the cards found, estimated from the two. How much the cards around a card cover is taken from
+    // the other pick: by its own opacity, a bright and dense card would hide behind copies of itself and come out too dark.
+    const vec2 depth = -log(max(1.0f - pickAlpha, 1e-4f));
+    const float others = float(cardsFound) - 1.0f;
+    for (uint i = 0; i < 2; i++)
+    {
+      const uint other = 1 - i;
+      const float covered = pickAlpha[i] * pickDepthWeight[i] + others * pickAlpha[other] * pickDepthWeight[other];
+      const float share = pickAlpha[i] > 0.0f && covered > 0.0f
+        ? pickDepthWeight[i] * (1.0f - exp(-(depth[i] + others * depth[other]))) / covered
+        : 1.0f;   // it only adds light
+      emissiveRadiance += pickLight[i] * (share * 0.5f * float(cardsFound));
+    }
+    alphaTransProd *= exp(-0.5f * float(cardsFound) * (depth.x + depth.y));
+  }
+#endif
   if (alphaWeightSum > 0.f)
   {
     float3 alphaAvg = alphaColorSum / alphaWeightSum;

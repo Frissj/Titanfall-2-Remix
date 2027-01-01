@@ -3427,7 +3427,8 @@ namespace dxvk {
     // it stays tagged for the whole frame's GC pass.
     const CategoryFlags prevFlags = currentInstance.m_categoryFlags;
     currentInstance.m_categoryFlags = withoutBakedOpacity(drawCall.getCategoryFlags(),
-      !drawCall.getMaterialData().hasScreenSpaceEmissive && drawCall.getMaterialData().screenSpaceEmissiveMaskTexture.isValid());
+      !drawCall.getMaterialData().hasScreenSpaceEmissive && drawCall.getMaterialData().screenSpaceEmissiveMaskTexture.isValid() &&
+      !drawState.alphaState.isStillUnlitSheet);   // its texture stands still, and where that is clear nothing shows
     if (prevFlags.test(InstanceCategories::IgnoreAntiCulling)) {
       currentInstance.m_categoryFlags.set(InstanceCategories::IgnoreAntiCulling);
     }

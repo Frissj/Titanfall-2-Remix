@@ -5126,6 +5126,12 @@ namespace dxvk {
     uint64_t drawn = 0ull;       // hash of what the probe was drawn with
     uint32_t drawnFrame = 0u;
     bool changed = false;
+    // All six faces in one frame made every eighth frame over 1 ms longer, so they are drawn one a frame, all as seen at the same moment.
+    uint32_t nextFace = 6u;      // 6: none left
+    std::vector<SkyModel> drawing;
+    Vector3 camera;
+    EngineFog::Params fog;
+    float gameTime = 0.f;
   };
 
   void RtxContext::setSkyModels(std::vector<SkyModel>&& models) {
@@ -5141,28 +5147,41 @@ namespace dxvk {
         || RtxOptions::skyMode() == SkyMode::SkyboxRasterization) {
       return;
     }
-    // Where the camera stands hardly matters to something this far away.
-    const Vector3 camera = getSceneManager().getCamera().getPosition(false);
-    struct { int32_t at[3]; EngineFog::Params fog; } key;
-    for (uint32_t i = 0; i < 3; ++i) {
-      key.at[i] = int32_t(std::floor(camera[i] / 64.0f));
+    SkyModels& sky = *m_skyModels;
+    bool wholeProbe = false;
+    if (sky.nextFace >= 6u) {
+      // Where the camera stands hardly matters to something this far away.
+      const Vector3 camera = getSceneManager().getCamera().getPosition(false);
+      struct { int32_t at[3]; EngineFog::Params fog; } key;
+      for (uint32_t i = 0; i < 3; ++i) {
+        key.at[i] = int32_t(std::floor(camera[i] / 64.0f));
+      }
+      key.fog = EngineFog::sky().read();
+      const uint64_t hash = XXH3_64bits(&key, sizeof(key));
+      const uint32_t frame = m_device->getCurrentFrameId();
+      // ponytail: a change of the sun or of an option alone shows within 64 frames. Hash the atmosphere's arguments if that is ever seen.
+      if (!sky.changed && hash == sky.drawn && frame - sky.drawnFrame < 64u) {
+        return;
+      }
+      // Some skies move in every frame. What they light need not follow that closely.
+      if (sky.drawn != 0u && frame - sky.drawnFrame < 8u) {
+        return;
+      }
+      // Nothing may be seen of another sky, or of none.
+      wholeProbe = sky.drawn == 0u || sky.models.empty() || !m_skyProbeCubemapPopulated;
+      sky.changed = false;
+      sky.drawn = hash;
+      sky.drawnFrame = frame;
+      sky.nextFace = 0u;
+      sky.drawing = sky.models;
+      sky.camera = camera;
+      sky.fog = key.fog;
+      sky.gameTime = getSceneManager().getEngineGameTime();
     }
-    key.fog = EngineFog::sky().read();
-    const uint64_t hash = XXH3_64bits(&key, sizeof(key));
-    const uint32_t frame = m_device->getCurrentFrameId();
-    // ponytail: a change of the sun or of an option alone shows within 64 frames. Hash the atmosphere's arguments if that is ever seen.
-    if (!m_skyModels->changed && hash == m_skyModels->drawn && frame - m_skyModels->drawnFrame < 64u) {
-      return;
-    }
-    // Some skies move in every frame. What they light need not follow that closely.
-    if (m_skyModels->drawn != 0u && frame - m_skyModels->drawnFrame < 8u) {
-      return;
-    }
-    m_skyModels->changed = false;
-    m_skyModels->drawn = hash;
-    m_skyModels->drawnFrame = frame;
 
+    const Rc<DxvkImage> lastProbe = m_skyProbeImage;
     initSkyProbe();
+    wholeProbe |= lastProbe != m_skyProbeImage;
     spillRenderPass(true);
     // Whatever the models leave open is the computed sky.
     if (m_atmosphere == nullptr) {
@@ -5170,15 +5189,25 @@ namespace dxvk {
     }
     m_atmosphere->initialize(this);
     m_atmosphere->computeLuts(this);
-    m_atmosphere->dispatchCubeSkyPrefill(this, m_skyProbeCubePlaneStorageViews, m_skyProbeImage->info().extent.width, m_skyProbeImage);
+    uint32_t firstFace = wholeProbe ? 0u : sky.nextFace;
+    uint32_t faceCount = wholeProbe ? 6u : 1u;
+    if (m_atmosphere->dispatchCubeSkyPrefill(this, m_skyProbeCubePlaneStorageViews, m_skyProbeImage->info().extent.width, m_skyProbeImage,
+                                             firstFace, faceCount)) {
+      firstFace = 0u;
+      faceCount = 6u;
+    }
+    sky.nextFace = firstFace + faceCount;
     emitMemoryBarrier(0,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    getSceneManager().getSkyCompositor().rasterizeSkyModels(this, m_skyModels->models, m_skyProbeCubePlanes, camera, key.fog,
-      getSceneManager().getEngineGameTime());
+    getSceneManager().getSkyCompositor().rasterizeSkyModels(this, sky.drawing, m_skyProbeCubePlanes, firstFace, faceCount, sky.camera, sky.fog,
+      sky.gameTime);
     // The matte is for skies drawn over the picture. This one is in the scene.
     DxvkContext::clearRenderTarget(getResourceManager().getSkyMatte(this, kSkyFormat).view, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue {});
-    m_skyProbeCubemapPopulated = !m_skyModels->models.empty();
+    m_skyProbeCubemapPopulated = !sky.drawing.empty();
+    if (sky.nextFace >= 6u) {
+      sky.drawing.clear();   // holds the game's buffers
+    }
   }
 
   void RtxContext::rasterizePendingExternalSkyDraws() {
