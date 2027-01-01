@@ -69,26 +69,18 @@ namespace dxvk {
   void DxvkDepthOfField::dispatch(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
-    const Resources::RaytracingOutput& rtOutput) {
+    Resources::RaytracingOutput& rtOutput) {
     ScopedGpuProfileZone(ctx, "Depth of Field");
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
     const Resources::Resource& finalRes = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const Resources::Resource& viewZRes = rtOutput.m_downscaled.primaryLinearViewZ;
-    if (finalRes.image == nullptr || viewZRes.image == nullptr || m_dofScratch.image == nullptr) {
+    if (finalRes.image == nullptr || viewZRes.image == nullptr) {
       return;
     }
 
     const VkExtent3D ext = finalRes.image->info().extent;
-
-    // Stable read copy: finalOutput -> scratch, then the gather samples scratch
-    // while writing back into finalOutput (avoids a read/write hazard on one image).
-    VkImageSubresourceLayers sub {};
-    sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    sub.layerCount = 1u;
-    ctx->copyImage(m_dofScratch.image, sub, VkOffset3D { 0, 0, 0 },
-                   finalRes.image, sub, VkOffset3D { 0, 0, 0 }, ext);
 
     const EnginePostState& eps = EnginePostState::get();
     const bool active = alwaysOn() || eps.dofActive.load(std::memory_order_relaxed);
@@ -117,22 +109,14 @@ namespace dxvk {
 
     const VkExtent3D workgroups = util::computeBlockCount(ext, VkExtent3D { 16, 16, 1 });
 
-    ctx->bindResourceView(DOF_COLOR_INPUT, m_dofScratch.view, nullptr);
+    ctx->bindResourceView(DOF_COLOR_INPUT, finalRes.view, nullptr);
     ctx->bindResourceSampler(DOF_COLOR_INPUT, linearSampler);
     ctx->bindResourceView(DOF_VIEWZ_INPUT, viewZRes.view, nullptr);
     ctx->bindResourceSampler(DOF_VIEWZ_INPUT, linearSampler);
-    ctx->bindResourceView(DOF_COLOR_OUTPUT, finalRes.view, nullptr);
+    ctx->bindResourceView(DOF_COLOR_OUTPUT, rtOutput.m_postFxIntermediateTexture.view(Resources::AccessType::Write), nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, DepthOfFieldShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-  }
-
-  void DxvkDepthOfField::createTargetResource(Rc<DxvkContext>& ctx, const VkExtent3D& targetExtent) {
-    m_dofScratch = Resources::createImageResource(
-      ctx, "dof scratch", targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT);
-  }
-
-  void DxvkDepthOfField::releaseTargetResource() {
-    m_dofScratch.reset();
+    rtOutput.presentPostFxIntermediate();
   }
 
   bool DxvkDepthOfField::isEnabled() const {

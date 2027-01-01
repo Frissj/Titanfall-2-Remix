@@ -1910,6 +1910,61 @@ void resolveVertexUnordered<
 
     const Surface surface = surfaces[perfSurfaceFetchIndex];
 
+#if !defined(RAY_TRACING_PRIMARY_RAY) && defined(UNORDERED_RESOLVE_WBOIT)
+    // The game's particle cards, start to finish. The path below gives the same result, but carries the state of every
+    // material type through the loop, and cards are most of what a bounce ray meets here.
+    if (ENABLE_PARTICLES && isTriangle && surface.isParticle && rayInteraction.materialType == surfaceMaterialTypeOpaque && surfaceIsPlainSheet(surface))
+    {
+      const OpaqueSurfaceMaterial cardMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex]);
+      if (isFireCard(cardMaterial))
+      {
+        const SurfaceInteraction cardHit = plainSheetInteractionCreate(surface, rayInteraction, ray);
+        if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, cb.camera, cardHit.position) || isSurfaceClipped(surface, cardHit))
+        {
+          continue;
+        }
+
+        OpaqueSurfaceMaterialInteraction card;
+        card.flags = 0;
+        fireCardInteractionCreate(cardMaterial, cardHit, rayInteraction.viewDirection, card);
+
+        float cardAttenuation = 1.0f;
+        vec3 cardRadiance = vec3(0.0f);
+        evaluateOpaqueApproximations(
+          resolveMode | resolveModeForceOpacityLightingApprox,
+          surface, cardHit, card, portalSpace,
+          vec3(1.0f), cardAttenuation, cardRadiance);
+
+        const float softBlendFactor = saturate((ray.tMax - rayHitInfo.hitDistance) / (ray.tMax * uint16BitsToF32(cb.particleSoftnessFactor)));
+        cardAttenuation = mix(1.0f, cardAttenuation, softBlendFactor);
+        cardRadiance = mix(vec3(0.0f), cardRadiance, softBlendFactor);
+
+        if (any(cardRadiance) > 0)
+        {
+          surfaceIndex = rayInteraction.surfaceIndex;
+        }
+
+        const float3 src = cardRadiance * float3(radianceAttenuation) *
+          calcVolumetricAttenuation(cb.volumeArgs, none, false, rayHitInfo.hitDistance, ray.origin, ray.direction);
+        const float alphaVal = saturate(1.f - cardAttenuation);
+        if (alphaVal > 0.0f)
+        {
+          const float w = oitDepthWeight(rayHitInfo.hitDistance, ray.tMax);
+          alphaColorSum  += src * w;
+          alphaWeightSum += alphaVal * w;
+        }
+        else
+        {
+          emissiveRadiance += src;
+        }
+        alphaTransProd *= (1.f - alphaVal);
+
+        numInteractions += 1;
+        continue;
+      }
+    }
+#endif
+
     RayInteraction perfFetchInteraction = rayInteraction;
 
 #if REMIX_ENABLE_PERF_LADDERS

@@ -2100,7 +2100,9 @@ namespace dxvk {
   // m_compositeOutput holds this frame's resolved radiance; NRC consumes the value at the
   // start of the next frame (1-frame lag, harmless).
   void RtxContext::updateNrcDynamicRadiance(const Resources::RaytracingOutput& rtOutput) {
-    if (!NeuralRadianceCache::NrcOptions::dynamicMaxExpectedRadiance())
+    // Reads the whole picture back to the CPU, so only for the cache that uses the result.
+    if (RtxOptions::integrateIndirectMode() != IntegrateIndirectMode::NeuralRadianceCache
+     || !NeuralRadianceCache::NrcOptions::dynamicMaxExpectedRadiance())
       return;
 
     constexpr uint32_t kPeriod = 8u;  // measure every Nth frame
@@ -8045,7 +8047,7 @@ namespace dxvk {
     captureTonemapProbe(rtOutput);
   }
 
-  void RtxContext::dispatchDepthOfField(const Resources::RaytracingOutput& rtOutput) {
+  void RtxContext::dispatchDepthOfField(Resources::RaytracingOutput& rtOutput) {
     ScopedCpuProfileZone();
     DxvkDepthOfField& dof = m_common->metaDepthOfField();
     if (!dof.isActive()) {

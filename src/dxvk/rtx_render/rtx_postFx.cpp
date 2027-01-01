@@ -636,7 +636,7 @@ namespace dxvk {
   void DxvkPostFx::dispatchHeatHaze(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
-    const Resources::RaytracingOutput& rtOutput)
+    Resources::RaytracingOutput& rtOutput)
   {
     // In the game's order: the fog is part of its surfaces (composite.comp.slang), the particles
     // go over those, and the haze bends it all.
@@ -680,14 +680,7 @@ namespace dxvk {
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxHeatHazeShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
 
-    ctx->copyImage(
-      inOutColorTexture.image,
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      inputSize);
+    rtOutput.presentPostFxIntermediate();
   }
 
   void DxvkPostFx::dispatchMotionBlur(
@@ -696,7 +689,7 @@ namespace dxvk {
     Rc<DxvkSampler> linearSampler,
     const uvec2& mainCameraResolution,
     const uint32_t frameIdx,
-    const Resources::RaytracingOutput& rtOutput,
+    Resources::RaytracingOutput& rtOutput,
     const bool cameraCutDetected)
   {
     if (!enable()) {
@@ -744,15 +737,7 @@ namespace dxvk {
       rtOutput,
       inOutColorTexture, postFxIntermediateTexture);
 
-    // Copy the blurred result back into the final output so downstream passes can read it.
-    ctx->copyImage(
-      inOutColorTexture.image,
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      inputSize);
+    rtOutput.presentPostFxIntermediate();
   }
 
   void DxvkPostFx::dispatchLensEffects(
@@ -760,7 +745,7 @@ namespace dxvk {
     Rc<DxvkSampler> linearSampler,
     const uvec2& mainCameraResolution,
     const uint32_t frameIdx,
-    const Resources::RaytracingOutput& rtOutput)
+    Resources::RaytracingOutput& rtOutput)
   {
     if (!enable()) {
       return;
@@ -795,17 +780,7 @@ namespace dxvk {
     dispatchPostLensEffects(ctx, linearSampler, postFxArgs, workgroups,
                             inOutColorTexture, postFxIntermediateTexture);
 
-    // The lens-effect shader uses a Sampler2D input and an RWTexture2D output. To keep the
-    // input/output decoupled (and avoid sampling-while-writing hazards) we write into the
-    // intermediate texture and copy it back into the final output.
-    ctx->copyImage(
-      inOutColorTexture.image,
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      rtOutput.m_postFxIntermediateTexture.image(Resources::AccessType::Read),
-      { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      { 0, 0, 0 },
-      inputSize);
+    rtOutput.presentPostFxIntermediate();
   }
 
   namespace {

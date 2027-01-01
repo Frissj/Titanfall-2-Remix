@@ -226,7 +226,7 @@ namespace dxvk {
     RtTextureArgSource textureAlphaArg1Source = RtTextureArgSource::None;
     RtTextureArgSource textureAlphaArg2Source = RtTextureArgSource::None;
     DxvkRtTextureOperation textureAlphaOperation = DxvkRtTextureOperation::Disable;
-    uint8_t pad8[7] = {};
+    uint8_t pad8[6] = {};
 
     XXH64_hash_t materialHash = kEmptyHash;
     XXH64_hash_t texCoordHash = kEmptyHash;
@@ -242,7 +242,7 @@ namespace dxvk {
 
   // Static validation to detect any changes that require OmmHashData alignment re-check
   static_assert(sizeof(OpacityMicromapHashSourceData) == 128);
-  static_assert(sizeof(RtSurface::AlphaState) == 10);
+  static_assert(sizeof(RtSurface::AlphaState) == 11);
 
   class OmmRequest {
   public:

@@ -2280,6 +2280,10 @@ namespace dxvk {
       // Note: Emissive blend flag must match which blend types are expected to use emissive override in the shader to appear emissive.
       out.emissiveBlend = isBlendTypeEmissive(blendType);
       out.additiveBlend = isBlendTypeAdditive(blendType) && !attenuatesDestination;
+      if (blendType == BlendType::kAlpha && !drawMaterialData.hasScreenSpaceEmissive && drawMaterialData.screenSpaceEmissiveMaskTexture.isValid()) {
+        const UvDistortion* const sheet = UvDistortion::find(uint32_t(drawMaterialData.screenSpaceEmissiveUv1RotScaleX.x));
+        out.isStillUnlitSheet = sheet != nullptr && sheet->intensity2[1] == -2048.0f && sheet->uv1T[0] == 0.0f && sheet->uv1T[1] == 0.0f;
+      }
 
       // Handle Particle/Decal Flags
       // Note: Particles/Decals currently require blending be enabled, be it through the game's original draw call (if legacy alpha state is used),
@@ -2565,7 +2569,8 @@ namespace dxvk {
     // render material (materialHash) gated by texgenMode and a category flag.
     kd.dissolveAndMisc   = (static_cast<uint32_t>(alphaBlendDissolve) & 0xFFu)
                          | (alphaState.additiveBlend                    ? 1u << 8 : 0u)
-                         | (drawCall.isRaytracedRenderTargetScreenSpace ? 1u << 9 : 0u);
+                         | (drawCall.isRaytracedRenderTargetScreenSpace ? 1u << 9 : 0u)
+                         | (alphaState.isStillUnlitSheet                ? 1u << 10 : 0u);
 
     return XXH3_64bits(&kd, sizeof(kd));
   }

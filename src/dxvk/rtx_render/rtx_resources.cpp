@@ -386,6 +386,19 @@ namespace dxvk {
 #endif
   }
 
+  void Resources::AliasedResource::swapImage(AliasedResource& other) {
+    std::swap(m_sharedResource, other.m_sharedResource);
+    std::swap(m_view, other.m_view);
+    registerAccess(AccessType::Write);
+    other.registerAccess(AccessType::Write);
+  }
+
+  void Resources::RaytracingOutput::presentPostFxIntermediate() {
+    m_finalOutput.swapImage(m_postFxIntermediateTexture);
+    // It must keep sharing the scratch image, or DLSS-NR would write its input over the picture.
+    m_neuralRenderingInput = AliasedResource(m_postFxIntermediateTexture, "DLSS-NR input");
+  }
+
   bool Resources::AliasedResource::sharesTheSameView(const Resources::AliasedResource& other) const {
     return m_view.ptr() == other.m_view.ptr();
   }
@@ -1869,8 +1882,8 @@ namespace dxvk {
     m_raytracingOutput.m_finalOutput = AliasedResource(ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "final output", allowCompatibleFormatAliasing, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     m_raytracingOutput.m_finalOutputExtent = m_targetExtent;
 
-    // Post Effect intermediate textures
-    m_raytracingOutput.m_postFxIntermediateTexture = AliasedResource(ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "postfx intermediate texture");
+    // Swaps places with the final output (presentPostFxIntermediate), so it is created the same.
+    m_raytracingOutput.m_postFxIntermediateTexture = AliasedResource(ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "postfx intermediate texture", allowCompatibleFormatAliasing, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     m_raytracingOutput.m_neuralRenderingInput = AliasedResource(
       m_raytracingOutput.m_postFxIntermediateTexture, ctx, m_targetExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-NR input");
 

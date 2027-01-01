@@ -269,6 +269,9 @@ namespace dxvk {
     const Resources::Resource& getCurrentVolumeAccumulatedRadianceAge() const { return m_volumeAccumulatedRadianceAge[m_swapTextures]; }
     const Resources::Resource& getPreviousVolumeAccumulatedRadianceAge() const { return m_volumeAccumulatedRadianceAge[!m_swapTextures]; }
 
+    // The fog's light from the camera to the far side of every froxel of the main volume (volume_fog_total.comp.slang)
+    const Resources::Resource& getVolumeFogTotal() const { return m_volumeFogTotal; }
+
     void showPresetMenu();
     void showImguiUserSettings();
     void showImguiSettings();
@@ -290,6 +293,7 @@ namespace dxvk {
     Resources::Resource m_volumeAccumulatedRadianceY[2];
     Resources::Resource m_volumeAccumulatedRadianceCoCg[2];
     Resources::Resource m_volumeAccumulatedRadianceAge[2];
+    Resources::Resource m_volumeFogTotal;
     bool m_swapTextures = false;
     bool m_rebuildFroxels = false;
 

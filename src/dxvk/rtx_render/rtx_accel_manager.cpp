@@ -296,6 +296,7 @@ namespace dxvk {
     key.usesUnorderedApproximations = bucket.usesUnorderedApproximations;
     key.isSubsurface = bucket.hasSssInstances;
     key.isChanging = bucket.isChanging;
+    key.rigidGroup = bucket.rigidGroup;
     return static_cast<uint64_t>(BlasBucketKeyHash {}(key));
   }
 
@@ -471,7 +472,7 @@ namespace dxvk {
     const size_t firstGeometry = geometries.size();
     geometries.insert(geometries.end(), blasEntry->buildGeometries.begin(), blasEntry->buildGeometries.end());
     for (size_t i = firstGeometry; i < geometries.size(); ++i) {
-      geometries[i].geometry.triangles.transformData.deviceAddress = transformDeviceAddress;
+      geometries[i].geometry.triangles.transformData.deviceAddress = rigidGroup == 0 ? transformDeviceAddress : 0;
     }
     ranges.insert(ranges.end(), blasEntry->buildRanges.begin(), blasEntry->buildRanges.end());
 
@@ -857,6 +858,40 @@ namespace dxvk {
     return instance.testCategoryFlags(InstanceCategories::Particle) ||
            instance.surface.objectToWorld != instance.surface.prevObjectToWorld ||
            m_blasRouting.currentFrame - blasEntry.frameLastUpdated < changingFrames;
+  }
+
+  // The parts of a ship are separate meshes with one transform. Merged with everything else, their motion refits
+  // hundreds of thousands of triangles every frame. Each in a BLAS of its own, they overlap, and rays visit them all.
+  void AccelManager::groupRigidMovers() {
+    struct Group {
+      uint64_t id = UINT64_MAX;  // the oldest member, since the transform changes every frame
+      uint64_t triangles = 0;
+    };
+    std::unordered_map<XXH64_hash_t, Group> groups;
+    const auto keyOf = [](const MergePersistMember& member) {
+      const VkTransformMatrixKHR& transform = member.inst->getVkInstance().transform;
+      return XXH3_64bits(&transform, sizeof(transform));
+    };
+    for (const MergePersistMember& member : m_persistScratch) {
+      if (member.movesRigidly) {
+        Group& group = groups[keyOf(member)];
+        group.id = std::min(group.id, member.inst->getCacheIdentity() + 1);
+        group.triangles += member.blas->modifiedGeometryData.calculatePrimitiveCount();
+      }
+    }
+    if (groups.empty()) {
+      return;
+    }
+    for (MergePersistMember& member : m_persistScratch) {
+      if (member.movesRigidly) {
+        const Group& group = groups[keyOf(member)];
+        if (group.triangles >= m_blasRouting.minPrimsInDynamicBlas) {
+          member.rigidGroup = group.id;
+          // Its placement is new every frame, so it must not be in the buckets that are kept between frames.
+          member.changing = true;
+        }
+      }
+    }
   }
 
   bool AccelManager::requestsOwnBlas(const RtInstance& instance, const BlasEntry& blasEntry) const {
@@ -1593,7 +1628,17 @@ namespace dxvk {
           mpFp = fpMix(mpFp, blasPrims);
           const bool mpChanging = isMergedGeometryChanging(*instance, *blasEntry);
           mpFp = fpMix(mpFp, mpChanging ? 1u : 0u);
-          m_persistScratch.push_back(MergePersistMember { instance, blasEntry, mpFp, mpChanging });
+          // A mesh whose shape is settled and that moved a moment ago. The wait keeps a mesh that pauses from changing BLASes.
+          constexpr uint32_t kSettleFrames = 60;
+          if (instance->surface.objectToWorld != instance->surface.prevObjectToWorld) {
+            blasEntry->frameLastMoved = currentFrame;
+          }
+          const bool movesRigidly = blasEntry->frameLastMoved != kInvalidFrameIndex &&
+                                    currentFrame - blasEntry->frameLastMoved < kSettleFrames &&
+                                    currentFrame - blasEntry->frameLastUpdated >= kSettleFrames &&
+                                    blasEntry->input.getSkinningState().numBones == 0 &&
+                                    !instance->isObjectToWorldMirrored() && !mrgWillSplitBb;
+          m_persistScratch.push_back(MergePersistMember { instance, blasEntry, mpFp, mpChanging, movesRigidly });
         }
       }
     }
@@ -1632,6 +1677,7 @@ namespace dxvk {
     // order. See the note where the stable partition used to be. cacheIdentity
     // is unique per allocation, so the order is total and the sort need not be
     // stable.
+    groupRigidMovers();
     std::sort(m_persistScratch.begin(), m_persistScratch.end(),
       [](const MergePersistMember& a, const MergePersistMember& b) {
         return a.changing != b.changing ? b.changing : a.inst->getCacheIdentity() < b.inst->getCacheIdentity();
@@ -1747,7 +1793,7 @@ namespace dxvk {
         // Try to merge the instance into one of the blasBuckets
         bool merged = false;
         for (auto& bucket : blasBuckets) {
-          if (bucket->isChanging == m.changing && bucket->tryAddInstance(m.inst, transformDeviceAddress)) {
+          if (bucket->isChanging == m.changing && bucket->rigidGroup == m.rigidGroup && bucket->tryAddInstance(m.inst, transformDeviceAddress)) {
             merged = true;
             break;
           }
@@ -1756,6 +1802,10 @@ namespace dxvk {
         if (!merged) {
           auto newBucket = std::make_unique<BlasBucket>();
           newBucket->isChanging = m.changing;
+          if (m.rigidGroup != 0) {
+            newBucket->rigidGroup = m.rigidGroup;
+            newBucket->placement = m.inst->getVkInstance().transform;
+          }
           merged = newBucket->tryAddInstance(m.inst, transformDeviceAddress);
           assert(merged);
           blasBuckets.push_back(std::move(newBucket));
@@ -1778,11 +1828,15 @@ namespace dxvk {
           const VkDeviceAddress vAddr = vBase + (vOrd++) * sizeof(VkTransformMatrixKHR);
           bool vMerged = false;
           for (auto& vB : vBuckets) {
-            if (vB->isChanging == m.changing && vB->tryAddInstance(m.inst, vAddr)) { vMerged = true; break; }
+            if (vB->isChanging == m.changing && vB->rigidGroup == m.rigidGroup && vB->tryAddInstance(m.inst, vAddr)) { vMerged = true; break; }
           }
           if (!vMerged) {
             auto vNew = std::make_unique<BlasBucket>();
             vNew->isChanging = m.changing;
+            if (m.rigidGroup != 0) {
+              vNew->rigidGroup = m.rigidGroup;
+              vNew->placement = m.inst->getVkInstance().transform;
+            }
             vNew->tryAddInstance(m.inst, vAddr);
             vBuckets.push_back(std::move(vNew));
           }
@@ -2361,7 +2415,9 @@ namespace dxvk {
       VkAccelerationStructureBuildGeometryInfoKHR buildInfo {};
       buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
       buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-      buildInfo.flags = accelerationStructureBuildQualityFlags();
+      buildInfo.flags = bucket->rigidGroup == 0
+        ? accelerationStructureBuildQualityFlags()
+        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | additionalAccelerationStructureFlags();
       buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
       buildInfo.geometryCount = bucket->geometries.size();
       buildInfo.pGeometries = bucket->geometries.data();
@@ -2530,7 +2586,7 @@ namespace dxvk {
             ", new=", newTopologyHash, ", geometries=", bucket->geometries.size(), "); forcing BUILD."));
         }
       }
-      if (!bucket->hasOmmInstances && updateLayoutCompatible && !selectedBlas->hasOmmAttachments &&
+      if (bucket->rigidGroup == 0 && !bucket->hasOmmInstances && updateLayoutCompatible && !selectedBlas->hasOmmAttachments &&
           selectedBlas->topologyHash == newTopologyHash) {
         buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
       }
@@ -2564,7 +2620,9 @@ namespace dxvk {
           hashData.vertexHash = geoHashes[HashComponents::VertexPosition];
           hashData.indexHash = geoHashes[HashComponents::Indices];
           hashData.boneHash = blasEntry->modifiedGeometryData.lastBoneHash;
-          hashData.transform = inst->getVkInstance().transform;
+          if (bucket->rigidGroup == 0) {
+            hashData.transform = inst->getVkInstance().transform;
+          }
           hashData.primitiveCount = bucket->primitiveCounts[gi];
         }
 
@@ -2581,12 +2639,27 @@ namespace dxvk {
         }
       }
 
-      const bool canSkipBuild = (buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) &&
-                                 (selectedBlas->contentHash == newContentHash) &&
-                                 (newContentHash != kEmptyHash);
       const bool sameContent = sameTopology && newContentHash != kEmptyHash &&
                                selectedBlas->contentHash == newContentHash &&
                                selectedBlas->primitiveCounts == bucket->primitiveCounts;
+      // A BLAS with micromaps or of a rigid group is never updated, but one that already holds these triangles with these micromaps can be kept.
+      const auto holdsTheseMicromaps = [&]() {
+        const VkAccelerationStructureBuildGeometryInfoKHR& held = selectedBlas->buildInfo;
+        if (bucket->hasOmmInstances != selectedBlas->hasOmmAttachments || held.flags != buildInfo.flags ||
+            held.pGeometries == nullptr || held.geometryCount != buildInfo.geometryCount ||
+            selectedBlas->getBoundOmms() != bucket->boundOmmBuffers) {
+          return false;
+        }
+        for (uint32_t i = 0; i < buildInfo.geometryCount; ++i) {
+          if (held.pGeometries[i].flags != buildInfo.pGeometries[i].flags) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const bool canSkipBuild = buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        ? selectedBlas->contentHash == newContentHash && newContentHash != kEmptyHash
+        : sameContent && holdsTheseMicromaps();
       selectedBlas->contentHash = newContentHash;
       if (canSkipBuild) {
         ++m_mergedBlasStats.skip;
@@ -2651,12 +2724,6 @@ namespace dxvk {
         trackBoundOmms(ctx, *selectedBlas);
       }
 
-      static float identityTransform[3][4] = {
-        { 1.f, 0.f, 0.f, 0.f },
-        { 0.f, 1.f, 0.f, 0.f },
-        { 0.f, 0.f, 1.f, 0.f }
-      };
-
       // Append an instance of this merged BLAS to the merged instance list
       VkAccelerationStructureInstanceKHR instance {};
       instance.accelerationStructureReference = selectedBlas->accelerationStructureReference;
@@ -2666,7 +2733,7 @@ namespace dxvk {
       instance.instanceCustomIndex =
         (bucket->customIndexFlags & ~uint32_t(CUSTOM_INDEX_SURFACE_MASK)) |
         (bucket->reorderedSurfacesOffset & uint32_t(CUSTOM_INDEX_SURFACE_MASK));
-      memcpy(static_cast<void*>(&instance.transform.matrix[0][0]), &identityTransform[0][0], sizeof(VkTransformMatrixKHR));
+      instance.transform = bucket->placement;
 
       if (bucket->usesUnorderedApproximations && RtxOptions::enableSeparateUnorderedApproximations()) {
         m_mergedInstances[Tlas::Unordered].push_back(instance);

@@ -49,6 +49,8 @@
 groupshared uint2 s_candidateList[CANDIDATE_LENGTH][BATCH_SIZE];
 groupshared float s_candidateLight[CANDIDATE_LENGTH][BATCH_SIZE];
 groupshared int s_candidateCount[BATCH_SIZE];
+// The surface, the primitive in it, and how far off a neighbour may be to be merged with, for every sorted candidate.
+groupshared int3 s_candidateTriangle[CANDIDATE_LENGTH][BATCH_SIZE];
 // Per-batch flag set by lane 0 in updateTriangleSample when the cell's
 // reshuffle-age counter has reached reshuffleMaxAge consecutive empty frames.
 // Forces the sample-refresh body to run so stale NEESample entries from
@@ -105,34 +107,42 @@ int convertLightIndex(int lightIndex)
   return lightMapping[lightIndex + (currentToPrevious ? 0 : cb.lightCount)];
 }
 
-// Sort tasks in descending order based on y component
-void sortTask(uint batchIndex)
+// Sort tasks in descending order based on y component. All threads of a batch call this: each finds the places of its own
+// tasks by counting what goes before them. Ends with a barrier.
+void sortTask(uint2 localIndex)
 {
-  int listCount = min(CANDIDATE_LENGTH, s_candidateCount[batchIndex]);
-  int totalCount = 0;
-  for (int i = 0; i < listCount; ++i)
+  const uint batchIndex = localIndex.y;
+  const int listCount = min(CANDIDATE_LENGTH, s_candidateCount[batchIndex]);
+  uint2 tasks[CANDIDATE_LENGTH / CANDIDATE_GROUP_SIZE];
+  int places[CANDIDATE_LENGTH / CANDIDATE_GROUP_SIZE];
+  for (int k = 0; k < CANDIDATE_LENGTH / CANDIDATE_GROUP_SIZE; ++k)
   {
-    bool sorted = true;
-    for (int j = i+1; j < listCount; ++j)
+    const int i = localIndex.x + k * CANDIDATE_GROUP_SIZE;
+    places[k] = -1;
+    if (i < listCount)
     {
-      if (sorted && s_candidateList[j-1][batchIndex].y < s_candidateList[j][batchIndex].y)
+      tasks[k] = s_candidateList[i][batchIndex];
+      int place = 0;
+      for (int j = 0; j < listCount; ++j)
       {
-        sorted = false;
+        const uint other = s_candidateList[j][batchIndex].y;
+        place += (other > tasks[k].y || (other == tasks[k].y && j < i)) ? 1 : 0;
       }
-
-      if (s_candidateList[i][batchIndex].y < s_candidateList[j][batchIndex].y)
-      {
-        uint2 tempCandidate = s_candidateList[i][batchIndex];
-        s_candidateList[i][batchIndex] = s_candidateList[j][batchIndex];
-        s_candidateList[j][batchIndex] = tempCandidate;
-      }
-    }
-
-    if (s_candidateList[i][batchIndex].y == 0 || sorted)
-    {
-      break;
+      places[k] = place;
     }
   }
+
+  GroupMemoryBarrierWithGroupSync();
+
+  for (int k = 0; k < CANDIDATE_LENGTH / CANDIDATE_GROUP_SIZE; ++k)
+  {
+    if (places[k] >= 0)
+    {
+      s_candidateList[places[k]][batchIndex] = tasks[k];
+    }
+  }
+
+  GroupMemoryBarrierWithGroupSync();
 }
 
 // Clear task list in shared memory
@@ -321,11 +331,28 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
   GroupMemoryBarrierWithGroupSync();
 
   // sort task based on primitive id
-  if (localIndex.x == 0 && cb.neeCacheArgs.triangleExplorationProbability > 0)
+  if (cb.neeCacheArgs.triangleExplorationProbability > 0)
   {
     // Sort candidates based on their triangle IDs, which is in the y component.
-    sortTask(localIndex.y);
+    sortTask(localIndex);
+  }
 
+  // Look the triangles up on all threads: it is a search through every surface, and the merge below is one thread's work.
+  for (int i = localIndex.x; i < min(s_candidateCount[localIndex.y], CANDIDATE_LENGTH) && cb.neeCacheArgs.triangleExplorationProbability > 0; i += CANDIDATE_GROUP_SIZE)
+  {
+    const uint prefixSumID = s_candidateList[i][localIndex.y].y >> NEE_RANGE_BITS;
+    int surfaceID, primitiveID;
+    NEECacheUtils.convertPrefixSumIDToID(prefixSumID, PrimitiveIDPrefixSum, surfaceID, primitiveID);
+    const int primitiveCount = NEECacheUtils.getSurfacePrimitiveCount(surfaceID, PrimitiveIDPrefixSum);
+    const int gab = min(cb.neeCacheArgs.triangleExplorationMaxRange, cb.neeCacheArgs.triangleExplorationRangeRatio * primitiveCount) *
+      cb.neeCacheArgs.triangleExplorationAcceptRangeRatio + 1;
+    s_candidateTriangle[i][localIndex.y] = int3(surfaceID, primitiveID, gab);
+  }
+
+  GroupMemoryBarrierWithGroupSync();
+
+  if (localIndex.x == 0 && cb.neeCacheArgs.triangleExplorationProbability > 0)
+  {
     int count = s_candidateCount[localIndex.y];
     count = min(count, CANDIDATE_LENGTH);
 
@@ -352,11 +379,9 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
       uint newPrefixSumID = (data.y >> NEE_RANGE_BITS);
       uint newValue = data.x;
 
-      int newSurfaceID, newPrimitiveID;
-      NEECacheUtils.convertPrefixSumIDToID(newPrefixSumID, PrimitiveIDPrefixSum, newSurfaceID, newPrimitiveID);
-      int primitiveCount = NEECacheUtils.getSurfacePrimitiveCount(newSurfaceID, PrimitiveIDPrefixSum);
-      int gab = min(cb.neeCacheArgs.triangleExplorationMaxRange, cb.neeCacheArgs.triangleExplorationRangeRatio * primitiveCount) * 
-        cb.neeCacheArgs.triangleExplorationAcceptRangeRatio + 1;
+      const int newSurfaceID = s_candidateTriangle[i][localIndex.y].x;
+      const int newPrimitiveID = s_candidateTriangle[i][localIndex.y].y;
+      const int gab = s_candidateTriangle[i][localIndex.y].z;
       if (newSurfaceID == oldSurfaceID && oldPrimitiveID < newPrimitiveID + newRange + gab && oldPrimitiveID + oldRange - newPrimitiveID < NEE_RANGE_MAX &&
         oldValue + newValue < maxMergeValue)
       {
@@ -387,9 +412,9 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
   GroupMemoryBarrierWithGroupSync();
 
   // sort tasks
+  sortTask(localIndex);
   if (localIndex.x == 0)
   {
-    sortTask(localIndex.y);
     s_candidateCount[localIndex.y] = cb.neeCacheArgs.enable != 0 ? min(s_candidateCount[localIndex.y], NEECell.getMaxCandidateCount()) : 0;
   }
   GroupMemoryBarrierWithGroupSync();
@@ -547,9 +572,9 @@ void updateLightTask(NEECell cell, uint2 localIndex)
   GroupMemoryBarrierWithGroupSync();
 
   // sort tasks
+  sortTask(localIndex);
   if (localIndex.x == 0)
   {
-    sortTask(localIndex.y);
     s_candidateCount[localIndex.y] = cb.neeCacheArgs.enable != 0 ? min(s_candidateCount[localIndex.y], NEECell.getMaxCandidateCount()) : 0;
   }
   GroupMemoryBarrierWithGroupSync();

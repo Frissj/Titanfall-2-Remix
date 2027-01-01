@@ -73,6 +73,7 @@
 #define COMPOSITE_PRIMARY_FOREGROUND_RADIANCE_INPUT                 35
 #define COMPOSITE_PRIMARY_FOREGROUND_ATTENUATION_INPUT              36
 #define COMPOSITE_SURFACE_MATERIAL_DATA_INPUT                       37
+#define COMPOSITE_VOLUME_FOG_TOTAL_INPUT                            38
 
 // NV-DXVK [AerialPerspective]: 3D LUT bound here as Sampler3D so the
 // composite pass can apply distance-based haze to the FINAL radiance

@@ -68,6 +68,11 @@ class AccelManager : public CommonDeviceObject {
     bool hasSssInstances = false;
     bool isChanging = false;  // see MergedBlasOptions::separateChangingFrames
 
+    // Not 0 for meshes that move as one, such as the parts of a ship (see groupRigidMovers).
+    // Their BLAS is in object space and its TLAS instance places it, so it is built once.
+    uint64_t rigidGroup = 0;
+    VkTransformMatrixKHR placement {{{ 1.f, 0.f, 0.f, 0.f }, { 0.f, 1.f, 0.f, 0.f }, { 0.f, 0.f, 1.f, 0.f }}};
+
     // OMM buffers bound into this bucket's geometries (see tryBindOpacityMicromap).
     // createBlasBuffersAndInstances moves them onto the assigned BLAS when it builds or updates that BLAS,
     // so they stay alive for as long as the BLAS is, independent of the OMM manager's cache lifetime.
@@ -98,6 +103,7 @@ class AccelManager : public CommonDeviceObject {
   // Key for O(1) bucket lookup in the merged-BLAS path.
   // Two instances can share a merged BLAS bucket iff they have identical keys.
   struct BlasBucketKey {
+    uint64_t rigidGroup = 0;
     uint32_t instanceShaderBindingTableRecordOffset = 0;
     uint32_t customIndexFlags = 0;
     VkGeometryInstanceFlagsKHR instanceFlags = 0;
@@ -107,7 +113,8 @@ class AccelManager : public CommonDeviceObject {
     bool isChanging = false;
 
     bool operator==(const BlasBucketKey& other) const {
-      return instanceMask == other.instanceMask &&
+      return rigidGroup == other.rigidGroup &&
+             instanceMask == other.instanceMask &&
              instanceShaderBindingTableRecordOffset == other.instanceShaderBindingTableRecordOffset &&
              customIndexFlags == other.customIndexFlags &&
              instanceFlags == other.instanceFlags &&
@@ -120,6 +127,7 @@ class AccelManager : public CommonDeviceObject {
   struct BlasBucketKeyHash {
     size_t operator()(const BlasBucketKey& k) const {
       return static_cast<size_t>(hashStructByMemory<BlasBucketKey,
+          &BlasBucketKey::rigidGroup,
           &BlasBucketKey::instanceShaderBindingTableRecordOffset,
           &BlasBucketKey::customIndexFlags,
           &BlasBucketKey::instanceFlags,
@@ -531,7 +539,11 @@ private:
     BlasEntry* blas = nullptr;
     uint64_t fp = 0;
     bool changing = false;  // isMergedGeometryChanging; part of fp
+    bool movesRigidly = false;  // a candidate for groupRigidMovers
+    uint64_t rigidGroup = 0;
   };
+  // Gives the members that share one moving transform a group, when together they are worth a BLAS of their own.
+  void groupRigidMovers();
   std::vector<std::unique_ptr<BlasBucket>> m_persistBuckets;
   std::vector<MergePersistMember> m_persistMembers;
   std::vector<MergePersistMember> m_persistScratch;

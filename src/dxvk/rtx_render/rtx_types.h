@@ -1923,6 +1923,8 @@ struct BlasEntry {
   // The last scene pass that gave this geometry a BLAS of its own.
   uint32_t ownBlasPass = 0;
   uint32_t ownBlasGroup = 0;   // and which one was the first, in AccelManager::m_uniqueDynamicBlas
+  // The last frame in which a merged instance of this geometry moved.
+  uint32_t frameLastMoved = kInvalidFrameIndex;
 
   std::vector<VkAccelerationStructureGeometryKHR> buildGeometries;
   std::vector<VkAccelerationStructureBuildRangeInfoKHR> buildRanges;

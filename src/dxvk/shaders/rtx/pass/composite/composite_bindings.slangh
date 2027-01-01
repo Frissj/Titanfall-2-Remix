@@ -93,6 +93,8 @@ layout(binding = COMPOSITE_VOLUME_FILTERED_RADIANCE_Y_INPUT)
 Sampler3D<float4> VolumeFilteredRadianceY;
 layout(binding = COMPOSITE_VOLUME_FILTERED_RADIANCE_CO_CG_INPUT)
 Sampler3D<float2> VolumeFilteredRadianceCoCg;
+layout(binding = COMPOSITE_VOLUME_FOG_TOTAL_INPUT)
+Sampler3D<float4> VolumeFogTotal;
 
 layout(rgba32ui, binding = COMPOSITE_ALPHA_GBUFFER_INPUT)
 Texture2D<uint4> AlphaBlendGBuffer;

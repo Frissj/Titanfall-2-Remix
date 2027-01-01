@@ -442,6 +442,70 @@ vec3 integrateVolumetricTransmittance(
   return accumulatedTransmittance;
 }
 
+// The fog between the camera and hitDistance: its light, and how much of what is behind it comes through.
+void integrateFog(
+  inout RNG randomState,
+  const uint2 pixelCoordinate,
+  const bool primaryMiss,
+  const float hitDistance,
+  const vec3 viewDir,
+  out vec3 fogRadiance,
+  out vec3 transmittance)
+{
+  const VolumeArgs volumeArgs = cb.volumeArgs;
+  const vec3 startPosition = cameraGetWorldPosition(cb.camera);
+
+  // volume_fog_total has added up fog of one density in one volume. The rest is marched.
+  if (!volumeArgs.enable || volumeArgs.numActiveFroxelVolumes != 1 || volumeArgs.enableNoiseFieldDensity || volumeArgs.enableAtmosphere)
+  {
+    vec2 volumeUV = cameraPixelCoordinateToScreenUV(cb.camera, pixelCoordinate);
+    volumeUV.x /= volumeArgs.numFroxelVolumes;
+    fogRadiance = vec3(0.0f);
+    transmittance = vec3(1.0f);
+    integrateVolumetricNEE(
+      randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
+      volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, primaryMiss, startPosition, hitDistance, viewDir,
+      fogRadiance, transmittance);
+    return;
+  }
+
+  // The same end of the way, and the same wider filter for froxels that are new, as in integrateVolumetricNEE.
+  const float fogDistance = clamp(
+    primaryMiss ? volumeArgs.froxelMaxDistance
+                : hitDistance - (volumeArgs.froxelMaxDistance / volumeArgs.froxelDepthSlices) * volumeArgs.depthOffset,
+    0.0f, volumeArgs.froxelMaxDistance);
+  const VolumeDefinitionCamera camera = volumeArgs.cameras[froxelVolumeMain];
+  const vec3 end = worldToTranslatedWorld(camera, startPosition + viewDir * fogDistance);
+  const vec3 uvw = translatedWorldPositionToFroxelUVW(
+    camera.translatedWorldToView, camera.translatedWorldToProjectionJittered, packedFlagGet(camera.flags, rightHandedFlag),
+    volumeArgs.froxelDepthSlices, volumeArgs.froxelDepthSliceDistributionExponent, volumeArgs.froxelMaxDistance, camera.nearPlane,
+    end);
+  const vec3 ageUvw = virtualFroxelUVWToPhysicalFroxelUVW(
+    uvw, froxelVolumeMain, volumeArgs.minFilteredRadianceU, volumeArgs.maxFilteredRadianceU, volumeArgs.inverseNumFroxelVolumes);
+  const float filterKernel = lerp(1.5f, 15.0f, saturate(1.0f - VolumeFilteredRadianceAge.SampleLevel(ageUvw, 0)));
+
+  fogRadiance = vec3(0.0f);
+  const uint kFogSamples = 4;
+  for (uint i = 0; i < kFogSamples; ++i)
+  {
+    vec3 sampleUvw = calculateJitteredFroxelUvw(volumeArgs, uvw, filterKernel);
+    // A texel holds the total at the far side of its froxel, and nothing has been added up at the near side of the first.
+    sampleUvw.z = uvw.z - 0.5f / float(volumeArgs.froxelDepthSlices);
+    fogRadiance += VolumeFogTotal.SampleLevel(sampleUvw, 0).rgb;
+  }
+  fogRadiance *= saturate(uvw.z * float(volumeArgs.froxelDepthSlices)) / float(kFogSamples);
+
+  transmittance = evalBeerLambertAttenuation(volumeArgs.attenuationCoefficient, fogDistance);
+  if (primaryMiss)
+  {
+    transmittance *= calcVolumetricAttenuation(volumeArgs, camera, true, 0.0f, end, viewDir);
+  }
+  else if (hitDistance > volumeArgs.froxelMaxDistance)
+  {
+    transmittance *= calcVolumetricAttenuation(volumeArgs, camera, false, hitDistance - volumeArgs.froxelMaxDistance, end, viewDir);
+  }
+}
+
 // sky picks the 3D skybox camera's fog.
 vec4 calculateEngineFog(vec3 ray, bool sky)
 {
@@ -494,11 +558,8 @@ void applyVolumetricLighting(
     : !bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
   if (pixelIsActive || fullRateVolumetrics)
   {
-    vec2 volumeUV = cameraPixelCoordinateToScreenUV(cb.camera, pixelCoordinate);
-    volumeUV.x /= cb.volumeArgs.numFroxelVolumes;
-    integrateVolumetricNEE(
-      randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
-      cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, primaryMiss, cameraGetWorldPosition(cb.camera), viewDistance, primaryRayDirections.worldDirection,
+    integrateFog(
+      randomState, pixelCoordinate, primaryMiss, viewDistance, primaryRayDirections.worldDirection,
       volumetricPreintegratedRadiance, volumeAttenuation);
     controlMaskVolumeAttenuation = volumeAttenuation;
   }
@@ -594,16 +655,10 @@ void applyVolumetricLighting(
 
       if (cb.volumeArgs.enable)
       {
-        float alphaBlendSurfaceLinearViewZ = surface.hitT * primaryRayDirections.viewDirection.z;
-
-        vec2 volumeUV = cameraPixelCoordinateToScreenUV(cb.camera, pixelCoordinate);
-        volumeUV.x /= cb.volumeArgs.numFroxelVolumes;
-        
-        vec3 alphaVolumetricPreintegratedRadiance = vec3(0.0f, 0.0f, 0.0f);
-        vec3 alphaVolumetricAttenuation = vec3(1.0f, 1.0f, 1.0f);
-        integrateVolumetricNEE(
-          randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
-          cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, false, cameraGetWorldPosition(cb.camera), surface.hitT, primaryRayDirections.worldDirection,
+        vec3 alphaVolumetricPreintegratedRadiance;
+        vec3 alphaVolumetricAttenuation;
+        integrateFog(
+          randomState, pixelCoordinate, false, surface.hitT, primaryRayDirections.worldDirection,
           alphaVolumetricPreintegratedRadiance, alphaVolumetricAttenuation);
 
         alphaBlendOutput *= alphaVolumetricAttenuation * (1 - backgroundAlpha);

@@ -693,13 +693,16 @@ struct RtSurface {
     bool isDecal = false;
     // Premultiplied alpha translates to an emissive blend type too, but attenuates its destination.
     bool additiveBlend = false;
+    // One of the game's unlit sheets (captureUnlitSheet in d3d11_rtx.cpp) whose texture stands still. It shows nothing at all,
+    // light included, wherever its texture's alpha is 0, so an opacity micromap may cut those parts out.
+    bool isStillUnlitSheet = false;
   } alphaState;
 
   // Original draw call state
   DxvkBlendMode blendModeState;
 
   // Static validation to detect any changes that require an alignment re-check
-  static_assert(sizeof(AlphaState) == 10);
+  static_assert(sizeof(AlphaState) == 11);
 
   Matrix4 objectToWorld;
   Matrix4 prevObjectToWorld;

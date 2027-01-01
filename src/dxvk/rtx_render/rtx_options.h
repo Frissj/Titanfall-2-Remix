@@ -688,9 +688,9 @@ namespace dxvk {
     // visibly disappears while set; 0 disables.
     // NV-DXVK [perf]: acceleration-structure build quality. See
     // accelerationStructureBuildQualityFlags() in rtx_accel_manager.cpp for why
-    // these exist and what the measurements behind them were. Both default to
-    // the pre-existing behaviour; switching either at runtime forces a rebuild.
-    RTX_OPTION("rtx", bool, asPreferFastTrace, false,
+    // these exist and what the measurements behind them were. Fast trace won 0.2-0.5 ms of primary
+    // rays for 0.05 ms of building (2027-01-01). Switching either at runtime forces a rebuild.
+    RTX_OPTION("rtx", bool, asPreferFastTrace, true,
                "Build acceleration structures with PREFER_FAST_TRACE instead of "
                "PREFER_FAST_BUILD. Slower to build, substantially faster to trace. "
                "Correct trade for a path tracer, which builds once and casts "

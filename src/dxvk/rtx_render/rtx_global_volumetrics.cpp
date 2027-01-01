@@ -27,6 +27,7 @@
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/pass/volumetrics/volume_integrate_binding_indices.h"
 
+#include <rtx_shaders/volume_fog_total.h>
 #include <rtx_shaders/volume_integrate_rayquery.h>
 #include <rtx_shaders/volume_restir_initial.h>
 #include <rtx_shaders/volume_restir_visibility.h>
@@ -134,6 +135,21 @@ namespace dxvk {
     };
 
     PREWARM_SHADER_PIPELINE(VolumeIntegrateShader);
+
+    class VolumeFogTotalShader : public ManagedShader {
+      SHADER_SOURCE(VolumeFogTotalShader, VK_SHADER_STAGE_COMPUTE_BIT, volume_fog_total)
+
+      BEGIN_PARAMETER()
+        COMMON_RAYTRACING_BINDINGS
+
+        TEXTURE3D(VOLUME_INTEGRATE_BINDING_PREV_ACCUMULATED_RADIANCE_INPUT_Y)
+        TEXTURE3D(VOLUME_INTEGRATE_BINDING_PREV_ACCUMULATED_RADIANCE_INPUT_CO_CG)
+
+        RW_TEXTURE3D(VOLUME_INTEGRATE_BINDING_ACCUMULATED_RADIANCE_OUTPUT_Y)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(VolumeFogTotalShader);
 
     RemixGui::ComboWithKey<EnvironmentLightSamplingDistribution> environmentLightSamplingDistributionCombo {
       "Environment Light Sampling Distribution",
@@ -824,6 +840,20 @@ namespace dxvk {
       ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
     }
 
+    // Add up the fog along every froxel column. Composite marches the froxels itself when this cannot be used (integrateFog).
+    const VolumeArgs& volumeArgs = rtOutput.m_raytraceArgs.volumeArgs;
+    if (numActiveFroxelVolumes == 1 && !volumeArgs.enableNoiseFieldDensity && !volumeArgs.enableAtmosphere) {
+      ScopedGpuProfileZone(ctx, "Volume Fog Total");
+      const VkExtent3D workgroups = util::computeBlockCount(m_froxelVolumeExtent, VkExtent3D { 8, 8, m_froxelVolumeExtent.depth });
+
+      ctx->bindResourceView(VOLUME_INTEGRATE_BINDING_PREV_ACCUMULATED_RADIANCE_INPUT_Y, getCurrentVolumeAccumulatedRadianceY().view, nullptr);
+      ctx->bindResourceView(VOLUME_INTEGRATE_BINDING_PREV_ACCUMULATED_RADIANCE_INPUT_CO_CG, getCurrentVolumeAccumulatedRadianceCoCg().view, nullptr);
+      ctx->bindResourceView(VOLUME_INTEGRATE_BINDING_ACCUMULATED_RADIANCE_OUTPUT_Y, m_volumeFogTotal.view, nullptr);
+
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, VolumeFogTotalShader::getShader());
+      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+    }
+
     // Todo: Implement TraceRay path if needed some day, currently not though.
     /*
     switch (getRenderPassVolumeIntegrateRaytraceMode()) {
@@ -887,6 +917,7 @@ namespace dxvk {
 
     VkExtent3D froxelGridFullDimensions = m_froxelVolumeExtent;
     // Note: preintegrated radiance is only computed for one (main) volume, not all of them
+    m_volumeFogTotal = Resources::createImageResource(ctx, "volume fog total", m_froxelVolumeExtent, VK_FORMAT_R16G16B16A16_SFLOAT, 1, VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D);
 
     froxelGridFullDimensions.width *= m_numFroxelVolumes;
 
@@ -911,6 +942,7 @@ namespace dxvk {
   }
 
   void RtxGlobalVolumetrics::releaseDownscaledResource() {
+    m_volumeFogTotal.reset();
     for (uint32_t i = 0; i < 2; i++) {
       m_volumeAccumulatedRadianceY[i].reset();
       m_volumeAccumulatedRadianceCoCg[i].reset();

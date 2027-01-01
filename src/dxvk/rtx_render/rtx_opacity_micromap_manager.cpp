@@ -300,8 +300,9 @@ namespace dxvk {
     const auto& blend = instance.surface.blendModeState;
     const bool isPlainAlphaBlend = alphaState.blendType == BlendType::kAlpha && !alphaState.emissiveBlend &&
                                    !alphaState.isParticle && !alphaState.isDecal &&
-                                   blend.colorSrcFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
-                                   blend.colorDstFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                                   (alphaState.isStillUnlitSheet ||   // premultiplied, but its light is multiplied by its alpha too
+                                    (blend.colorSrcFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+                                     blend.colorDstFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA));
     if (instance.getTexcoordHash() != kEmptyHash || instance.getBlas() == nullptr ||
         alphaState.isFullyOpaque || !(alphaState.isBlendingDisabled || isPlainAlphaBlend)) {
       return instance.getTexcoordHash();
@@ -2187,6 +2188,13 @@ namespace dxvk {
       desc.costPerTexelTapPerMicroTriangleBudget = OpacityMicromapOptions::Building::costPerTexelTapPerMicroTriangleBudget();
 
       // Overrides
+      if (instance.surface.alphaState.isStillUnlitSheet) {
+        // Only the parts where nothing is drawn at all. A sheet spans the whole sky with a few triangles, so each micro triangle
+        // covers far more texels than elsewhere, and past the limit it would count as unknown.
+        desc.applyVertexAndTextureOperations = false;
+        desc.resolveTransparencyThreshold = 0.0f;
+        desc.conservativeEstimationMaxTexelTapsPerMicroTriangle = 4096;
+      }
       if (instance.surface.alphaState.isDecal)
         desc.resolveTransparencyThreshold = std::max(desc.resolveTransparencyThreshold, OpacityMicromapOptions::Building::decalsMinResolveTransparencyThreshold());
 

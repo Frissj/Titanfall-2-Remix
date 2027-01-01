@@ -190,6 +190,9 @@ namespace dxvk
 
       bool sharesTheSameView(const AliasedResource& other) const;
 
+      // Exchanges the images of two handles, in place of copying one over the other.
+      void swapImage(AliasedResource& other);
+
       uint32_t getWriteFrameIdx() const {
         return m_writeFrameIdx;
       }
@@ -518,6 +521,9 @@ namespace dxvk
       AliasedResource m_finalOutput;
 
       AliasedResource m_postFxIntermediateTexture;
+
+      // Makes the picture a pass just wrote to m_postFxIntermediateTexture the final output.
+      void presentPostFxIntermediate();
 
       // NV-DXVK [Coverage]: per-pass surface-coverage histogram. Holds
       // 15 * COVERAGE_SURFACE_SLOTS uints (regions 0..4 = pixel-attribution

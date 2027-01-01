@@ -48,20 +48,14 @@ namespace dxvk {
     void dispatch(
       Rc<RtxContext> ctx,
       Rc<DxvkSampler> linearSampler,
-      const Resources::RaytracingOutput& rtOutput);
+      Resources::RaytracingOutput& rtOutput);
 
     void showImguiSettings();
 
   private:
-    virtual void createTargetResource(Rc<DxvkContext>& ctx, const VkExtent3D& targetExtent) override;
-    virtual void releaseTargetResource() override;
     virtual bool isEnabled() const override;
 
     Rc<vk::DeviceFn> m_vkd;
-
-    // Stable read copy of the final output: the gather samples this while writing
-    // back into the final output, avoiding a read/write hazard on one image.
-    Resources::Resource m_dofScratch;
 
     RTX_OPTION("rtx.dof", bool, enable, true,
                "Depth of field recomputed from Remix's path-traced depth, blended like the host game's DoF. Only blurs when the game's DoF is active (e.g. cinematics) unless rtx.dof.alwaysOn is set.");

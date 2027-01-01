@@ -50,7 +50,7 @@ namespace dxvk {
     void dispatchHeatHaze(
       Rc<RtxContext> ctx,
       Rc<DxvkSampler> linearSampler,
-      const Resources::RaytracingOutput& rtOutput);
+      Resources::RaytracingOutput& rtOutput);
 
     // Motion blur phase. Runs before tonemapping while the image is still in linear HDR space.
     // Reads m_finalOutput, writes back to m_finalOutput (via intermediate texture).
@@ -60,7 +60,7 @@ namespace dxvk {
       Rc<DxvkSampler> linearSampler,
       const uvec2& mainCameraResolution,
       const uint32_t frameIdx,
-      const Resources::RaytracingOutput& rtOutput,
+      Resources::RaytracingOutput& rtOutput,
       const bool cameraCutDetected);
 
     // Lens effects phase (chromatic aberration + vignette). Runs after tonemapping
@@ -71,7 +71,7 @@ namespace dxvk {
       Rc<DxvkSampler> linearSampler,
       const uvec2& mainCameraResolution,
       const uint32_t frameIdx,
-      const Resources::RaytracingOutput& rtOutput);
+      Resources::RaytracingOutput& rtOutput);
 
     void dispatchHighlighting(
       Rc<RtxContext> ctx,
