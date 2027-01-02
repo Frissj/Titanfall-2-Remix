@@ -237,32 +237,6 @@ namespace dxvk {
       "40 53 41 54 41 57 48 83 EC 60 45 33 FF 83 B9 ?? ?? ?? ?? 0C 0F 29 74 24 40 48 8B D9 75",
       nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
 
-    // [ShieldFx] TEMPORARY, log only: the way from the weapon script to an effect. Each pattern starts at the
-    // entry and pins whole instructions for the bytes that the detour moves.
-    inline const SymbolDesc kShieldChargeBegin {   // 0x5A2380, runs the script's OnWeaponChargeBegin
-      "client.Shield.ChargeBegin", "client.dll",
-      "40 53 48 83 EC 70 48 83 B9 ?? ?? ?? ?? 00 48 8B D9 75 ?? B0 01 48 83 C4 70 5B C3",
-      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
-    inline const SymbolDesc kShieldChargeEnd {     // 0x5A2740, runs OnWeaponChargeEnd
-      "client.Shield.ChargeEnd", "client.dll",
-      "40 53 48 83 EC 60 48 83 B9 ?? ?? ?? ?? 00 48 8B D9 74 ?? 8B 0D ?? ?? ?? ?? 83 F9 FF 74 ?? 48 8B 15 ?? ?? ?? ??"
-      " 45 33 C0 E8 ?? ?? ?? ?? 8B C8 FF 15 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 33 D2 C6 44 24 ?? ??"
-      " 48 89 54 24 ?? 44 8D 4A ?? 48 89 54 24 ?? 48 8B 93 ?? ?? ?? ?? 4C 8D 44 24 ?? C7 44 24 ?? ?? ?? ?? ??"
-      " 48 89 44 24 ?? E8 ?? ?? ?? ?? 48 83 C4 60 5B C3 CC CC CC 48 89 5C 24",
-      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
-    inline const SymbolDesc kShieldPlay {          // 0x589B10, the script's PlayWeaponEffect
-      "client.Shield.Play", "client.dll",
-      "48 89 5C 24 08 4C 89 4C 24 20 4C 89 44 24 18 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC F0 08 00 00",
-      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
-    inline const SymbolDesc kShieldPlayAt {        // 0x58A3A0, the same once the attachment points are known
-      "client.Shield.PlayAt", "client.dll",
-      "44 89 4C 24 20 55 56 57 41 54 41 56 48 8D 6C 24 ?? 48 81 EC",
-      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
-    inline const SymbolDesc kShieldMake {          // 0x127A50, makes the effect
-      "client.Shield.Make", "client.dll",
-      "48 8B C4 48 89 58 20 55 57 41 57 48 8B EC 48 83 EC 70 45 33 FF",
-      nullptr, SymbolKind::Function, 0, 0, 0, 0, 0 };
-
     // Where SetWeaponModel asks "in prediction, and is this the first time?" (0xD3428).
     inline const SymbolDesc kPredictionAsk {
       "client.Prediction.Ask", "client.dll",

@@ -4399,101 +4399,14 @@ namespace dxvk {
   };
   static ViewModelFx g_viewModelFx;
 
-  // [ShieldFx]: TEMPORARY. While the shield key is watched: every effect made on the first-person model, and
-  // every attachment point asked of it, with the caller in client.dll and whether the game was predicting.
-  static std::atomic<int64_t> g_shieldWatchUntil { 0 };   // steady clock, ms
-  static int (*g_shieldLookup)(void* self, const char* name) = nullptr;
-  static uint8_t (*g_shieldAttachment)(void* self, int index, void* out) = nullptr;
-  static void (*g_shieldFxMade)(void* self, const char* name, void* effect) = nullptr;
-
-  static bool shieldWatched() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < g_shieldWatchUntil.load(std::memory_order_relaxed);
-  }
-
-  static std::string shieldCallers() {
-    void* frames[14] = {};
-    const USHORT n = RtlCaptureStackBackTrace(2, 14, frames, nullptr);
-    const uintptr_t client = reinterpret_cast<uintptr_t>(GetModuleHandleA("client.dll"));
-    std::string text = str::format(" predicting=", uint32_t(g_viewModelFx.predicting(*g_viewModelFx.prediction)),
-      " first=", uint32_t(g_viewModelFx.firstTime(*g_viewModelFx.prediction)), " from", std::hex);
-    for (USHORT i = 0; i < n; ++i) {
-      const uintptr_t at = reinterpret_cast<uintptr_t>(frames[i]) - client;
-      if (at < 0x4000000) text += str::format(" ", std::hex, at, std::dec);
-    }
-    return text;
-  }
-
-  static int shieldLookup(void* self, const char* name) {
-    const int index = g_shieldLookup(self, name);
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] asked point '", name != nullptr ? name : "", "' = ", index, shieldCallers()));
-    return index;
-  }
-
-  static uint8_t shieldAttachment(void* self, int index, void* out) {
-    const uint8_t ok = g_shieldAttachment(self, index, out);
-    if ((ok & 1) == 0 && shieldWatched()) Logger::info(str::format("[ShieldFx] NO position for point ", index, shieldCallers()));
-    return ok;
-  }
-
-  static void shieldFxMade(void* self, const char* name, void* effect) {
-    g_shieldFxMade(self, name, effect);
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] made ", name != nullptr ? name : "?", shieldCallers()));
-  }
-
-  using ShieldCharge_t = int64_t (*)(uint8_t* weapon);
-  using ShieldPlay_t = int64_t (*)(uint8_t* weapon, const char* view, const char* world, const char* point, int64_t flag, int64_t extra);
-  using ShieldPlayAt_t = int64_t (*)(uint8_t* weapon, const char* view, const char* world, int64_t viewPoint, int64_t worldPoint, int64_t extra);
-  using ShieldMake_t = int64_t (*)(const uint8_t* effect, uint64_t slot);
-  static ShieldCharge_t g_shieldBegin = nullptr, g_shieldEnd = nullptr;
-  static ShieldPlay_t g_shieldPlay = nullptr;
-  static ShieldPlayAt_t g_shieldPlayAt = nullptr;
-  static ShieldMake_t g_shieldMake = nullptr;
-
-  static std::string shieldModelState() {
-    uint32_t weapon = ~0u; int effects = -1;
-    const uintptr_t net = reinterpret_cast<uintptr_t>(g_viewModelFx.switchedNet);
-    SIZE_T got = 0;
-    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(net + g_viewModelFx.weapon), &weapon, 4, &got);
-    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(net + g_viewModelFx.effects + 0x28), &effects, 4, &got);
-    return str::format(" model weapon=", std::hex, weapon, std::dec, " effects=", effects);
-  }
-  static uint32_t shieldHandle(const uint8_t* entity) { return entity != nullptr ? *reinterpret_cast<const uint32_t*>(entity + 8) : ~0u; }
-  static const char* shieldText(const char* s) { return s != nullptr ? s : "-"; }
-
-  static int64_t shieldBegin(uint8_t* weapon) {
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script start of ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
-    const int64_t r = g_shieldBegin(weapon);
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script start done, returned ", int32_t(r & 0xFF), shieldModelState()));
-    return r;
-  }
-  static int64_t shieldEnd(uint8_t* weapon) {
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] script END of ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
-    return g_shieldEnd(weapon);
-  }
-  static int64_t shieldPlay(uint8_t* weapon, const char* view, const char* world, const char* point, int64_t flag, int64_t extra) {
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] play view='", shieldText(view), "' world='", shieldText(world), "' at '", shieldText(point),
-      "' on ", std::hex, shieldHandle(weapon), std::dec, shieldModelState(), shieldCallers()));
-    return g_shieldPlay(weapon, view, world, point, flag, extra);
-  }
-  static int64_t shieldPlayAt(uint8_t* weapon, const char* view, const char* world, int64_t viewPoint, int64_t worldPoint, int64_t extra) {
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] play at points view=", int32_t(viewPoint), " world=", int32_t(worldPoint)));
-    return g_shieldPlayAt(weapon, view, world, viewPoint, worldPoint, extra);
-  }
-  static int64_t shieldMake(const uint8_t* effect, uint64_t slot) {
-    const int64_t r = g_shieldMake(effect, slot);
-    if (shieldWatched()) Logger::info(str::format("[ShieldFx] make effect ", *reinterpret_cast<const int32_t*>(effect + 108), " on ", std::hex,
-      *reinterpret_cast<const uint32_t*>(effect + 52), std::dec, r != 0 ? " ok" : " REFUSED", shieldModelState()));
-    return r;
-  }
-
   // Entry detour: the first `bytes` bytes move to a page of their own, followed by a jump back.
   template<typename T>
-  static void shieldDetourInto(T& original, const EngineSymbols::SymbolDesc& symbol, size_t bytes, T hook) {
+  static void detourInto(T& original, const EngineSymbols::SymbolDesc& symbol, size_t bytes, T hook) {
     uint8_t* fn = reinterpret_cast<uint8_t*>(EngineSymbols::resolve(symbol));
     uint8_t* moved = fn == nullptr ? nullptr : static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
     DWORD old = 0;
     if (moved == nullptr || !VirtualProtect(fn, bytes, PAGE_EXECUTE_READWRITE, &old)) {
-      Logger::warn(str::format("[ShieldFx] no hook for ", symbol.name));
+      Logger::warn(str::format("[Detour] no hook for ", symbol.name));
       return;
     }
     const auto jump = [](uint8_t* at, const void* to) {
@@ -4512,37 +4425,8 @@ namespace dxvk {
     FlushInstructionCache(GetCurrentProcess(), fn, bytes);
   }
 
-  static void shieldFxWatchInstall(uint8_t* entity) {
-    static bool s_detours = false;   // apart from s_done: the model hooks below went in with an earlier live patch
-    if (!std::exchange(s_detours, true)) {
-      shieldDetourInto(g_shieldBegin, dxvk::tf2sym::kShieldChargeBegin, 14, &shieldBegin);
-      shieldDetourInto(g_shieldEnd, dxvk::tf2sym::kShieldChargeEnd, 14, &shieldEnd);
-      shieldDetourInto(g_shieldPlay, dxvk::tf2sym::kShieldPlay, 15, &shieldPlay);
-      shieldDetourInto(g_shieldPlayAt, dxvk::tf2sym::kShieldPlayAt, 17, &shieldPlayAt);
-      shieldDetourInto(g_shieldMake, dxvk::tf2sym::kShieldMake, 14, &shieldMake);
-      Logger::info("[ShieldFx] script watching");
-    }
-    static bool s_done = false;
-    if (std::exchange(s_done, true)) return;
-    void** main = *reinterpret_cast<void***>(entity);              // ??_7C_BaseViewModel@@6B@
-    void** renderable = *reinterpret_cast<void***>(entity + 16);   // ..._0
-    g_shieldFxMade = reinterpret_cast<decltype(g_shieldFxMade)>(main[107]);
-    g_shieldLookup = reinterpret_cast<decltype(g_shieldLookup)>(renderable[22]);
-    g_shieldAttachment = reinterpret_cast<decltype(g_shieldAttachment)>(renderable[23]);
-    const std::pair<void**, void*> slots[] = { { &main[107], reinterpret_cast<void*>(&shieldFxMade) },
-      { &renderable[22], reinterpret_cast<void*>(&shieldLookup) }, { &renderable[23], reinterpret_cast<void*>(&shieldAttachment) } };
-    for (const auto& s : slots) {
-      DWORD old = 0;
-      if (!VirtualProtect(s.first, sizeof(void*), PAGE_READWRITE, &old)) return;
-      InterlockedExchangePointer(s.first, s.second);
-      VirtualProtect(s.first, sizeof(void*), old, &old);
-    }
-    Logger::info("[ShieldFx] watching");
-  }
-
   static void viewModelNewModel(uint8_t* entity) {
     ViewModelFx& fx = g_viewModelFx;
-    shieldFxWatchInstall(entity);
     fx.newModel(entity);
     // A repeat of a predicted switch may already have the new weapon's effects on the model.
     if (!fx.predicting(*fx.prediction) || !fx.firstTime(*fx.prediction)) return;
@@ -4704,7 +4588,7 @@ namespace dxvk {
     c.prediction = reinterpret_cast<void**>(prediction);
     std::memcpy(&c.state, reinterpret_cast<const void*>(start + sym::kChargeStartState), 4);
     std::memcpy(&c.ran, reinterpret_cast<const void*>(start + sym::kChargeStartRan), 4);
-    shieldDetourInto(c.postFrame, sym::kWeaponPostFrame, 20, &weaponPostFrame);
+    detourInto(c.postFrame, sym::kWeaponPostFrame, 20, &weaponPostFrame);
     if (c.postFrame != nullptr) Logger::info("[ChargeStart] installed");
   }
 
