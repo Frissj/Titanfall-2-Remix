@@ -94,12 +94,9 @@ namespace dxvk {
     m_gpuCrashRecorder.clear();
     m_blasPool.clear();
     m_mergedBucketBlas.clear();
-    // NV-DXVK [Perf.MergeP]: the persistent buckets hold RtInstance*/device
-    // addresses from the torn-down scene -- never let a post-clear frame
-    // sequence-match against them.
-    m_persistBuckets.clear();
-    m_persistMembers.clear();
-    m_persistValid = false;
+    // These point at instances of the scene that is going away.
+    m_buckets.clear();
+    m_spareBuckets.clear();
 
     // Releases the BLASes of the cleared scene that compaction and the fast path hold.
     // Command lists still track the ones that submitted work uses.
@@ -868,11 +865,11 @@ namespace dxvk {
       uint64_t triangles = 0;
     };
     std::unordered_map<XXH64_hash_t, Group> groups;
-    const auto keyOf = [](const MergePersistMember& member) {
+    const auto keyOf = [](const MergeMember& member) {
       const VkTransformMatrixKHR& transform = member.inst->getVkInstance().transform;
       return XXH3_64bits(&transform, sizeof(transform));
     };
-    for (const MergePersistMember& member : m_persistScratch) {
+    for (const MergeMember& member : m_mergeMembers) {
       if (member.movesRigidly) {
         Group& group = groups[keyOf(member)];
         group.id = std::min(group.id, member.inst->getCacheIdentity() + 1);
@@ -882,7 +879,7 @@ namespace dxvk {
     if (groups.empty()) {
       return;
     }
-    for (MergePersistMember& member : m_persistScratch) {
+    for (MergeMember& member : m_mergeMembers) {
       if (member.movesRigidly) {
         const Group& group = groups[keyOf(member)];
         if (group.triangles >= m_blasRouting.minPrimsInDynamicBlas) {
@@ -1173,7 +1170,7 @@ namespace dxvk {
     int64_t mrg_setup = 0, mrg_loop = 0,
             mrg_dynBlas = 0, mrg_tail = 0, mrg_buildBlases = 0;
     // I4 split of the old loop= bucket: loopInst is the per-instance routing
-    // walk plus the once-per-BLAS fill; loop= is now the persistent-bucket pass.
+    // walk plus the once-per-BLAS fill; loop= fills the merged buckets.
     int64_t mrg_loopInst = 0;
     // [Perf.Merge] mechanism counters for the unique-dynamic-BLAS loop: how many
     // are full-rebuilt this frame (build => createPooledBlas GPU alloc) vs refit
@@ -1198,9 +1195,7 @@ namespace dxvk {
     // fork's instance layer mutates instances on paths upstream does not have
     // (fastInstanceUpdate, the sharded Phase2b apply, resident/held instances,
     // fanout splits). A missed bump there would reuse a stale BLAS/TLAS. The
-    // equivalent saving comes from [Perf.MergeP] persistent buckets below, which
-    // validate by content fingerprint instead of by a change counter, plus the
-    // per-BLAS content-hash build skip in createBlasBuffersAndInstances.
+    // build itself is skipped by the per-BLAS content hash in createBlasBuffersAndInstances.
     m_sceneUnchangedThisFrame = false;
     m_ommBindPending = false;
     m_lastProcessedGeneration = m_device->getCurrentFrameId();
@@ -1328,11 +1323,13 @@ namespace dxvk {
     const int64_t mrg_suOmm = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - tSuOmm).count();
 
-    // NV-DXVK [Perf.MergeP]: the buckets are now the PERSISTENT member --
-    // on reuse frames they carry over untouched; on rebuild frames they are
-    // cleared and repopulated exactly like the old per-frame local.
-    std::vector<std::unique_ptr<BlasBucket>>& blasBuckets = m_persistBuckets;
-    m_persistScratch.clear();
+    std::vector<std::unique_ptr<BlasBucket>>& blasBuckets = m_buckets;
+    for (std::unique_ptr<BlasBucket>& bucket : blasBuckets) {
+      bucket->clear();
+      m_spareBuckets.push_back(std::move(bucket));
+    }
+    blasBuckets.clear();
+    m_mergeMembers.clear();
 
     // A BLAS of its own holds one build geometry, but an instance that binds opacity micromaps per billboard splits its geometry into one per billboard.
     // The instances share the build geometries of their BlasEntry, so all instances of such a geometry are merged, whatever their geometry flags.
@@ -1406,8 +1403,8 @@ namespace dxvk {
     // its persistent run in m_surfaceSlots, so iteration order no longer
     // decides any slot. The one place order still matters is INSIDE a merged
     // bucket (geometry index = slot offset), and that is fixed at the source:
-    // m_persistScratch is sorted by instance cacheIdentity before the buckets
-    // are compared or built, so bucket contents are independent of the
+    // m_mergeMembers is sorted by instance cacheIdentity before the buckets
+    // are built, so bucket contents are independent of the
     // instance table's GC reshuffles, and a newly created instance (highest
     // cacheIdentity) lands at the END of its bucket instead of shifting it.
     const std::vector<RtInstance*>& sortedInstances = instances;
@@ -1509,25 +1506,7 @@ namespace dxvk {
       BlasEntry* blasEntry = instance->getBlas();
       assert(blasEntry);
 
-      // NV-DXVK [Perf.MergeP]: fillGeometryInfoFromBlasEntry used to run HERE
-      // for every instance, before routing. It moved into the routing
-      // branches: dynamic instances fill immediately (the dynBlas loop needs
-      // buildGeometries this frame); merged instances fill in the deferred
-      // [Perf.MergeP] pass after this loop -- and not at all on reuse frames,
-      // where last frame's identical fill persists on the BlasEntry. The one
-      // routing input that read the fill's output (buildGeometries.size() in
-      // forceMergedBlas) is re-derived from the fill's own branch condition
-      // below (mrgGeomCount), so routing is decided from the same facts.
-
-      const uint32_t blasPrims = blasEntry->modifiedGeometryData.calculatePrimitiveCount();
-
-      // NV-DXVK [Perf.MergeP]: the geometry count fillGeometryInfoFromBlasEntry
-      // WOULD produce, derived from its own branch condition -- billboard-split
-      // OMM instances get one geometry per billboard, everything else one.
-      // Part of the persistent buckets' fingerprint below. (Routing reads the
-      // same fact as BlasEntry::splitLayoutPass, decided per geometry above.)
       const bool mrgWillSplitBb = usesSplitBillboardGeometry(*blasEntry, *instance, opacityMicromapManager);
-      const uint32_t mrgGeomCount = mrgWillSplitBb ? instance->getBillboardCount() : 1u;
 
       // A mesh that does not change gets a static BLAS, a single-geometry BLAS of its own.
       // decideStaticBlasRouting decides this per geometry, so that all its instances take the same route.
@@ -1536,7 +1515,7 @@ namespace dxvk {
       // The routes were found before splitLayoutPass was, the only thing in requestsOwnBlas that has changed since.
       const bool ownBlas = blasEntry->splitLayoutPass == m_scenePass ? requestsOwnBlas(*instance, *blasEntry) : route == Route::Own;
       if (staticBlas || ownBlas) {
-        // NV-DXVK [Perf.MergeP]: dynamic instances fill here (moved from the
+        // Dynamic instances fill here (moved from the
         // unconditional pre-routing site) -- the dynBlas loop below consumes
         // buildGeometries/buildRanges this frame. Same per-instance call the
         // old site made, so shared-BlasEntry linked instances refill exactly
@@ -1585,49 +1564,7 @@ namespace dxvk {
         // This also ensures the dynamic blas resource that's still being used by previous TLAS is properly tracked for the next frame
         retireDynamicBlas(ctx, *blasEntry);
 
-        // NV-DXVK [Perf.MergeP]: the per-frame merged work (geometry fill,
-        // transform-slot address write, bucket append, resource tracking)
-        // moved to the deferred pass right after this loop, where it is
-        // SKIPPED wholesale when the sequence captured here matches the one
-        // the persistent buckets were built from. The fingerprint hashes
-        // every input that shapes this instance's bucket entry; any change
-        // forces the full legacy re-derivation.
         {
-          auto fpMix = [](uint64_t h, uint64_t v) -> uint64_t {
-            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-            return h;
-          };
-          const auto& mpVk = instance->getVkInstance();
-          const auto& mpMg = blasEntry->modifiedGeometryData;
-          uint64_t mpFp = 0x243f6a8885a308d3ull;
-          // Bucket-compat fields (tryAddInstance's accept criteria).
-          mpFp = fpMix(mpFp, mpVk.mask);
-          mpFp = fpMix(mpFp, mpVk.flags);
-          mpFp = fpMix(mpFp, mpVk.instanceShaderBindingTableRecordOffset);
-          mpFp = fpMix(mpFp, mpVk.instanceCustomIndex & ~uint32_t(CUSTOM_INDEX_SURFACE_MASK));
-          mpFp = fpMix(mpFp, instance->usesUnorderedApproximations() ? 1u : 0u);
-          mpFp = fpMix(mpFp, instance->isSubsurface() ? 1u : 0u);
-          // fillGeometryInfoFromBlasEntry's inputs (geometry shape + addresses).
-          mpFp = fpMix(mpFp, (uint64_t) instance->getGeometryFlags());
-          mpFp = fpMix(mpFp, mrgWillSplitBb ? 1u : 0u);
-          mpFp = fpMix(mpFp, mrgGeomCount);
-          mpFp = fpMix(mpFp, instance->getBillboardCount());
-          const bool mpUsesIdx = mpMg.usesIndices();
-          mpFp = fpMix(mpFp, mpUsesIdx ? 1u : 0u);
-          if (mpUsesIdx) {
-            mpFp = fpMix(mpFp, (uint64_t) mpMg.indexBuffer.getDeviceAddress());
-            mpFp = fpMix(mpFp, (uint64_t) mpMg.indexBuffer.indexType());
-            mpFp = fpMix(mpFp, (uint64_t) mpMg.indexBuffer.stride());
-          }
-          mpFp = fpMix(mpFp, mpMg.indexCount);
-          mpFp = fpMix(mpFp, (uint64_t) mpMg.positionBuffer.getDeviceAddress()
-                             + mpMg.positionBuffer.offsetFromSlice());
-          mpFp = fpMix(mpFp, (uint64_t) mpMg.positionBuffer.stride());
-          mpFp = fpMix(mpFp, (uint64_t) mpMg.positionBuffer.vertexFormat());
-          mpFp = fpMix(mpFp, mpMg.vertexCount);
-          mpFp = fpMix(mpFp, blasPrims);
-          const bool mpChanging = isMergedGeometryChanging(*instance, *blasEntry);
-          mpFp = fpMix(mpFp, mpChanging ? 1u : 0u);
           // A mesh whose shape is settled and that moved a moment ago. The wait keeps a mesh that pauses from changing BLASes.
           constexpr uint32_t kSettleFrames = 60;
           if (instance->surface.objectToWorld != instance->surface.prevObjectToWorld) {
@@ -1638,7 +1575,7 @@ namespace dxvk {
                                     currentFrame - blasEntry->frameLastUpdated >= kSettleFrames &&
                                     blasEntry->input.getSkinningState().numBones == 0 &&
                                     !instance->isObjectToWorldMirrored() && !mrgWillSplitBb;
-          m_persistScratch.push_back(MergePersistMember { instance, blasEntry, mpFp, mpChanging, movesRigidly });
+          m_mergeMembers.push_back(MergeMember { instance, blasEntry, isMergedGeometryChanging(*instance, *blasEntry), movesRigidly });
         }
       }
     }
@@ -1648,7 +1585,7 @@ namespace dxvk {
     // the same BlasEntry once per instance (->dyn=1425 over uniqueBlas=49), and
     // only the last write reached the dynBlas loop. Run it once, with that same
     // last instance -- the vector is still in push order here; the
-    // cacheIdentity sort comes later -- and before the persistent-bucket pass,
+    // cacheIdentity sort comes later -- and before the merged buckets are filled,
     // so any merged fill of a shared entry still lands after this one, as it
     // did. (A geometry whose instances use several sets of geometry flags has a
     // group for each and is filled by each; the dynBlas loop sets the flags of
@@ -1678,209 +1615,49 @@ namespace dxvk {
     // is unique per allocation, so the order is total and the sort need not be
     // stable.
     groupRigidMovers();
-    std::sort(m_persistScratch.begin(), m_persistScratch.end(),
-      [](const MergePersistMember& a, const MergePersistMember& b) {
+    std::sort(m_mergeMembers.begin(), m_mergeMembers.end(),
+      [](const MergeMember& a, const MergeMember& b) {
         return a.changing != b.changing ? b.changing : a.inst->getCacheIdentity() < b.inst->getCacheIdentity();
       });
-    // What stands still comes first, so that its transforms and groups stay where they are whatever the rest does.
-    const size_t stillCount = std::partition_point(m_persistScratch.begin(), m_persistScratch.end(),
-      [](const MergePersistMember& m) { return !m.changing; }) - m_persistScratch.begin();
 
-    // ================================================================
-    // NV-DXVK [Perf.MergeP] 2026-08-08f: PERSISTENT-BUCKET MERGE.
-    // The merged population's bucket entries are a pure function of frozen
-    // per-instance state: the BLAS-input caches are written once and then
-    // held by kUpdateInstance, the vk-instance compat fields are stable,
-    // and the transform-slot device address depends only on the member's
-    // ordinal and the transform buffer -- both invariant while the sequence
-    // is invariant. Legacy behavior re-derived and re-appended all of it
-    // (~14k geometry structs into fresh buckets) every frame. Now:
-    //   REUSE  -- this frame's sequence of STILL members (inst ptr, blas ptr,
-    //             fp) is identical to the captured one AND the epoch (routing
-    //             options, OMM active, transform-buffer address) matches:
-    //             keep the buckets; per-frame work = push fresh transform
-    //             CONTENTS (the addresses baked into the persistent
-    //             geometry copies still point at the same slots) + resource
-    //             lifetime tracking + resetting the per-frame OMM binding
-    //             state (buildBlases re-binds pNext every frame and does
-    //             NOT clear a stale one -- a dangling pNext after OMM LRU
-    //             eviction is the crash this reset prevents). The members
-    //             that change are put into groups of their own every frame.
-    //   REBUILD -- anything differs: clear and repopulate exactly like the
-    //             legacy path, then capture the new sequence.
-    // [SurfaceIndexStability]: on reuse frames the bucket-concat below
-    // appends the SAME originalInstances arrays in the same order --
-    // byte-identical surface order by construction. Sampled verify
-    // (rtx.mergePersistentBucketsVerify) re-derives fresh buckets on every
-    // 64th reuse frame and bit-compares; a mismatch adopts the fresh
-    // result, disables persistence for the session, and logs VERIFY-FAIL.
-    // Kill switch: rtx.mergePersistentBuckets=False.
-    // ================================================================
-    {
-      auto epMix = [](uint64_t h, uint64_t v) -> uint64_t {
-        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        return h;
-      };
-      uint64_t mpEpoch = 0x452821e638d01377ull;
-      mpEpoch = epMix(mpEpoch, m_blasRouting.minPrimsInDynamicBlas);
-      mpEpoch = epMix(mpEpoch, m_blasRouting.maxPrimsInMergedBlas);
-      mpEpoch = epMix(mpEpoch, m_blasRouting.persistStaticBlas ? 1u : 0u);
-      mpEpoch = epMix(mpEpoch, m_blasRouting.minimizeBlasMerging ? 1u : 0u);
-      mpEpoch = epMix(mpEpoch, m_blasRouting.forceMergeAllMeshes ? 1u : 0u);
-      mpEpoch = epMix(mpEpoch, (opacityMicromapManager && opacityMicromapManager->isActive()) ? 1u : 0u);
-      mpEpoch = epMix(mpEpoch, (uint64_t) m_transformBuffer->getDeviceAddress());
+    const VkDeviceAddress transforms = m_transformBuffer->getDeviceAddress();
+    for (const MergeMember& m : m_mergeMembers) {
+      fillGeometryInfoFromBlasEntry(*m.blas, *m.inst, opacityMicromapManager);
 
-      const bool mpOn = RtxOptions::mergePersistentBuckets() && !m_persistQuarantined;
-      bool mpReuse = mpOn && m_persistValid;
-      if (mpReuse && mpEpoch != m_persistEpoch) {
-        mpReuse = false;
-        ++m_persistWhyEpoch;
-      }
-      if (mpReuse && stillCount != m_persistMembers.size()) {
-        mpReuse = false;
-        ++m_persistWhyCount;
-      }
-      if (mpReuse) {
-        for (size_t i = 0; i < stillCount; ++i) {
-          const MergePersistMember& a = m_persistScratch[i];
-          const MergePersistMember& b = m_persistMembers[i];
-          if (a.inst != b.inst || a.blas != b.blas || a.fp != b.fp) {
-            mpReuse = false;
-            ++m_persistWhySeq;
-            break;
-          }
+      // Calculate the device address for the current instance's transform and write the transform data
+      // TODO: only do this for non-identity transforms
+      const VkDeviceAddress transformDeviceAddress = transforms + instanceTransforms.size() * sizeof(VkTransformMatrixKHR);
+      instanceTransforms.push_back(m.inst->getVkInstance().transform);
+
+      // Try to merge the instance into one of the blasBuckets
+      bool merged = false;
+      for (auto& bucket : blasBuckets) {
+        if (bucket->isChanging == m.changing && bucket->rigidGroup == m.rigidGroup && bucket->tryAddInstance(m.inst, transformDeviceAddress)) {
+          merged = true;
+          break;
         }
       }
-
-      if (mpReuse) {
-        ++m_persistReuseN;
-        for (size_t i = 0; i < stillCount; ++i) {
-          instanceTransforms.push_back(m_persistScratch[i].inst->getVkInstance().transform);
-          trackBlasBuildResources(ctx, execBarriers, m_persistScratch[i].blas);
+      // The instance couldn't be merged into any bucket - make a new one
+      if (!merged) {
+        std::unique_ptr<BlasBucket> newBucket;
+        if (m_spareBuckets.empty()) {
+          newBucket = std::make_unique<BlasBucket>();
+        } else {
+          newBucket = std::move(m_spareBuckets.back());
+          m_spareBuckets.pop_back();
         }
-        blasBuckets.erase(std::remove_if(blasBuckets.begin(), blasBuckets.end(),
-          [](const std::unique_ptr<BlasBucket>& bucket) { return bucket->isChanging; }), blasBuckets.end());
-        // Per-frame OMM binding state back to fresh-built shape (see header
-        // comment: buildBlases writes pNext but never clears it).
-        for (auto& mpB : blasBuckets) {
-          mpB->hasOmmInstances = false;
-          mpB->boundOmmBuffers.clear();
-          for (auto& mpG : mpB->geometries) {
-            mpG.geometry.triangles.pNext = nullptr;
-          }
+        newBucket->isChanging = m.changing;
+        if (m.rigidGroup != 0) {
+          newBucket->rigidGroup = m.rigidGroup;
+          newBucket->placement = m.inst->getVkInstance().transform;
         }
-      } else {
-        ++m_persistRebuildN;
-        blasBuckets.clear();
-        blasBuckets.reserve(m_persistScratch.size());
-        m_persistMembers.assign(m_persistScratch.begin(), m_persistScratch.begin() + stillCount);
-        m_persistEpoch = mpEpoch;
-        m_persistValid = true;
-      }
-      m_persistStillN = uint32_t(stillCount);
-
-      const VkDeviceAddress mpBase = m_transformBuffer->getDeviceAddress();
-      for (size_t i = mpReuse ? stillCount : 0; i < m_persistScratch.size(); ++i) {
-        const MergePersistMember& m = m_persistScratch[i];
-        fillGeometryInfoFromBlasEntry(*m.blas, *m.inst, opacityMicromapManager);
-
-        // Calculate the device address for the current instance's transform and write the transform data
-        // TODO: only do this for non-identity transforms
-        const VkDeviceAddress transformDeviceAddress =
-          mpBase + instanceTransforms.size() * sizeof(VkTransformMatrixKHR);
-        instanceTransforms.push_back(m.inst->getVkInstance().transform);
-
-        // Try to merge the instance into one of the blasBuckets
-        bool merged = false;
-        for (auto& bucket : blasBuckets) {
-          if (bucket->isChanging == m.changing && bucket->rigidGroup == m.rigidGroup && bucket->tryAddInstance(m.inst, transformDeviceAddress)) {
-            merged = true;
-            break;
-          }
-        }
-        // The instance couldn't be merged into any bucket - make a new one
-        if (!merged) {
-          auto newBucket = std::make_unique<BlasBucket>();
-          newBucket->isChanging = m.changing;
-          if (m.rigidGroup != 0) {
-            newBucket->rigidGroup = m.rigidGroup;
-            newBucket->placement = m.inst->getVkInstance().transform;
-          }
-          merged = newBucket->tryAddInstance(m.inst, transformDeviceAddress);
-          assert(merged);
-          blasBuckets.push_back(std::move(newBucket));
-        }
-
-        // Track the lifetime and states of the source geometry buffers
-        trackBlasBuildResources(ctx, execBarriers, m.blas);
+        merged = newBucket->tryAddInstance(m.inst, transformDeviceAddress);
+        assert(merged);
+        blasBuckets.push_back(std::move(newBucket));
       }
 
-      // Sampled verify: every 64th reuse frame, derive fresh buckets the
-      // legacy way and bit-compare against the persistent state.
-      if (mpReuse && RtxOptions::mergePersistentBucketsVerify() && (m_persistReuseN & 63u) == 0u) {
-        ++m_persistVerifyN;
-        std::vector<std::unique_ptr<BlasBucket>> vBuckets;
-        vBuckets.reserve(blasBuckets.size());
-        const VkDeviceAddress vBase = m_transformBuffer->getDeviceAddress();
-        size_t vOrd = 0;
-        for (const MergePersistMember& m : m_persistScratch) {
-          fillGeometryInfoFromBlasEntry(*m.blas, *m.inst, opacityMicromapManager);
-          const VkDeviceAddress vAddr = vBase + (vOrd++) * sizeof(VkTransformMatrixKHR);
-          bool vMerged = false;
-          for (auto& vB : vBuckets) {
-            if (vB->isChanging == m.changing && vB->rigidGroup == m.rigidGroup && vB->tryAddInstance(m.inst, vAddr)) { vMerged = true; break; }
-          }
-          if (!vMerged) {
-            auto vNew = std::make_unique<BlasBucket>();
-            vNew->isChanging = m.changing;
-            if (m.rigidGroup != 0) {
-              vNew->rigidGroup = m.rigidGroup;
-              vNew->placement = m.inst->getVkInstance().transform;
-            }
-            vNew->tryAddInstance(m.inst, vAddr);
-            vBuckets.push_back(std::move(vNew));
-          }
-        }
-        auto vEq = [](const BlasBucket& a, const BlasBucket& b) -> bool {
-          return a.geometries.size() == b.geometries.size()
-              && (a.geometries.empty()
-                  || std::memcmp(a.geometries.data(), b.geometries.data(),
-                                 a.geometries.size() * sizeof(VkAccelerationStructureGeometryKHR)) == 0)
-              && a.ranges.size() == b.ranges.size()
-              && (a.ranges.empty()
-                  || std::memcmp(a.ranges.data(), b.ranges.data(),
-                                 a.ranges.size() * sizeof(VkAccelerationStructureBuildRangeInfoKHR)) == 0)
-              && a.originalInstances == b.originalInstances
-              && a.primitiveCounts == b.primitiveCounts
-              && a.instanceBillboardIndices == b.instanceBillboardIndices
-              && a.indexOffsets == b.indexOffsets
-              && a.instanceMask == b.instanceMask
-              && a.instanceShaderBindingTableRecordOffset == b.instanceShaderBindingTableRecordOffset
-              && a.customIndexFlags == b.customIndexFlags
-              && a.instanceFlags == b.instanceFlags
-              && a.usesUnorderedApproximations == b.usesUnorderedApproximations
-              && a.hasSssInstances == b.hasSssInstances
-              && a.isChanging == b.isChanging;
-        };
-        bool vFail = (vBuckets.size() != blasBuckets.size());
-        if (!vFail) {
-          for (size_t i = 0; i < vBuckets.size(); ++i) {
-            if (!vEq(*vBuckets[i], *blasBuckets[i])) { vFail = true; break; }
-          }
-        }
-        if (vFail) {
-          ++m_persistVerifyFailN;
-          m_persistQuarantined = true;
-          m_persistValid = false;
-          Logger::warn(str::format(
-            "[Perf.MergeP] VERIFY-FAIL f=", currentFrame,
-            " buckets=", (uint32_t) blasBuckets.size(), "/", (uint32_t) vBuckets.size(),
-            " members=", (uint32_t) m_persistScratch.size(),
-            " -- persistent buckets disabled this session; fresh derivation adopted"));
-          // The fresh derivation is authoritative for this frame.
-          blasBuckets = std::move(vBuckets);
-        }
-      }
+      // Track the lifetime and states of the source geometry buffers
+      trackBlasBuildResources(ctx, execBarriers, m.blas);
     }
     markMrg(mrg_loop);
 
@@ -2147,7 +1924,7 @@ namespace dxvk {
     // dynamics-only path doesn't populate instanceTransforms for merged instances)
     if (instanceTransforms.size() > 0) {
       // NV-DXVK [GpuScene] slice 8: delta, not whole-table. The merged members
-      // are in cacheIdentity order (see the m_persistScratch sort), so on a
+      // are in cacheIdentity order (see the m_mergeMembers sort), so on a
       // settled scene element i is the same instance every frame and only a
       // moved instance's 48 bytes are sent. This is the transform half of sec
       // 2's "GPU SCENE: surfaces (delta), transforms (delta)".
@@ -2297,13 +2074,6 @@ namespace dxvk {
         " inst=", instances.size(), " uniqueBlas=", m_uniqueDynamicBlasCount,
         " buckets=", blasBuckets.size(),
         " bBuild=", mrgN_build, " bUpdate=", mrgN_update, " bReuse=", mrgN_reuse,
-        // [Perf.MergeP]: cumulative persistent-bucket health. mpReuse should
-        // dominate mpRebuild at steady state; why{n,seq,ep} attribute the
-        // rebuilds (membership count / sequence-or-fp / epoch-options);
-        // vFAIL must stay 0.
-        " mpReuse=", m_persistReuseN, " mpRebuild=", m_persistRebuildN, " still=", m_persistStillN,
-        " why{n=", m_persistWhyCount, " seq=", m_persistWhySeq, " ep=", m_persistWhyEpoch, "}",
-        " v=", m_persistVerifyN, "/FAIL=", m_persistVerifyFailN,
         " uncompactedMB=", (m_uncompactedBlasBytes >> 20)));
     }
   }

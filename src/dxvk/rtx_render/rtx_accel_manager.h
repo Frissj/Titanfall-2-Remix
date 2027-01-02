@@ -82,6 +82,20 @@ class AccelManager : public CommonDeviceObject {
     // Stored here so the per-bucket cache can capture it after buildBlases.
     PooledBlas* assignedBlas = nullptr;
 
+    // Empties the bucket but keeps the memory of its lists.
+    void clear() {
+      BlasBucket empty;
+      const auto keep = [](auto& list, auto& into) { list.clear(); into.swap(list); };
+      keep(geometries, empty.geometries);
+      keep(ranges, empty.ranges);
+      keep(originalInstances, empty.originalInstances);
+      keep(primitiveCounts, empty.primitiveCounts);
+      keep(instanceBillboardIndices, empty.instanceBillboardIndices);
+      keep(indexOffsets, empty.indexOffsets);
+      keep(boundOmmBuffers, empty.boundOmmBuffers);
+      *this = std::move(empty);
+    }
+
     // Tries to add a geometry instance to the bucket. The addition is successful if either:
     //   a) the bucket is empty,
     //   b) the instance has the same mask etc. as all other instances in the bucket.
@@ -527,32 +541,22 @@ private:
   std::vector<RtInstance*> m_reorderedSurfaces;
   bool m_hasDecalSurfaces = true;  // conservative until the first table walk
   std::vector<uint32_t> m_reorderedSurfacesFirstIndexOffset;
-  // NV-DXVK [Perf.MergeP] 2026-08-08f: persistent-bucket cache. The buckets
-  // themselves persist in m_persistBuckets (aliased as `blasBuckets` inside
-  // mergeInstancesIntoBlas); m_persistMembers is the ordered sequence of
-  // merged instances that stand still (+ per-instance fingerprint of every bucket-shaping input) they
-  // were built from. A frame whose sequence matches reuses the buckets
-  // verbatim; any difference rebuilds them exactly like the legacy path.
-  // See the [Perf.MergeP] block in mergeInstancesIntoBlas for the contract.
-  struct MergePersistMember {
+  // An instance that shares a merged BLAS with others, this frame.
+  struct MergeMember {
     RtInstance* inst = nullptr;
     BlasEntry* blas = nullptr;
-    uint64_t fp = 0;
-    bool changing = false;  // isMergedGeometryChanging; part of fp
+    bool changing = false;      // isMergedGeometryChanging
     bool movesRigidly = false;  // a candidate for groupRigidMovers
     uint64_t rigidGroup = 0;
   };
   // Gives the members that share one moving transform a group, when together they are worth a BLAS of their own.
   void groupRigidMovers();
-  std::vector<std::unique_ptr<BlasBucket>> m_persistBuckets;
-  std::vector<MergePersistMember> m_persistMembers;
-  std::vector<MergePersistMember> m_persistScratch;
-  uint64_t m_persistEpoch = 0;        // option/global fingerprint at capture
-  bool m_persistValid = false;
-  bool m_persistQuarantined = false;  // verify failure: off for the session
-  uint32_t m_persistReuseN = 0, m_persistRebuildN = 0, m_persistStillN = 0;
-  uint32_t m_persistWhyCount = 0, m_persistWhySeq = 0, m_persistWhyEpoch = 0;
-  uint32_t m_persistVerifyN = 0, m_persistVerifyFailN = 0;
+  std::vector<MergeMember> m_mergeMembers;
+  // This frame's merged BLASes, and emptied ones whose memory the next frame fills again.
+  // Keeping their contents between frames was tried and never worked: particles and animated meshes differ every frame, and
+  // with those set apart only some 28 meshes stood still, which saved 0.02 ms here and cost the GPU 0.05 ms.
+  std::vector<std::unique_ptr<BlasBucket>> m_buckets;
+  std::vector<std::unique_ptr<BlasBucket>> m_spareBuckets;
   // NV-DXVK [CamProbe prevSurf]: see getProbePrevSurfaceSlots().
   std::vector<uint32_t> m_probePrevSurfaceSlot;
   std::vector<uint32_t> m_reorderedSurfacesPrimitiveIDPrefixSum;              // Exclusive prefix sum for this frame's surface primitive count array

@@ -708,23 +708,6 @@ namespace dxvk {
                "this value, so they are invisible to rays. 0 = disabled. Used to "
                "measure how much of the primary-ray cost is TLAS fan-out over "
                "map-spanning instances. Makes geometry disappear.");
-    RTX_OPTION("rtx", bool, mergePersistentBuckets, true,
-               "PERF ([Perf.MergeP]): persist the merged-BLAS buckets across frames. "
-               "When this frame's merged-instance sequence (pointers + per-instance "
-               "fingerprints of every bucket-shaping input) is identical to the one "
-               "the buckets were built from, the per-frame re-derivation (geometry "
-               "fill, bucket append, transform-address rewrite) is skipped for the "
-               "whole merged population; only transform contents and resource "
-               "tracking refresh. Any change - membership, order, geometry address, "
-               "mask/flags, routing options, transform-buffer realloc - rebuilds "
-               "everything exactly like the legacy path. Kill switch: set False.");
-    RTX_OPTION("rtx", bool, mergePersistentBucketsVerify, true,
-               "SAFETY for rtx.mergePersistentBuckets: every 64th reuse frame, run "
-               "the legacy bucket derivation anyway and bit-compare it against the "
-               "persistent buckets (geometries/ranges/instances/offsets/compat "
-               "fields). A mismatch uses the fresh result, disables persistence for "
-               "the session, and logs [Perf.MergeP] VERIFY-FAIL. Near-free (fires "
-               "on 1/64 of reuse frames).");
     // NV-DXVK [perf]: see the perfGbStopAfter comment in raytrace_args.h for the
     // ladder itself. Sweep 1..4 and diff gb_primaryRays in [Perf.GpuPass]; the
     // rendered image is meaningless at any nonzero value.
