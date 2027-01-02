@@ -1,8 +1,8 @@
 #pragma once
 
 // The light volume at the point, blended between the cells around it. Beyond the grid it is the nearest cell's.
-// LightVolume and args are the including shader's.
-float3 lightAt(const float3 position)
+// toward: the average direction to that light, times its brightness. LightVolume and args are the including shader's.
+float3 lightAt(const float3 position, out float3 toward)
 {
   const float3 camera = args.cameraPosition;
   const uint level = min(gridLevel(camera, position), RTXPT_LAMP_GRID_LEVELS - 1);
@@ -10,12 +10,34 @@ float3 lightAt(const float3 position)
   const float3 corner = floor(at);
   const float3 part = at - corner;
   float3 light = float3(0.0f);
+  toward = float3(0.0f);
   for (uint i = 0; i < 8; i++)
   {
     const int3 step = int3(i & 1, (i >> 1) & 1, i >> 2);
     const float3 weight = lerp(1.0f - part, part, float3(step));
     const int3 coord = clamp(int3(corner) + step, int3(0), int3(RTXPT_LAMP_GRID_WIDTH - 1));
-    light += LightVolume[gridIndex(uint3(coord), level)].rgb * (weight.x * weight.y * weight.z);
+    const uint cell = gridIndex(uint3(coord), level);
+    light += LightVolume[cell].rgb * (weight.x * weight.y * weight.z);
+    toward += LightVolume[cell + RTXPT_LAMP_GRID_CELLS].xyz * (weight.x * weight.y * weight.z);
   }
   return light;
+}
+
+// What smoke gets, which has no side.
+float3 lightAt(const float3 position)
+{
+  float3 toward;
+  return lightAt(position, toward);
+}
+
+// What the side of a surface that the normal points from gets. A cell holds the light that a wall facing it would get,
+// so the part that comes from one direction falls on by the cosine, and the rest, from all around, on average by a quarter.
+// open: how much of either part gets past what is nearby.
+float3 lightOn(const float3 position, const float3 normal, const float2 open)
+{
+  float3 toward;
+  const float3 light = lightAt(position, toward);
+  const float bright = max(calcBt709Luminance(light), 1e-6f);
+  const float oneWay = min(length(toward) / bright, 1.0f);
+  return light * (max(dot(toward, normal) / bright, 0.0f) * open.x + 0.25f * (1.0f - oneWay) * open.y);
 }

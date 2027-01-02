@@ -75,7 +75,8 @@ float3 mirrored(const float3 position, const float3 direction)
   const GamePoint hit = loadPoint(surface, query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(), direction,
                                   2.0f * cb.screenSpacePixelSpreadHalfAngle * (length(position - args.cameraPosition) + query.CommittedRayT()), false);
   const GameMaterial found = loadMaterial(surface, hit);
-  return (found.albedo + found.specular) * lightAt(hit.position) + found.emission;
+  const float3 normal = dot(found.shadingNormal, direction) > 0.0f ? -found.shadingNormal : found.shadingNormal;
+  return (found.albedo + found.specular) * lightOn(hit.position, normal, float2(1.0f)) + found.emission;
 }
 
 // Two glowing textures (TwoTextureLook in d3d11_rtx.cpp): a robot's weak points, and the third layer of an energy shield.
@@ -171,6 +172,7 @@ float4 main(ParticleVertex input) : SV_Target0
     layer2 = reinterpret<SubsurfaceMaterial>(surfaceMaterialExtensions[uint(material.cloudMaskTextureIndex)]);
   }
   const float look = float(layer2.maxSampleRadius);
+  float3 lightHere = input.light.rgb;
   const bool flows = hasLook && look > -512.0f;
   const bool isGlowSheet = flows && material.normalTextureIndex == BINDING_INDEX_INVALID && material.emissiveColorTextureIndex != BINDING_INDEX_INVALID;
   const float edge = saturate(1.0f - abs(dot(input.toPoint, normalize(input.normal))) / max(length(input.toPoint), 1e-3f));
@@ -325,6 +327,10 @@ float4 main(ParticleVertex input) : SV_Target0
       const float3 toward = normalize(input.toPoint);
       const float3 normal = dot(found.shadingNormal, toward) > 0.0f ? -found.shadingNormal : found.shadingNormal;
       const float3 reflectance = (found.specular + (1.0f - found.specular) * pow(saturate(1.0f + dot(normal, toward)), 5.0f)) * (found.colorOpacity * mask * shown);
+      if (!surface.isParticle)
+      {
+        lightHere = lightOn(hit.position, normal, input.open);   // of the side that is seen: light from behind does not show on it
+      }
       sheet.lit = surface.isEmissiveBlend ? float3(0.0f) : found.albedo * (found.colorOpacity * mask);
       sheet.glow = (found.emission * glowMask + (surface.isEmissiveBlend ? found.albedo : float3(0.0f))) * (found.opacity * mask);
       sheet.cover = found.opacity * mask;
@@ -335,7 +341,7 @@ float4 main(ParticleVertex input) : SV_Target0
     }
   }
 
-  const float3 light = (sheet.lit * input.light.rgb + sheet.glow) * (1.0f - input.fog.a) + input.fog.rgb * (input.fog.a * sheet.cover);
+  const float3 light = (sheet.lit * lightHere + sheet.glow) * (1.0f - input.fog.a) + input.fog.rgb * (input.fog.a * sheet.cover);
   const float4 result = float4(light, sheet.cover) * shown;
   if (all(result == 0.0f))
   {

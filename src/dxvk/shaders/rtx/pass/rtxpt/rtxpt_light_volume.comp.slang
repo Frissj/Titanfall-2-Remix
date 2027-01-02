@@ -23,7 +23,7 @@ layout(binding = RTXPT_BINDING_LAMP_GRID)
 StructuredBuffer<uint2> LampGrid;
 
 layout(binding = RTXPT_BINDING_LIGHT_VOLUME)
-RWStructuredBuffer<float4> LightVolume;          // light, and how many frames are in it
+RWStructuredBuffer<float4> LightVolume;          // light, and how many frames are in it; then as many cells again, of where it comes from
 
 layout(binding = RTXPT_BINDING_LIGHT_VOLUME_HISTORY)
 StructuredBuffer<float4> LightVolumeHistory;
@@ -72,15 +72,18 @@ void main(uint cell : SV_DispatchThreadID)
   // The grid moves by whole cells, so a cell's past is another cell, exactly.
   const int3 before = coord + int3(round((center - gridCenter(args.previousCameraPosition, level)) / cellSize));
   float4 history = float4(0.0f);
+  float3 historyToward = float3(0.0f);
   if (args.lightVolumeHasHistory != 0 && all(before >= 0) && all(before < int(width)))
   {
     history = LightVolumeHistory[gridIndex(uint3(before), level)];
+    historyToward = LightVolumeHistory[gridIndex(uint3(before), level) + RTXPT_LAMP_GRID_CELLS].xyz;
   }
 
   const float3 up = float3(0.0f, cb.isZUp ? 0.0f : 1.0f, cb.isZUp ? 1.0f : 0.0f);
   const bool hasSky = cb.skyMode == 1 || cb.skyMode == 2;
   const uint samples = history.w < 4.0f ? 4 : 1;
   float3 light = float3(0.0f);
+  float3 toward = float3(0.0f);   // the directions to it, times its brightness
   for (uint i = 0; i < samples; i++)
   {
     const float3 position = center + (float3(coord) + float3(nextRandom(), nextRandom(), nextRandom()) - 0.5f * float(width)) * cellSize;
@@ -91,15 +94,18 @@ void main(uint cell : SV_DispatchThreadID)
       if (sun.valid && isOpen(position, getJitteredSunDirection(sun.direction, sun.coneAngle, nextRandom(), nextRandom()), 1000000.0f, RAY_FLAG_NONE))
       {
         light += sun.radiance / pi;   // as a white wall facing it
+        toward += sun.direction * calcBt709Luminance(sun.radiance / pi);
       }
 
       // The game's sky colour, which goes through leaves (nextHit in rtxpt_pathtrace.slang)
       const float z = 1.0f - 2.0f * nextRandom();
       const float angle = nextRandom() * twoPi;
       const float ring = sqrt(max(0.0f, 1.0f - z * z));
-      if (isOpen(position, float3(ring * cos(angle), ring * sin(angle), z), 1000000.0f, RAY_FLAG_CULL_NON_OPAQUE))
+      const float3 toSky = float3(ring * cos(angle), ring * sin(angle), z);
+      if (isOpen(position, toSky, 1000000.0f, RAY_FLAG_CULL_NON_OPAQUE))
       {
         light += cb.atmosphereArgs.skyTint;
+        toward += toSky * calcBt709Luminance(cb.atmosphereArgs.skyTint);
       }
     }
 
@@ -111,11 +117,14 @@ void main(uint cell : SV_DispatchThreadID)
       const float chance = asfloat(pick.y);
       if (chance > 0.0f && distance > 1e-3f && isOpen(position, toLamp / distance, distance * 0.99f, RAY_FLAG_NONE))
       {
-        light += lampLight(lights[pick.x], toLamp) / chance;
+        const float3 lamp = lampLight(lights[pick.x], toLamp) / chance;
+        light += lamp;
+        toward += toLamp / distance * calcBt709Luminance(lamp);
       }
     }
   }
 
   const float frames = min(history.w + 1.0f, 32.0f);
   LightVolume[cell] = float4(lerp(history.rgb, light / float(samples), 1.0f / frames), frames);
+  LightVolume[cell + RTXPT_LAMP_GRID_CELLS] = float4(lerp(historyToward, toward / float(samples), 1.0f / frames), 0.0f);
 }

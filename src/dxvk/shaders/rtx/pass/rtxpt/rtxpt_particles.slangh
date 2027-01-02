@@ -36,4 +36,5 @@ struct ParticleVertex
   float4 fog      : TEXCOORD3;
   float3 toPoint  : TEXCOORD4;   // from the camera
   float3 normal   : TEXCOORD5;
+  float2 open     : TEXCOORD6;   // how much light gets past what is nearby, see lightOn
 };

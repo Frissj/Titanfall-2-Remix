@@ -88,13 +88,13 @@ namespace dxvk {
     class RtxptParticleVertexShader : public ManagedShader {
       SHADER_SOURCE(RtxptParticleVertexShader, VK_SHADER_STAGE_VERTEX_BIT, rtxpt_particles_vertex)
       RTXPT_PARTICLE_BINDINGS
-      INTERFACE_OUTPUT_SLOTS(0x3f);   // one bit per TEXCOORD
+      INTERFACE_OUTPUT_SLOTS(0x7f);   // one bit per TEXCOORD
     };
 
     class RtxptParticleFragmentShader : public ManagedShader {
       SHADER_SOURCE(RtxptParticleFragmentShader, VK_SHADER_STAGE_FRAGMENT_BIT, rtxpt_particles_fragment)
       RTXPT_PARTICLE_BINDINGS
-      INTERFACE_INPUT_SLOTS(0x3f);
+      INTERFACE_INPUT_SLOTS(0x7f);
       INTERFACE_OUTPUT_SLOTS(1);      // one bit per target
     };
 
@@ -124,7 +124,7 @@ namespace dxvk {
     m_lampGrid = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "RTXPT lamp grid");
 
     info.stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-    info.size = RTXPT_LAMP_GRID_CELLS * sizeof(Vector4);
+    info.size = RTXPT_LAMP_GRID_CELLS * 2 * sizeof(Vector4);
     for (Rc<DxvkBuffer>& volume : m_lightVolume) {
       volume = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "RTXPT light volume");
     }
