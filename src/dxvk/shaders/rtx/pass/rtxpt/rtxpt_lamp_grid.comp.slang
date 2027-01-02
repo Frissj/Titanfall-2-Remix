@@ -14,17 +14,45 @@ StructuredBuffer<MemoryPolymorphicLight> lights;
 layout(binding = RTXPT_LAMP_GRID_BINDING_OUTPUT)
 RWStructuredBuffer<uint2> LampGrid;
 
-// The most light the lamp can bring to any point of the cell. Its spot is left out.
+// About how much light the lamp brings to the cell. 0 only if it reaches no point of it.
+// Not the most it can bring to any point: next to a lamp that is thousands of times what the others bring, so one lamp behind
+// a wall took all slots of its cell and left the cell black.
 float lampWeight(const uint lamp, const float3 cellCenter, const float cellRadius)
 {
   const MemoryPolymorphicLight light = lights[args.lampOffset + lamp];
-  const float near = max(distance(asfloat(light.data0.xyz), cellCenter) - cellRadius, 0.0f);
-  if (lampMode(light) == 0 || near >= lampRange(light))
+  const uint mode = lampMode(light);
+  const float3 toLamp = asfloat(light.data0.xyz) - cellCenter;
+  const float distance2 = dot(toLamp, toLamp);
+  const float away = sqrt(distance2);
+  const float near = max(away - cellRadius, 0.0f);
+  if (mode == 0 || near >= lampRange(light))
   {
     return 0.0f;
   }
+  float fade = lampFade(light, near * near);
+  if ((mode & 2) != 0)
+  {
+    // One over the squared distance, whose average in a ball around the lamp is that at a third of the squared radius
+    fade *= (near * near + 1.0f) / (max(distance2, cellRadius * cellRadius / 3.0f) + 1.0f);
+  }
+  if ((mode & 4) != 0 && away > cellRadius)
+  {
+    // The spot of lampLight, at the point of the cell that is nearest to its axis
+    const float3 axis = asfloat(light.data2.xyz);
+    const float steep = length(axis);
+    const float cosine = clamp(dot(axis, toLamp) / max(steep * away, 1e-6f), -1.0f, 1.0f);
+    const float sineCell = cellRadius / away;
+    const float cosineCell = sqrt(1.0f - sineCell * sineCell);
+    const float best = cosine >= cosineCell ? 1.0f : cosine * cosineCell + sqrt(1.0f - cosine * cosine) * sineCell;
+    const float spot = saturate(asfloat(light.data2.w) + steep * best);
+    if (spot == 0.0f)
+    {
+      return 0.0f;
+    }
+    fade *= spot + f16tof32(light.data3.x >> 16) * (spot * spot - spot);
+  }
   // The small part keeps a lamp whose fade is not at its highest at the near point.
-  return dot(logLuv32ToRadiance(light.data1.x), float3(0.2126f, 0.7152f, 0.0722f)) * (lampFade(light, near * near) + 1e-6f);
+  return dot(logLuv32ToRadiance(light.data1.x), float3(0.2126f, 0.7152f, 0.0722f)) * (max(fade, 0.0f) + 1e-6f);
 }
 
 // The lamps that reach this group's block of 4^3 cells. ponytail: lamps beyond 4096 in one block are left out.
