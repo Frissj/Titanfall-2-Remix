@@ -597,8 +597,9 @@ GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
     alpha *= float(layer.volumetricAnisotropy) > 0.0f ? hit.vertexColor.a : 1.0f;
   }
   float3 colorArg1, colorArg2;
-  chooseTextureArgument(colorArg1, surface.textureColorArg1Source, albedo, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
-  chooseTextureArgument(colorArg2, surface.textureColorArg2Source, albedo, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+  const float3 paint = pow(max(hit.vertexColor.rgb, 0.0f), float3(2.2f));   // the engine keeps it gamma encoded
+  chooseTextureArgument(colorArg1, surface.textureColorArg1Source, albedo, paint, factor.rgb, float3(1.0f));
+  chooseTextureArgument(colorArg2, surface.textureColorArg2Source, albedo, paint, factor.rgb, float3(1.0f));
   chooseTextureOperationColor(albedo, surface.textureColorOperation, colorArg1, colorArg2);
   albedo *= surface.isTextureFactorBlend ? factor.rgb : float3(1.0f);
 
@@ -648,8 +649,8 @@ GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
     {
       emission = gammaToLinear(float3(material.emissiveColorConstant));
     }
-    chooseTextureArgument(colorArg1, surface.textureColorArg1Source, emission, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
-    chooseTextureArgument(colorArg2, surface.textureColorArg2Source, emission, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+    chooseTextureArgument(colorArg1, surface.textureColorArg1Source, emission, float3(1.0f), factor.rgb, float3(1.0f));
+    chooseTextureArgument(colorArg2, surface.textureColorArg2Source, emission, float3(1.0f), factor.rgb, float3(1.0f));
     chooseTextureOperationColor(emission, surface.textureColorOperation, colorArg1, colorArg2);
     emission *= (surface.isTextureFactorBlend ? factor.rgb : float3(1.0f)) * material.emissiveIntensity;
   }

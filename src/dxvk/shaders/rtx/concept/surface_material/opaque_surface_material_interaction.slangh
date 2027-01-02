@@ -2153,10 +2153,13 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       surfaceInteraction.vertexColor.rgb = mix(vec3(1), surfaceInteraction.vertexColor.rgb, float(cb.vertexColorStrength));
     }
 
+    // NV-DXVK: a vertex colour that is paint, not light (uberVcolt), is gamma encoded in the engine's meshes.
+    const vec3 paint = surface.isVertexColorBakedLighting ? surfaceInteraction.vertexColor.rgb
+                                                          : pow(max(vec3(surfaceInteraction.vertexColor.rgb), vec3(0.0f)), vec3(2.2f));
     // Fixed function texture stage setting
     vec3 textureArg1 = vec3(1.0), textureArg2 = vec3(1.0);
-    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, albedo, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
-    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, albedo, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
+    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, albedo, paint, tFactor.rgb, vec3(1.0));
+    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, albedo, paint, tFactor.rgb, vec3(1.0));
     chooseTextureOperationColor(albedo, surface.textureColorOperation, textureArg1, textureArg2);
     if (surface.isTextureFactorBlend) {
       albedo *= tFactor.rgb;
@@ -2613,8 +2616,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     // Fixed function texture stage setting (emissive)
     vec3 textureArg1 = vec3(1.0);
     vec3 textureArg2 = vec3(1.0);
-    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
-    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, emissiveColor, surfaceInteraction.vertexColor.rgb, tFactor.rgb, vec3(1.0));
+    chooseTextureArgument(textureArg1, surface.textureColorArg1Source, emissiveColor, vec3(1.0), tFactor.rgb, vec3(1.0));
+    chooseTextureArgument(textureArg2, surface.textureColorArg2Source, emissiveColor, vec3(1.0), tFactor.rgb, vec3(1.0));
     chooseTextureOperationColor(emissiveColor, surface.textureColorOperation, textureArg1, textureArg2);
     if (surface.isTextureFactorBlend) {
       emissiveColor *= tFactor.rgb;

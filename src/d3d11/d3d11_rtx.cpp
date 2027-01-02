@@ -6983,6 +6983,7 @@ namespace dxvk {
     // Three more that only the engine's material says. Its glow takes the colour the game gives the one model that wears it
     // (PS 250e93ee: emissiveTexture * c_emissiveTint * c_modelInst.diffuseModulation), such as the lights on a robot.
     bool            glowTinted    = false;
+    bool            vertexTinted  = false;   // the mesh's vertex colours are its paint: "uberVcolt.."
     std::array<float, 4>  colour { 1.0f, 1.0f, 1.0f, 1.0f };
     const TwoTextureLook* twoTexture = nullptr;
 
@@ -7242,6 +7243,7 @@ namespace dxvk {
     snap.twoTexture = twoTextureOf(m);
     snap.colour = m.colour;
     snap.glowTinted = std::strstr(m.shaderName, "ntcolme") != nullptr;   // "..EmitEntcolme.."
+    snap.vertexTinted = std::strstr(m.shaderName, "Vcolt") != nullptr && std::strstr(m.shaderName, "Unlit") == nullptr;   // those have formulas of their own
     (self->*fill)(out, snap);
     return true;
   }
@@ -10194,6 +10196,11 @@ namespace dxvk {
     mat.textureAlphaOperation   = DxvkRtTextureOperation::SelectArg1;
     mat.tFactor                 = engineAlbedoTint(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr, mat.emissiveTexture.isValid());
     mat.textureColorArg2Source  = mat.tFactor != 0xFFFFFFFFu ? RtTextureArgSource::TFactor : RtTextureArgSource::None;
+    // The paint of ships, walls and lettering. ponytail: with a c_albedoTint as well, which no material seen has, that one alone.
+    if (snap.vertexTinted && mat.tFactor == 0xFFFFFFFFu) {
+      mat.textureColorArg2Source = RtTextureArgSource::VertexColor0;
+      mat.isVertexColorBakedLighting = false;
+    }
     const uint64_t additiveFade = engineAdditiveFade(snap, ps.shader != nullptr ? ps.shader->GetCommonShader() : nullptr,
       snap.vsShader != nullptr ? snap.vsShader->GetCommonShader() : nullptr);
     mat.textureAlphaArg2Source  = additiveFade != 0 ? RtTextureArgSource::TFactor : RtTextureArgSource::None;
