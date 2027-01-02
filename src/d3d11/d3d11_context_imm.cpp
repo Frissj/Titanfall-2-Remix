@@ -4,6 +4,7 @@
 #include "d3d11_texture.h"
 #include "d3d11_vanish_diag.h"
 #include "../dxvk/rtx_render/rtx_option.h"
+#include "../dxvk/rtx_render/rtx_context.h"
 
 #include <atomic>
 #include <thread>
@@ -76,9 +77,11 @@ namespace dxvk {
     m_videoContext(this, Device) {
     EmitCs([
       cDevice                 = m_device,
+      cParent                 = pParent,
       cRelaxedBarriers        = pParent->GetOptions()->relaxedBarriers,
       cIgnoreGraphicsBarriers = pParent->GetOptions()->ignoreGraphicsBarriers
     ] (DxvkContext* ctx) {
+      static_cast<RtxContext*>(ctx)->onBeforeSubmit = [cParent] { cParent->FlushInitContext(); };
       ctx->beginRecording(cDevice->createCommandList());
 
       DxvkBarrierControlFlags barrierControl;

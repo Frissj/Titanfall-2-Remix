@@ -12201,6 +12201,9 @@ namespace dxvk {
     // flush the residue
     tryHandleSky(nullptr, nullptr);
 
+    if (onBeforeSubmit)
+      onBeforeSubmit();
+
     m_device->submitCommandList(
       this->endRecording(),
       VK_NULL_HANDLE,

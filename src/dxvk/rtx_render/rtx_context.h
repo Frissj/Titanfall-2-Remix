@@ -35,6 +35,7 @@
 #include <chrono>
 #include <atomic>
 #include <optional>
+#include <functional>
 #include "rtx_options.h"
 #include "rtx_capture_termination_guard.h"
 
@@ -147,6 +148,9 @@ namespace dxvk {
     static void blitImageHelper(Rc<DxvkContext> ctx, const Rc<DxvkImage>& srcImage, const Rc<DxvkImage>& dstImage, VkFilter filter);
 
     virtual void flushCommandList() override;
+    // Called ahead of every submission. Remix submits in the middle of a frame by itself, and what clears or fills
+    // new resources is recorded on another list, which has to reach the GPU before the commands that use them.
+    std::function<void()> onBeforeSubmit;
 
     SceneManager& getSceneManager();
     Resources& getResourceManager();
