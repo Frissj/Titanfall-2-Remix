@@ -24,6 +24,7 @@
 #include "rtx/pass/psdt/psdt_transform.slangh"
 #include "rtx/utility/math.slangh"
 #include "rtx/utility/color.slangh"
+#include "rtx/utility/shared_constants.h"
 
 [[vk::binding(TONEMAPPING_APPLY_TONEMAPPING_COLOR_INPUT)]]
 RWTexture2D<float4> InColorBuffer;
@@ -53,6 +54,15 @@ Sampler2D PsdtIlluminant;
 
 [[vk::binding(TONEMAPPING_APPLY_PSDT_STATE_INPUT)]]
 RWTexture1D<float> PsdtState;
+
+// The game's color correction, as its final post shader does it: a 32^3 volume addressed by the
+// tonemapped colour in sRGB, holding linear results. Only on the kinds of surface that were asked for.
+[[vk::binding(TONEMAPPING_APPLY_ENGINE_VOLUME_INPUT)]]
+Sampler3D<float4> EngineColorVolume;
+
+// GeometryFlags of the primary surface, at the resolution before upscaling.
+[[vk::binding(TONEMAPPING_APPLY_SHARED_FLAGS_INPUT)]]
+Texture2D<uint16_t> SharedFlags;
 
 layout(push_constant)
 ConstantBuffer<ToneMappingApplyToneMappingArgs> cb;
@@ -192,6 +202,42 @@ float3 applyToneMapping(float3 color, uint2 pixelPosition)
   return color;
 }
 
+float isWanted(int2 pixel, int2 size)
+{
+  const uint flags = SharedFlags.Load(int3(clamp(pixel, int2(0), size - 1), 0));
+  const uint group = GEOMETRY_FLAGS_IS_SKY_CAMERA(flags) ? engineColorsOnSky
+                   : (flags & GEOMETRY_FLAGS_VIEW_MODEL) != 0 ? engineColorsOnGun
+                   : engineColorsOnWorld;
+  return (cb.engineColors.groups & group) != 0 ? 1.0f : 0.0f;
+}
+
+float3 applyEngineColors(const float3 before, const uint2 threadId)
+{
+  if (cb.engineColors.weight <= 0.0f)
+  {
+    return before;
+  }
+
+  uint2 flagsSize;
+  SharedFlags.GetDimensions(flagsSize.x, flagsSize.y);
+
+  // The camera moves by a part of a pixel every frame, and the upscaler takes that out of the picture: do so here too.
+  const float2 at = (float2(threadId) + 0.5f) / float2(imageSize(OutColorBuffer)) * float2(flagsSize) + cb.engineColors.jitter - 0.5f;
+  const int2 corner = int2(floor(at));
+  const float2 part = at - float2(corner);
+  const float wanted = lerp(
+    lerp(isWanted(corner, int2(flagsSize)), isWanted(corner + int2(1, 0), int2(flagsSize)), part.x),
+    lerp(isWanted(corner + int2(0, 1), int2(flagsSize)), isWanted(corner + int2(1, 1), int2(flagsSize)), part.x), part.y);
+  if (wanted <= 0.0f)
+  {
+    return before;
+  }
+
+  const float3 uvw = linearToSrgbExact(before) * (31.0f / 32.0f) + (0.5f / 32.0f);
+  const float3 corrected = before * saturate(1.0f - cb.engineColors.weight) + EngineColorVolume.SampleLevel(uvw, 0).rgb * cb.engineColors.weight;
+  return saturate(lerp(before, corrected, wanted));
+}
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void main(uint2 threadId : SV_DispatchThreadID)
@@ -211,5 +257,5 @@ void main(uint2 threadId : SV_DispatchThreadID)
   // clamp outputColor to avoid problems with NIS
   outputColor = saturate(outputColor);
 
-  OutColorBuffer[threadId] = vec4(outputColor, 1.0f);
+  OutColorBuffer[threadId] = vec4(applyEngineColors(outputColor, threadId), 1.0f);
 }

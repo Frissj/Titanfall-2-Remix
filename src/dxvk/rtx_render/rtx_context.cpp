@@ -3304,10 +3304,6 @@ namespace dxvk {
 
         dispatchToneMapping(rtOutput, /* updateAutoExposure = */ false);
 
-        // Lens effects (chromatic aberration, vignette) run AFTER tonemapping. They are
-        // display-space artifacts so they operate on post-tonemap LDR data.
-        dispatchPostFxLensEffects(rtOutput);
-
         // Final output pass converts the linear post-tonemap LDR image to sRGB and applies
         // dithering as the very last step. SRGB conversion is suppressed for screenshot
         // captures (WAR for TREX-553: NVTT implicitly applies sRGB during dds->png conversion
@@ -3320,7 +3316,12 @@ namespace dxvk {
         const bool performSRGBConversion = !captureScreenImage && !targetEncodesSrgb && g_allowSrgbConversionForOutput;
         ONCE(Logger::info(str::format("[OutputEncode] targetFmt=", targetImage != nullptr ? uint32_t(targetImage->info().format) : 0u,
           " targetEncodesSrgb=", targetEncodesSrgb, " performSRGBConversion=", performSRGBConversion)));
-        dispatchSRGBDither(rtOutput, performSRGBConversion);
+
+        // Lens effects (chromatic aberration, vignette) run AFTER tonemapping. They are
+        // display-space artifacts so they operate on post-tonemap LDR data. They do the output pass's work as well.
+        if (!dispatchPostFxLensEffects(rtOutput, performSRGBConversion)) {
+          dispatchSRGBDither(rtOutput, performSRGBConversion);
+        }
 
         // NV-DXVK [engine-post DoF, Route B]: depth of field on the tonemapped
         // image (matches the host game, whose DoF runs on the post-tonemap frame),
@@ -8211,18 +8212,15 @@ namespace dxvk {
       mainCamera.isViewHistoryInvalidated(m_device->getCurrentFrameId()));
   }
 
-  void RtxContext::dispatchPostFxLensEffects(Resources::RaytracingOutput& rtOutput) {
+  bool RtxContext::dispatchPostFxLensEffects(Resources::RaytracingOutput& rtOutput, bool performSRGBConversion) {
     ScopedCpuProfileZone();
     DxvkPostFx& postFx = m_common->metaPostFx();
     const RtCamera& mainCamera = getSceneManager().getCamera();
-    if (!postFx.enable()) {
-      return;
-    }
-
-    postFx.dispatchLensEffects(this,
+    return postFx.dispatchLensEffects(this,
       getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
       mainCamera.getShaderConstants().resolution,
       RtxOptions::rngSeedWithFrameIndex() ? m_device->getCurrentFrameId() : 0,
+      performSRGBConversion,
       rtOutput);
   }
 

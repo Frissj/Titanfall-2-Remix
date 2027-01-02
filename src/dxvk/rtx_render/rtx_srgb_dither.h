@@ -25,6 +25,7 @@
 #include "dxvk_context.h"
 #include "rtx_resources.h"
 #include "rtx_options.h"
+#include "rtx/pass/srgb_dither/srgb_dither.h"
 
 namespace dxvk {
 
@@ -41,6 +42,9 @@ namespace dxvk {
       Rc<RtxContext> ctx,
       const Resources::RaytracingOutput& rtOutput,
       bool performSRGBConversion);
+
+    // For a pass that does this step itself
+    static SRGBDitherArgs getArgs(const RtxContext& ctx, bool performSRGBConversion);
 
     void showImguiSettings();
 

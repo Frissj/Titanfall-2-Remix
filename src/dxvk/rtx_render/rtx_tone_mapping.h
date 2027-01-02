@@ -105,6 +105,7 @@ namespace dxvk {
       Rc<RtxContext> ctx,
       Rc<DxvkSampler> linearSampler,
       Rc<DxvkImageView> exposureView,
+      const Resources::RaytracingOutput& rtOutput,
       const Resources::Resource& inputBuffer,
       const Resources::Resource& colorBuffer,
       bool autoExposureEnabled,

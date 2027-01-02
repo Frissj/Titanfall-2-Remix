@@ -40,7 +40,6 @@
 #include <rtx_shaders/tonemapping_histogram.h>
 #include <rtx_shaders/tonemapping_tone_curve.h>
 #include <rtx_shaders/tonemapping_apply_tonemapping.h>
-#include <rtx_shaders/tonemapping_engine_colors.h>
 #include <rtx_shaders/psdt_analysis.h>
 #include <rtx_shaders/psdt_downsample.h>
 #include <rtx_shaders/psdt_state.h>
@@ -94,19 +93,8 @@ namespace dxvk {
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_SOURCE_INPUT)
         SAMPLER2D(TONEMAPPING_APPLY_PSDT_ILLUM_INPUT)
         RW_TEXTURE1D_READONLY(TONEMAPPING_APPLY_PSDT_STATE_INPUT)
-      END_PARAMETER()
-    };
-
-    class EngineColorsShader : public ManagedShader
-    {
-      SHADER_SOURCE(EngineColorsShader, VK_SHADER_STAGE_COMPUTE_BIT, tonemapping_engine_colors)
-
-      PUSH_CONSTANTS(EngineColorsArgs)
-
-      BEGIN_PARAMETER()
-        RW_TEXTURE2D(ENGINE_COLORS_COLOR_INPUT_OUTPUT)
-        SAMPLER3D(ENGINE_COLORS_VOLUME_INPUT)
-        TEXTURE2D(ENGINE_COLORS_SHARED_FLAGS_INPUT)
+        SAMPLER3D(TONEMAPPING_APPLY_ENGINE_VOLUME_INPUT)
+        TEXTURE2D(TONEMAPPING_APPLY_SHARED_FLAGS_INPUT)
       END_PARAMETER()
     };
 
@@ -495,7 +483,6 @@ namespace dxvk {
     HistogramShader::getShader();
     ToneCurveShader::getShader();
     ApplyTonemappingShader::getShader();
-    EngineColorsShader::getShader();
     // NV-DXVK [PSDT]: dispatched from the global tonemapper every frame it is
     // enabled, so warm them alongside the curve shaders.
     PsdtAnalysisShader::getShader();
@@ -1152,10 +1139,50 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
+  // The game's color correction (see EnginePostState), on the kinds of surface rtx.engineColorsOn names.
+  static EngineColorsArgs bindEngineColors(const Rc<RtxContext>& ctx, const Rc<DxvkSampler>& linearSampler, const Resources::RaytracingOutput& rtOutput) {
+    const EnginePostState& enginePost = EnginePostState::get();
+    const Rc<DxvkImageView> volume = enginePost.getCcVolume();
+    const std::string on = EngineColorsOptions::engineColorsOn();
+    EngineColorsArgs args = {};
+    args.groups = (on.find("sky") != std::string::npos ? engineColorsOnSky : 0u)
+                | (on.find("gun") != std::string::npos ? engineColorsOnGun : 0u)
+                | (on.find("world") != std::string::npos ? engineColorsOnWorld : 0u);
+    args.weight = volume != nullptr && enginePost.ccActive.load(std::memory_order_relaxed) ? enginePost.ccWeights[0] : 0.0f;
+
+    static float s_lastWeight = -1.0f;
+    static uint32_t s_lastGroups = 0u;
+    static const void* s_lastImage = nullptr;
+    const void* const image = volume != nullptr ? volume->image().ptr() : nullptr;
+    if (args.weight != s_lastWeight || args.groups != s_lastGroups || image != s_lastImage) {
+      s_lastWeight = args.weight;
+      s_lastGroups = args.groups;
+      s_lastImage = image;
+      Logger::info(str::format("[EngineColorCorrect] weight=", args.weight, " (of the others ", enginePost.ccWeights[1], ",", enginePost.ccWeights[2], ") image=", image, " on=", on,
+        " volume=", volume != nullptr ? volume->imageInfo().extent.width : 0u,
+        " format=", volume != nullptr ? uint32_t(volume->info().format) : 0u));
+    }
+    if (args.groups == 0u) {
+      args.weight = 0.0f;
+    }
+
+    float jitter[2];
+    ctx->getSceneManager().getCamera().getJittering(jitter);
+    args.jitter = vec2(jitter[0], jitter[1]);
+
+    const bool compacted = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+    ctx->bindResourceView(TONEMAPPING_APPLY_ENGINE_VOLUME_INPUT, args.weight > 0.0f ? volume : nullptr, nullptr);
+    ctx->bindResourceSampler(TONEMAPPING_APPLY_ENGINE_VOLUME_INPUT, linearSampler);
+    ctx->bindResourceView(TONEMAPPING_APPLY_SHARED_FLAGS_INPUT,
+      compacted ? rtOutput.m_downscaled.sharedFlagsDense.view(Resources::AccessType::Read) : rtOutput.m_downscaled.sharedFlags.view, nullptr);
+    return args;
+  }
+
   void DxvkToneMapping::dispatchApplyToneMapping(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
     Rc<DxvkImageView> exposureView,
+    const Resources::RaytracingOutput& rtOutput,
     const Resources::Resource& inputBuffer,
     const Resources::Resource& colorBuffer,
     bool autoExposureEnabled,
@@ -1245,52 +1272,9 @@ namespace dxvk {
       ctx->bindResourceView(TONEMAPPING_APPLY_PSDT_STATE_INPUT, m_psdtState.view, nullptr);
     }
 
+    pushArgs.engineColors = bindEngineColors(ctx, linearSampler, rtOutput);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, ApplyTonemappingShader::getShader());
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
-    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-  }
-
-  // The game's color correction (see EnginePostState), on the kinds of surface rtx.engineColorsOn names.
-  static void dispatchEngineColors(const Rc<RtxContext>& ctx, const Rc<DxvkSampler>& linearSampler, const Resources::RaytracingOutput& rtOutput) {
-    const EnginePostState& enginePost = EnginePostState::get();
-    const Rc<DxvkImageView> volume = enginePost.getCcVolume();
-    const std::string on = EngineColorsOptions::engineColorsOn();
-    EngineColorsArgs args = {};
-    args.groups = (on.find("sky") != std::string::npos ? engineColorsOnSky : 0u)
-                | (on.find("gun") != std::string::npos ? engineColorsOnGun : 0u)
-                | (on.find("world") != std::string::npos ? engineColorsOnWorld : 0u);
-    args.weight = volume != nullptr && enginePost.ccActive.load(std::memory_order_relaxed) ? enginePost.ccWeights[0] : 0.0f;
-
-    static float s_lastWeight = -1.0f;
-    static uint32_t s_lastGroups = 0u;
-    static const void* s_lastImage = nullptr;
-    const void* const image = volume != nullptr ? volume->image().ptr() : nullptr;
-    if (args.weight != s_lastWeight || args.groups != s_lastGroups || image != s_lastImage) {
-      s_lastWeight = args.weight;
-      s_lastGroups = args.groups;
-      s_lastImage = image;
-      Logger::info(str::format("[EngineColorCorrect] weight=", args.weight, " (of the others ", enginePost.ccWeights[1], ",", enginePost.ccWeights[2], ") image=", image, " on=", on,
-        " volume=", volume != nullptr ? volume->imageInfo().extent.width : 0u,
-        " format=", volume != nullptr ? uint32_t(volume->info().format) : 0u));
-    }
-    if (args.weight <= 0.0f || args.groups == 0u)
-      return;
-
-    ScopedGpuProfileZone(ctx, "Engine Colors");
-    float jitter[2];
-    ctx->getSceneManager().getCamera().getJittering(jitter);
-    args.jitter = vec2(jitter[0], jitter[1]);
-
-    const Resources::Resource& color = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
-    const VkExtent3D workgroups = util::computeBlockCount(color.view->imageInfo().extent, VkExtent3D { 16, 16, 1 });
-    const bool compacted = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
-    ctx->bindResourceView(ENGINE_COLORS_COLOR_INPUT_OUTPUT, color.view, nullptr);
-    ctx->bindResourceView(ENGINE_COLORS_VOLUME_INPUT, volume, nullptr);
-    ctx->bindResourceSampler(ENGINE_COLORS_VOLUME_INPUT, linearSampler);
-    ctx->bindResourceView(ENGINE_COLORS_SHARED_FLAGS_INPUT,
-      compacted ? rtOutput.m_downscaled.sharedFlagsDense.view(Resources::AccessType::Read) : rtOutput.m_downscaled.sharedFlags.view, nullptr);
-    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, EngineColorsShader::getShader());
-    ctx->pushConstants(0, sizeof(args), &args);
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
@@ -1320,7 +1304,9 @@ namespace dxvk {
     // NV-DXVK [PSDT]: has to happen before dispatchApplyToneMapping whatever the
     // operator, since the apply pass binds these unconditionally.
     ensurePsdtResources(ctx, inputColorBuffer.view->imageInfo().extent);
-    if (tonemappingEnabled()) {
+    // The other operators have a fixed curve. They read neither the histogram nor the tone curve made from it.
+    const bool needsHistogram = tonemappingEnabled() && (tonemapOperator() == TonemapOperator::None || psdtSelected());
+    if (needsHistogram) {
       dispatchHistogram(ctx, exposureView, inputColorBuffer, autoExposureEnabled);
       // NV-DXVK [PSDT]: strictly between these two. dispatchPsdt reads the
       // luminance histogram, and dispatchToneCurve zeroes it on its way out.
@@ -1328,10 +1314,9 @@ namespace dxvk {
       dispatchToneCurve(ctx);
     }
 
-    dispatchApplyToneMapping(ctx, linearSampler, exposureView, inputColorBuffer, rtOutput.m_finalOutput.resource(Resources::AccessType::Write), autoExposureEnabled, forceFinalizeWithACES);
-    dispatchEngineColors(ctx, linearSampler, rtOutput);
+    dispatchApplyToneMapping(ctx, linearSampler, exposureView, rtOutput, inputColorBuffer, rtOutput.m_finalOutput.resource(Resources::AccessType::Write), autoExposureEnabled, forceFinalizeWithACES);
 
-    m_resetState = false;
+    m_resetState = !needsHistogram;   // what was not kept up to date starts afresh
   }
 
   void DxvkToneMapping::dispatchFastToneMapping(

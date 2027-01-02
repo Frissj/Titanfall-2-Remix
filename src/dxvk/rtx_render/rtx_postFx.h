@@ -66,11 +66,13 @@ namespace dxvk {
     // Lens effects phase (chromatic aberration + vignette). Runs after tonemapping
     // so it operates on post-tonemap LDR data — these are display-space lens artifacts.
     // Reads and writes m_finalOutput in place.
-    void dispatchLensEffects(
+    // True when it ran. It then also did the last step, see DxvkSRGBDither.
+    bool dispatchLensEffects(
       Rc<RtxContext> ctx,
       Rc<DxvkSampler> linearSampler,
       const uvec2& mainCameraResolution,
       const uint32_t frameIdx,
+      bool performSRGBConversion,
       Resources::RaytracingOutput& rtOutput);
 
     void dispatchHighlighting(

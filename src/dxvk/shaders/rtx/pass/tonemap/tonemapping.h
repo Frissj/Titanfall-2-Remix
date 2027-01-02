@@ -51,9 +51,8 @@
 #define TONEMAPPING_APPLY_PSDT_ILLUM_INPUT                 6
 #define TONEMAPPING_APPLY_PSDT_STATE_INPUT                 7
 
-#define ENGINE_COLORS_COLOR_INPUT_OUTPUT                   0
-#define ENGINE_COLORS_VOLUME_INPUT                         1
-#define ENGINE_COLORS_SHARED_FLAGS_INPUT                   2
+#define TONEMAPPING_APPLY_ENGINE_VOLUME_INPUT              8
+#define TONEMAPPING_APPLY_SHARED_FLAGS_INPUT               9
 
 #define TONEMAPPING_TONE_CURVE_SAMPLE_COUNT               256
 
@@ -138,6 +137,17 @@ struct ToneMappingCurveArgs {
   uint pad2;
 };
 
+// What the game's color correction is applied to, see rtx.engineColorsOn.
+static const uint32_t engineColorsOnSky   = 1;
+static const uint32_t engineColorsOnGun   = 2;
+static const uint32_t engineColorsOnWorld = 4;
+
+struct EngineColorsArgs {
+  vec2 jitter;   // Of the camera, in pixels before upscaling.
+  float weight;  // Of the game's color correction volume. 0 turns it off.
+  uint groups;   // engineColorsOn*
+};
+
 struct ToneMappingApplyToneMappingArgs {
   uint toneMappingEnabled;
   uint debugMode; // If true shows from left to right: Reinhard (0-0.25), Heji Burgess-Dawson (0.25-0.5), and dynamic tone mappers (0.5-1) along with a tone curve on the same screen.
@@ -158,17 +168,8 @@ struct ToneMappingApplyToneMappingArgs {
   uint finalizeWithACES;
   uint useLegacyACES;
   uint tonemapOperator; // NV-DXVK: one of tonemapOperator* (0 = native dynamic curve)
-};
 
-// What the game's color correction is applied to, see rtx.engineColorsOn.
-static const uint32_t engineColorsOnSky   = 1;
-static const uint32_t engineColorsOnGun   = 2;
-static const uint32_t engineColorsOnWorld = 4;
-
-struct EngineColorsArgs {
-  vec2 jitter;   // Of the camera, in pixels before upscaling.
-  float weight;  // Of the game's color correction volume.
-  uint groups;   // engineColorsOn*
+  EngineColorsArgs engineColors;
 };
 
 struct FastToneMappingArgs {

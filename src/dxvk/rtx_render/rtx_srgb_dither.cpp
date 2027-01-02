@@ -57,6 +57,23 @@ namespace dxvk {
     RemixGui::Combo("Dither Mode", &ditherModeObject(), "Disabled\0Spatial\0Spatial + Temporal\0");
   }
 
+  SRGBDitherArgs DxvkSRGBDither::getArgs(const RtxContext& ctx, bool performSRGBConversion) {
+    SRGBDitherArgs pushArgs = {};
+    pushArgs.performSRGBConversion = performSRGBConversion;
+    switch (ditherMode()) {
+    case DitherMode::None: pushArgs.ditherMode = ditherModeNone; break;
+    case DitherMode::Spatial: pushArgs.ditherMode = ditherModeSpatialOnly; break;
+    case DitherMode::SpatialTemporal: pushArgs.ditherMode = ditherModeSpatialTemporal; break;
+    }
+    pushArgs.frameIndex = RtxOptions::rngSeedWithFrameIndex() ? ctx.getDevice()->getCurrentFrameId() : 0;
+    pushArgs.inversionAmount = std::clamp(DxvkPostFx::inversionAmount(), 0.0f, 1.0f);
+    pushArgs.inversionMode = DxvkPostFx::inversionMode() == DxvkPostFx::InversionMode::ThresholdInvert
+      ? inversionModeThresholdInvert
+      : inversionModeInvert;
+    pushArgs.inversionThreshold = DxvkPostFx::inversionThreshold();
+    return pushArgs;
+  }
+
   void DxvkSRGBDither::dispatch(
     Rc<RtxContext> ctx,
     const Resources::RaytracingOutput& rtOutput,
@@ -70,19 +87,7 @@ namespace dxvk {
 
     const VkExtent3D workgroups = util::computeBlockCount(inoutColorBuffer.view->imageInfo().extent, VkExtent3D{ 16, 16, 1 });
 
-    SRGBDitherArgs pushArgs = {};
-    pushArgs.performSRGBConversion = performSRGBConversion;
-    switch (ditherMode()) {
-    case DitherMode::None: pushArgs.ditherMode = ditherModeNone; break;
-    case DitherMode::Spatial: pushArgs.ditherMode = ditherModeSpatialOnly; break;
-    case DitherMode::SpatialTemporal: pushArgs.ditherMode = ditherModeSpatialTemporal; break;
-    }
-    pushArgs.frameIndex = RtxOptions::rngSeedWithFrameIndex() ? ctx->getDevice()->getCurrentFrameId() : 0;
-    pushArgs.inversionAmount = std::clamp(DxvkPostFx::inversionAmount(), 0.0f, 1.0f);
-    pushArgs.inversionMode = DxvkPostFx::inversionMode() == DxvkPostFx::InversionMode::ThresholdInvert
-      ? inversionModeThresholdInvert
-      : inversionModeInvert;
-    pushArgs.inversionThreshold = DxvkPostFx::inversionThreshold();
+    const SRGBDitherArgs pushArgs = getArgs(*ctx, performSRGBConversion);
 
     ctx->bindResourceView(SRGB_DITHER_BLUE_NOISE_TEXTURE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);
     ctx->bindResourceView(SRGB_DITHER_COLOR_INPUT_OUTPUT, inoutColorBuffer.view, nullptr);

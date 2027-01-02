@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "rtx/pass/post_fx/post_fx.h"
+#include "rtx/pass/srgb_dither/srgb_dither.slangh"
 
 layout(binding = POST_FX_INPUT)
 Sampler2D InColorSampler;
@@ -27,8 +28,11 @@ Sampler2D InColorSampler;
 layout(binding = POST_FX_OUTPUT)
 RWTexture2D<float4> OutColorTexture;
 
+layout(binding = POST_FX_LENS_BLUE_NOISE_INPUT)
+Texture2DArray BlueNoise;
+
 layout(push_constant)
-ConstantBuffer<PostFxArgs> cb;
+ConstantBuffer<PostFxLensArgs> args;
 
 float3 calculateColorFringe(const uint2  pixelPos,
                             const uint2  imageSize,
@@ -74,6 +78,7 @@ float calculateVignetteAttenuation(const uint2  pixelPos,
 [numthreads(POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1)]
 void main(uint2 pixelPos : SV_DispatchThreadID)
 {
+  const PostFxArgs cb = args.lens;
   if (any(pixelPos >= cb.imageSize))
   {
     return;
@@ -87,5 +92,5 @@ void main(uint2 pixelPos : SV_DispatchThreadID)
   result *= calculateVignetteAttenuation(pixelPos, cb.imageSize, cb.invImageSize, cb.vignetteIntensity, cb.vignetteRadius, cb.vignetteSoftness);
 
   // Write back to final display texture
-  OutColorTexture[pixelPos] = float4(result, 1.0f);
+  OutColorTexture[pixelPos] = float4(encodeAndDither(result, pixelPos, args.output), 1.0f);
 }

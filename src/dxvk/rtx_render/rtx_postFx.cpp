@@ -30,6 +30,7 @@
 
 #include <rtx_shaders/post_fx.h>
 #include "rtx_engine_post_state.h"
+#include "rtx_srgb_dither.h"
 #include "rtx_game_particles.h"
 #include "rtx_engine_fog.h"
 #include <rtx_shaders/post_fx_game_particles.h>
@@ -53,11 +54,12 @@ namespace dxvk {
     {
       SHADER_SOURCE(PostFxShader, VK_SHADER_STAGE_COMPUTE_BIT, post_fx)
 
-      PUSH_CONSTANTS(PostFxArgs)
+      PUSH_CONSTANTS(PostFxLensArgs)
 
       BEGIN_PARAMETER()
         SAMPLER2D(POST_FX_INPUT)
         RW_TEXTURE2D(POST_FX_OUTPUT)
+        TEXTURE2DARRAY(POST_FX_LENS_BLUE_NOISE_INPUT)
       END_PARAMETER()
     };
 
@@ -303,9 +305,9 @@ namespace dxvk {
   }
 
   void dispatchPostLensEffects(
-    Rc<DxvkContext> ctx,
+    Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
-    const PostFxArgs& postFxArgs,
+    const PostFxLensArgs& postFxArgs,
     const VkExtent3D& workgroups,
     const Resources::Resource& postFxLensEffectInput,
     const Resources::Resource& postFxLensEffectOutput)
@@ -317,6 +319,7 @@ namespace dxvk {
     ctx->bindResourceView(POST_FX_INPUT, postFxLensEffectInput.view, nullptr);
     ctx->bindResourceSampler(POST_FX_INPUT, linearSampler);
     ctx->bindResourceView(POST_FX_OUTPUT, postFxLensEffectOutput.view, nullptr);
+    ctx->bindResourceView(POST_FX_LENS_BLUE_NOISE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);
 
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxShader::getShader());
 
@@ -743,18 +746,16 @@ namespace dxvk {
     rtOutput.presentPostFxIntermediate();
   }
 
-  void DxvkPostFx::dispatchLensEffects(
+  bool DxvkPostFx::dispatchLensEffects(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
     const uvec2& mainCameraResolution,
     const uint32_t frameIdx,
+    bool performSRGBConversion,
     Resources::RaytracingOutput& rtOutput)
   {
-    if (!enable()) {
-      return;
-    }
     if (!isChromaticAberrationEnabled() && !isVignetteEnabled()) {
-      return;
+      return false;
     }
 
     ScopedGpuProfileZone(ctx, "PostFx Lens Effects");
@@ -780,10 +781,11 @@ namespace dxvk {
 
     const Resources::Resource& postFxIntermediateTexture =
       rtOutput.m_postFxIntermediateTexture.resource(Resources::AccessType::Write);
-    dispatchPostLensEffects(ctx, linearSampler, postFxArgs, workgroups,
+    dispatchPostLensEffects(ctx, linearSampler, { postFxArgs, DxvkSRGBDither::getArgs(*ctx, performSRGBConversion) }, workgroups,
                             inOutColorTexture, postFxIntermediateTexture);
 
     rtOutput.presentPostFxIntermediate();
+    return true;
   }
 
   namespace {

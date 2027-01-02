@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include "rtx/pass/srgb_dither/srgb_dither.h"
+
 #define POST_FX_MOTION_BLUR_PREFILTER_PRIMARY_SURFACE_FLAGS_INPUT           0
 #define POST_FX_MOTION_BLUR_PREFILTER_PRIMARY_SURFACE_FLAGS_FILTERED_OUTPUT 1
 
@@ -35,6 +37,7 @@
 
 #define POST_FX_INPUT  0
 #define POST_FX_OUTPUT 1
+#define POST_FX_LENS_BLUE_NOISE_INPUT 2
 
 #define POST_FX_HIGHLIGHT_INPUT                       0
 #define POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT        1
@@ -151,6 +154,12 @@ struct PostFxArgs {
   bool   enableMotionBlurEmissive;
   float  jitterStrength;
   float  motionBlurDlfgDeduction;
+};
+
+// The lens effects also do the last step of the frame.
+struct PostFxLensArgs {
+  PostFxArgs lens;
+  SRGBDitherArgs output;
 };
 
 struct PostFxMotionBlurPrefilterArgs {
