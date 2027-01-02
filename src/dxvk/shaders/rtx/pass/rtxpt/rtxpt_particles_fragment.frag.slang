@@ -124,7 +124,9 @@ Sheet twoTextures(const Surface surface, const OpaqueSurfaceMaterial material, c
   if (reach > 0.0f)
   {
     const int2 pixel = clamp(int2(input.position.xy * cb.upscaleFactor + args.jitter), int2(0), int2(cb.camera.resolution) - 1);
-    const float behind = max(abs(SceneViewZ.Load(int3(pixel, 0))) - input.light.w, 0.0f);
+    const float scene = abs(SceneViewZ.Load(int3(pixel, 0)));
+    // Nothing for what is in front, which the edges of it would show (see visibility, and the margin there)
+    const float behind = input.light.w < scene * 1.005f ? max(scene - input.light.w, 0.0f) : reach;
     sheet.glow += min(root * root * 25.0f * float3(glow2.volumetricAttenuationCoefficient)
                       * pow(1.0f - saturate(behind / reach), max(float(glow2.singleScatteringAlbedo.y), 1e-3f)), float3(5.0f));
   }

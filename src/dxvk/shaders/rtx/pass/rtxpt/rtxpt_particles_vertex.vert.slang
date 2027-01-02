@@ -47,6 +47,12 @@ ParticleVertex main(uint vertexId : SV_VertexID)
   ParticleVertex result;
   result.toPoint = position - args.cameraPosition;
   result.normal = safeNormalize(cross(corners[1] - corners[0], corners[2] - corners[0]), float3(0.0f, 0.0f, 1.0f));
+  if (surface.normalBufferIndex != BINDING_INDEX_INVALID && !surface.isParticle)
+  {
+    // The mesh's own, as the game's fades and light use, on the side that the triangle faces
+    const float3 own = loadNormal(surface, index, result.normal);
+    result.normal = dot(own, result.normal) < 0.0f ? -own : own;
+  }
   const float4 inView = mul(cb.camera.translatedWorldToView, float4(result.toPoint, 1.0f));
   result.position = mul(cb.camera.viewToProjection, inView);
   result.position.z = 0.5f * result.position.w;   // always between near and far; the pixel shader compares the distance
