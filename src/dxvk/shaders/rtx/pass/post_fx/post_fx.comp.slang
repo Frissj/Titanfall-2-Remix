@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "rtx/pass/post_fx/post_fx.h"
+#include "rtx/pass/dof/dof.slangh"
 #include "rtx/pass/srgb_dither/srgb_dither.slangh"
 
 layout(binding = POST_FX_INPUT)
@@ -31,8 +32,11 @@ RWTexture2D<float4> OutColorTexture;
 layout(binding = POST_FX_LENS_BLUE_NOISE_INPUT)
 Texture2DArray BlueNoise;
 
+layout(binding = POST_FX_LENS_VIEW_Z_INPUT)
+Sampler2D<float> PrimaryLinearViewZ;
+
 layout(push_constant)
-ConstantBuffer<PostFxLensArgs> args;
+ConstantBuffer<PostFxLensArgs> cb;
 
 float3 calculateColorFringe(const uint2  pixelPos,
                             const uint2  imageSize,
@@ -78,7 +82,6 @@ float calculateVignetteAttenuation(const uint2  pixelPos,
 [numthreads(POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1)]
 void main(uint2 pixelPos : SV_DispatchThreadID)
 {
-  const PostFxArgs cb = args.lens;
   if (any(pixelPos >= cb.imageSize))
   {
     return;
@@ -88,9 +91,12 @@ void main(uint2 pixelPos : SV_DispatchThreadID)
   // 1. Chromatic Aberration
   result = calculateColorFringe(pixelPos, cb.imageSize, cb.invImageSize, cb.chromaticAberrationScale, cb.chromaticCenterAttenuationAmount);
 
-  // 2. Vignette
+  // 2. Depth of field. What it blurs shows no colour fringe.
+  result = applyDepthOfField(result, (float2(pixelPos) + 0.5f) * cb.invImageSize, cb.invImageSize, cb.dof, InColorSampler, PrimaryLinearViewZ);
+
+  // 3. Vignette
   result *= calculateVignetteAttenuation(pixelPos, cb.imageSize, cb.invImageSize, cb.vignetteIntensity, cb.vignetteRadius, cb.vignetteSoftness);
 
   // Write back to final display texture
-  OutColorTexture[pixelPos] = float4(encodeAndDither(result, pixelPos, args.output), 1.0f);
+  OutColorTexture[pixelPos] = float4(encodeAndDither(result, pixelPos, cb.output), 1.0f);
 }

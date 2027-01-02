@@ -625,7 +625,6 @@ namespace dxvk {
     void dispatchToneMapping(const Resources::RaytracingOutput& rtOutput, bool updateAutoExposure = true);
     void dispatchAutoExposurePlus(const Resources::RaytracingOutput& rtOutput);
     void dispatchBloom(const Resources::RaytracingOutput& rtOutput);
-    void dispatchDepthOfField(Resources::RaytracingOutput& rtOutput);
     void dispatchPostFxMotionBlur(Resources::RaytracingOutput& rtOutput);
     bool dispatchPostFxLensEffects(Resources::RaytracingOutput& rtOutput, bool performSRGBConversion);
     void dispatchSRGBDither(const Resources::RaytracingOutput& rtOutput, bool performSRGBConversion);

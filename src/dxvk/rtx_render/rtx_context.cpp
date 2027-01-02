@@ -3317,16 +3317,11 @@ namespace dxvk {
         ONCE(Logger::info(str::format("[OutputEncode] targetFmt=", targetImage != nullptr ? uint32_t(targetImage->info().format) : 0u,
           " targetEncodesSrgb=", targetEncodesSrgb, " performSRGBConversion=", performSRGBConversion)));
 
-        // Lens effects (chromatic aberration, vignette) run AFTER tonemapping. They are
+        // Lens effects (depth of field, chromatic aberration, vignette) run AFTER tonemapping. They are
         // display-space artifacts so they operate on post-tonemap LDR data. They do the output pass's work as well.
         if (!dispatchPostFxLensEffects(rtOutput, performSRGBConversion)) {
           dispatchSRGBDither(rtOutput, performSRGBConversion);
         }
-
-        // NV-DXVK [engine-post DoF, Route B]: depth of field on the tonemapped
-        // image (matches the host game, whose DoF runs on the post-tonemap frame),
-        // recomputing circle-of-confusion from the path-traced depth.
-        dispatchDepthOfField(rtOutput);
 
         if (captureScreenImage) {
           if (m_common->metaDebugView().debugViewIdx() == DEBUG_VIEW_DISABLED) {
@@ -8126,21 +8121,6 @@ namespace dxvk {
     captureTonemapProbe(rtOutput);
   }
 
-  void RtxContext::dispatchDepthOfField(Resources::RaytracingOutput& rtOutput) {
-    ScopedCpuProfileZone();
-    DxvkDepthOfField& dof = m_common->metaDepthOfField();
-    if (!dof.isActive()) {
-      return;
-    }
-
-    this->spillRenderPass(false);
-    this->unbindComputePipeline();
-
-    dof.dispatch(this,
-      getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
-      rtOutput);
-  }
-
   void RtxContext::dispatchAutoExposurePlus(const Resources::RaytracingOutput& rtOutput) {
     ScopedCpuProfileZone();
 
@@ -8215,11 +8195,8 @@ namespace dxvk {
   bool RtxContext::dispatchPostFxLensEffects(Resources::RaytracingOutput& rtOutput, bool performSRGBConversion) {
     ScopedCpuProfileZone();
     DxvkPostFx& postFx = m_common->metaPostFx();
-    const RtCamera& mainCamera = getSceneManager().getCamera();
     return postFx.dispatchLensEffects(this,
       getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
-      mainCamera.getShaderConstants().resolution,
-      RtxOptions::rngSeedWithFrameIndex() ? m_device->getCurrentFrameId() : 0,
       performSRGBConversion,
       rtOutput);
   }

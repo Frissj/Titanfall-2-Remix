@@ -21,6 +21,7 @@
 */
 #pragma once
 
+#include "rtx/pass/dof/dof.h"
 #include "rtx/pass/srgb_dither/srgb_dither.h"
 
 #define POST_FX_MOTION_BLUR_PREFILTER_PRIMARY_SURFACE_FLAGS_INPUT           0
@@ -38,6 +39,7 @@
 #define POST_FX_INPUT  0
 #define POST_FX_OUTPUT 1
 #define POST_FX_LENS_BLUE_NOISE_INPUT 2
+#define POST_FX_LENS_VIEW_Z_INPUT 3
 
 #define POST_FX_HIGHLIGHT_INPUT                       0
 #define POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT        1
@@ -139,15 +141,7 @@ struct PostFxArgs {
   bool   enableMotionBlurNoiseSample;
   float  motionBlurMinimumVelocityThresholdInPixel;
 
-  // Chromatic Aberration
-  float2 chromaticAberrationScale;
-  float  chromaticCenterAttenuationAmount;
   float  exposureFraction;
-  
-  // Vignette
-  float  vignetteIntensity;
-  float  vignetteRadius;
-  float  vignetteSoftness;
   uint   frameIdx;
 
   float  motionBlurDynamicDeduction;
@@ -156,9 +150,19 @@ struct PostFxArgs {
   float  motionBlurDlfgDeduction;
 };
 
-// The lens effects also do the last step of the frame.
+// Depth of field, chromatic aberration, vignette, and the last step of the frame.
 struct PostFxLensArgs {
-  PostFxArgs lens;
+  uint2  imageSize;
+  float2 invImageSize;
+
+  float2 chromaticAberrationScale;
+  float  chromaticCenterAttenuationAmount;
+
+  float  vignetteIntensity;
+  float  vignetteRadius;
+  float  vignetteSoftness;
+
+  DepthOfFieldArgs dof;
   SRGBDitherArgs output;
 };
 

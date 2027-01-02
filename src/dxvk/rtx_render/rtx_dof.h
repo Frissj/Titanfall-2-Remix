@@ -21,41 +21,16 @@
 */
 #pragma once
 
-#include "dxvk_include.h"
-#include "dxvk_context.h"
-#include "rtx_resources.h"
+#include "rtx_option.h"
+#include "rtx/pass/dof/dof.h"
 
 namespace dxvk {
 
-  class DxvkDevice;
-
-  // NV-DXVK [engine-post DoF, Route B]: depth of field that recomputes circle of
-  // confusion from Remix's path-traced depth (m_primaryLinearViewZ) and applies a
-  // CoC-weighted gather blur to the final tonemapped image. Triggered on/off by the
-  // host game's DoF state (EnginePostState::dofActive, harvested from CBufEnginePost)
-  // so it only blurs during the game's DoF moments (cinematics), unless alwaysOn.
-  class DxvkDepthOfField : public RtxPass {
-
-  public:
-    explicit DxvkDepthOfField(DxvkDevice* device);
-    ~DxvkDepthOfField();
-
-    DxvkDepthOfField(const DxvkDepthOfField&) = delete;
-    DxvkDepthOfField(DxvkDepthOfField&&) noexcept = delete;
-    DxvkDepthOfField& operator=(const DxvkDepthOfField&) = delete;
-    DxvkDepthOfField& operator=(DxvkDepthOfField&&) noexcept = delete;
-
-    void dispatch(
-      Rc<RtxContext> ctx,
-      Rc<DxvkSampler> linearSampler,
-      Resources::RaytracingOutput& rtOutput);
-
-    void showImguiSettings();
-
-  private:
-    virtual bool isEnabled() const override;
-
-    Rc<vk::DeviceFn> m_vkd;
+  // Depth of field from the path-traced depth, with the host game's own parameters (EnginePostState::dof).
+  // The lens effects draw it, see DxvkPostFx::dispatchLensEffects.
+  struct DxvkDepthOfField {
+    // maxBlurRadius is 0 when there is none.
+    static DepthOfFieldArgs getArgs(uint32_t imageWidth);
 
     RTX_OPTION("rtx.dof", bool, enable, true,
                "Depth of field recomputed from Remix's path-traced depth, blended like the host game's DoF. Only blurs when the game's DoF is active (e.g. cinematics) unless rtx.dof.alwaysOn is set.");

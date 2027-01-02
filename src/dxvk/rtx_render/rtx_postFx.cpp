@@ -31,6 +31,7 @@
 #include <rtx_shaders/post_fx.h>
 #include "rtx_engine_post_state.h"
 #include "rtx_srgb_dither.h"
+#include "rtx_dof.h"
 #include "rtx_game_particles.h"
 #include "rtx_engine_fog.h"
 #include <rtx_shaders/post_fx_game_particles.h>
@@ -60,6 +61,7 @@ namespace dxvk {
         SAMPLER2D(POST_FX_INPUT)
         RW_TEXTURE2D(POST_FX_OUTPUT)
         TEXTURE2DARRAY(POST_FX_LENS_BLUE_NOISE_INPUT)
+        SAMPLER2D(POST_FX_LENS_VIEW_Z_INPUT)
       END_PARAMETER()
     };
 
@@ -309,6 +311,7 @@ namespace dxvk {
     Rc<DxvkSampler> linearSampler,
     const PostFxLensArgs& postFxArgs,
     const VkExtent3D& workgroups,
+    const Resources::Resource& linearViewZ,
     const Resources::Resource& postFxLensEffectInput,
     const Resources::Resource& postFxLensEffectOutput)
   {
@@ -319,6 +322,8 @@ namespace dxvk {
     ctx->bindResourceView(POST_FX_INPUT, postFxLensEffectInput.view, nullptr);
     ctx->bindResourceSampler(POST_FX_INPUT, linearSampler);
     ctx->bindResourceView(POST_FX_OUTPUT, postFxLensEffectOutput.view, nullptr);
+    ctx->bindResourceView(POST_FX_LENS_VIEW_Z_INPUT, linearViewZ.view, nullptr);
+    ctx->bindResourceSampler(POST_FX_LENS_VIEW_Z_INPUT, linearSampler);
     ctx->bindResourceView(POST_FX_LENS_BLUE_NOISE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);
 
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PostFxShader::getShader());
@@ -749,39 +754,37 @@ namespace dxvk {
   bool DxvkPostFx::dispatchLensEffects(
     Rc<RtxContext> ctx,
     Rc<DxvkSampler> linearSampler,
-    const uvec2& mainCameraResolution,
-    const uint32_t frameIdx,
     bool performSRGBConversion,
     Resources::RaytracingOutput& rtOutput)
   {
-    if (!isChromaticAberrationEnabled() && !isVignetteEnabled()) {
+    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
+    const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;
+    const DepthOfFieldArgs dof = DxvkDepthOfField::getArgs(inputSize.width);
+    if (!isChromaticAberrationEnabled() && !isVignetteEnabled() && dof.maxBlurRadius <= 0.0f) {
       return false;
     }
 
     ScopedGpuProfileZone(ctx, "PostFx Lens Effects");
     ctx->setFramePassStage(RtxFramePassStage::PostFX);
 
-    const Resources::Resource& inOutColorTexture = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
-    const VkExtent3D& inputSize = inOutColorTexture.image->info().extent;
     const VkExtent3D workgroups = util::computeBlockCount(inputSize, VkExtent3D { POST_FX_TILE_SIZE , POST_FX_TILE_SIZE, 1 } );
 
-    PostFxArgs postFxArgs = {};
+    PostFxLensArgs postFxArgs = {};
     postFxArgs.imageSize = { (uint)inputSize.width, (uint)inputSize.height };
     postFxArgs.invImageSize = { 1.0f / (float) inputSize.width, 1.0f / (float) inputSize.height };
-    postFxArgs.invMainCameraResolution = float2(1.0f / (float)mainCameraResolution.x, 1.0f / (float)mainCameraResolution.y);
-    postFxArgs.inputOverOutputViewSize = float2((float)mainCameraResolution.x * postFxArgs.invImageSize.x, (float)mainCameraResolution.y * postFxArgs.invImageSize.y);
-    postFxArgs.frameIdx = frameIdx;
     postFxArgs.chromaticCenterAttenuationAmount = chromaticCenterAttenuationAmount();
     postFxArgs.chromaticAberrationScale = calculateChromaticAberrationScale(isChromaticAberrationEnabled() ? chromaticAberrationAmount() : 0.0f);
     postFxArgs.vignetteIntensity = isVignetteEnabled() ? vignetteIntensity() : 0.0f;
     postFxArgs.vignetteRadius = vignetteRadius();
     postFxArgs.vignetteSoftness = vignetteSoftness();
+    postFxArgs.dof = dof;
+    postFxArgs.output = DxvkSRGBDither::getArgs(*ctx, performSRGBConversion);
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
     const Resources::Resource& postFxIntermediateTexture =
       rtOutput.m_postFxIntermediateTexture.resource(Resources::AccessType::Write);
-    dispatchPostLensEffects(ctx, linearSampler, { postFxArgs, DxvkSRGBDither::getArgs(*ctx, performSRGBConversion) }, workgroups,
+    dispatchPostLensEffects(ctx, linearSampler, postFxArgs, workgroups, rtOutput.m_downscaled.primaryLinearViewZ,
                             inOutColorTexture, postFxIntermediateTexture);
 
     rtOutput.presentPostFxIntermediate();

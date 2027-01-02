@@ -1,0 +1,61 @@
+/*
+* Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/dof/dof.h"
+
+// Golden-angle spiral for an even disk distribution without precomputed kernels.
+static const float kGoldenAngle = 2.39996323f;
+
+// How far a point is blurred, in pixels, as the game's own pass computes it (fxc disasm of FS_ec047dec): the linear view
+// depth picks a (scale, bias) pair by whether it is nearer than nearDepthEnd, then saturate(depth * scale + bias).
+// The game's usual values blur what is right before the eye, such as the back of the gun, and nothing else.
+float blurRadius(const float viewZ, const DepthOfFieldArgs args)
+{
+  const float2 ramp = abs(viewZ) < args.nearDepthEnd ? args.nearRamp : args.farRamp;
+  return saturate(abs(viewZ) * ramp.x + ramp.y) * args.maxBlurRadius;
+}
+
+float3 applyDepthOfField(const float3 sharp, const float2 uv, const float2 invImageSize, const DepthOfFieldArgs args,
+                         const Sampler2D colorImage, const Sampler2D<float> viewZImage)
+{
+  const float centerRadius = blurRadius(viewZImage.SampleLevel(uv, 0), args);
+  if (centerRadius < 0.5f)
+  {
+    return sharp;
+  }
+
+  float3 sum = sharp;
+  float weights = 1.0f;
+  for (uint i = 1; i <= args.numTaps; i++)
+  {
+    const float radius = centerRadius * sqrt(float(i) / float(args.numTaps));   // even disk coverage
+    const float angle = float(i) * kGoldenAngle;
+    const float2 tapUv = uv + float2(cos(angle), sin(angle)) * radius * invImageSize;
+
+    // Only what is itself blurred this far may spread here, or sharp things would bleed into the blur.
+    const float weight = saturate(blurRadius(viewZImage.SampleLevel(tapUv, 0), args) - radius + 1.0f);
+    sum += colorImage.SampleLevel(tapUv, 0).rgb * weight;
+    weights += weight;
+  }
+  return sum / weights;
+}

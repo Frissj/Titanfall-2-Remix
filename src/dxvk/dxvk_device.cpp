@@ -718,7 +718,6 @@ namespace dxvk {
     m_localToneMapping(device),
     m_autoExposurePlus(device),
     m_bloom(device),
-    m_depthOfField(device),
     m_geometryUtils(device),
     m_imageUtils(device),
     m_postFx(device),

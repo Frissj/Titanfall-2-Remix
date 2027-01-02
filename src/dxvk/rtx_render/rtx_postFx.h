@@ -70,8 +70,6 @@ namespace dxvk {
     bool dispatchLensEffects(
       Rc<RtxContext> ctx,
       Rc<DxvkSampler> linearSampler,
-      const uvec2& mainCameraResolution,
-      const uint32_t frameIdx,
       bool performSRGBConversion,
       Resources::RaytracingOutput& rtOutput);
 
