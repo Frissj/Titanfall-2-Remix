@@ -60,7 +60,8 @@ struct RtxptArgs
   uint frameIdx;
 
   vec2 jitter;      // of the traced picture, in its pixels
-  vec2 pad;
+  uint hasParticles;
+  uint pad;
 };
 
 // rtxpt_particles: one draw per mesh of cards

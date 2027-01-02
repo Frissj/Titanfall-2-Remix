@@ -31,6 +31,7 @@ namespace dxvk {
     RTX_OPTION("rtx.rtxpt", bool, lampGrid, true, "RTXPT: compares lamps that reach the lit spot, not any in the level. Less noise, same light.");
     RTX_OPTION("rtx.rtxpt", bool, gameFog, true, "RTXPT: the game's own distance fog, which is also most of the sky.");
     RTX_OPTION("rtx.rtxpt", bool, particles, true, "RTXPT: draws smoke, fire, sparks and light sheets over the picture.");
+    RTX_OPTION("rtx.rtxpt", bool, particleReflections, true, "RTXPT: smooth surfaces mirror smoke, fire, sparks and light sheets.");
 
   private:
     Rc<DxvkBuffer> m_constants;

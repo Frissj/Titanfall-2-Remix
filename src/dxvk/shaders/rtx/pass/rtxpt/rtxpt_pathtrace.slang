@@ -66,7 +66,108 @@ ConstantBuffer<RtxptArgs> args;
 layout(binding = RTXPT_BINDING_LAMP_GRID)
 StructuredBuffer<uint2> LampGrid;
 
+layout(binding = RTXPT_BINDING_LIGHT_VOLUME)
+StructuredBuffer<float4> LightVolume;
+
 #include "rtx/pass/rtxpt/rtxpt_bridge.slangh"
+#include "rtx/pass/rtxpt/rtxpt_light_at.slangh"
+
+// What a reflection sees of the particles and see-through sheets in front of what it hits. The ray finds them in any
+// order, so together they cover what they would in the right one, and show the average of their colours.
+// ponytail: sheets that move or fade by formulas of their own (shields, unlit sheets) show their plain texture.
+void crossSheets(inout PathState path, RayDesc ray, const float hitDistance)
+{
+  float3 lit = float3(0.0f);
+  float3 glow = float3(0.0f);
+  float cover = 0.0f;
+  float through = 1.0f;
+  float middle = 0.0f;
+  const float firstDistance = length(ray.Origin - args.cameraPosition);
+
+  ray.TMax = hitDistance;
+  RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE> query;
+  query.TraceRayInline(unorderedTLAS, RAY_FLAG_NONE, OBJECT_MASK_UNORDERED_ALL_GEOMETRY, ray);
+  for (uint left = 64; left > 0 && query.Proceed() && through > 0.01f; left--)
+  {
+    const Surface surface = surfaces[(query.CandidateInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + query.CandidateGeometryIndex()];
+    if (surface.isDecal)
+    {
+      continue;
+    }
+    const float distance = query.CandidateTriangleRayT();
+    const uint primitiveIndex = query.CandidatePrimitiveIndex();
+    const float2 barycentrics = query.CandidateTriangleBarycentrics();
+    const OpaqueSurfaceMaterial material = reinterpret<OpaqueSurfaceMaterial>(surfaceMaterials[surface.surfaceMaterialIndex]);
+    float3 body, own;
+    float opacity;
+    SubsurfaceMaterial layer2 = (SubsurfaceMaterial)0;
+    if (materialHasLook(material))
+    {
+      layer2 = reinterpret<SubsurfaceMaterial>(surfaceMaterialExtensions[uint(material.cloudMaskTextureIndex)]);
+    }
+    if (float(layer2.maxSampleRadius) == -16384.0f)   // kFireCard in rtxpt_particles_fragment.frag.slang, where the formula is explained
+    {
+      const SubsurfaceMaterial layer1 = reinterpret<SubsurfaceMaterial>(surfaceMaterialExtensions[uint(material.screenSpaceEmissiveMaskTextureIndex)]);
+      const SamplerState textureSampler = samplers[nonuniformEXT(uint(material.samplerIndex))];
+      const uint3 idx = triangleIndices(surface, primitiveIndex);
+      const float3 bary = float3(1.0f - barycentrics.x - barycentrics.y, barycentrics);
+      // A buffer or texture that is not there must not be read: the GPU stops.
+      if (surface.texcoordBufferIndex == BINDING_INDEX_INVALID || material.albedoOpacityTextureIndex == BINDING_INDEX_INVALID)
+      {
+        continue;
+      }
+      const float2 uv = loadTexcoord(surface, idx.x) * bary.x + loadTexcoord(surface, idx.y) * bary.y + loadTexcoord(surface, idx.z) * bary.z;
+      float4 vertexColor = float4(1.0f);
+      if (surface.color0BufferIndex != BINDING_INDEX_INVALID)
+      {
+        vertexColor = loadVertexColor(surface, idx.x) * bary.x + loadVertexColor(surface, idx.y) * bary.y + loadVertexColor(surface, idx.z) * bary.z;
+      }
+      float4 color = textures[nonuniformEXT(uint(material.albedoOpacityTextureIndex))].SampleLevel(textureSampler, uv, 1.0f);
+      if (layer2.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
+      {
+        color.rgb = textures[nonuniformEXT(uint(layer2.subsurfaceTransmittanceTextureIndex))].SampleLevel(textureSampler, float2(color.a), 0).rgb;
+      }
+      opacity = saturate(color.a * vertexColor.a);
+      const float3 all = color.rgb * vertexColor.rgb * vertexColor.rgb * float3(layer1.volumetricAttenuationCoefficient);
+      const bool additive = float(layer2.volumetricAnisotropy) > 0.0f;
+      body = additive ? float3(0.0f) : all / max(max(all.r, max(all.g, all.b)), 1.0f);
+      own = (all - body) * opacity;
+      body *= opacity;
+      opacity = additive ? 0.0f : opacity;
+    }
+    else
+    {
+      const GamePoint hit = loadPoint(surface, primitiveIndex, barycentrics, ray.Direction,
+                                      2.0f * cb.screenSpacePixelSpreadHalfAngle * (firstDistance + distance), false);
+      if (isClipped(surface, hit.position, 0.5f))
+      {
+        continue;
+      }
+      const GameMaterial found = loadMaterial(surface, hit);
+      const bool isLight = surfaceIsEngineAdditive(surface) || surface.isAdditiveBlend || surface.isEmissiveBlend;
+      body = isLight ? float3(0.0f) : found.albedo * found.colorOpacity;
+      own = (found.emission + (isLight ? found.albedo : float3(0.0f))) * found.opacity;
+      opacity = isLight ? 0.0f : found.opacity;
+    }
+    lit += body;
+    glow += own;
+    cover += opacity;
+    middle += opacity * distance;
+    through *= 1.0f - opacity;
+  }
+
+  if (cover == 0.0f && all(glow == 0.0f))
+  {
+    return;
+  }
+  float3 light = glow * sqrt(through);   // half of what covers is in front of it, on average
+  if (cover > 0.0f)
+  {
+    light += lit * lightAt(ray.Origin + ray.Direction * (middle / cover)) * ((1.0f - through) / cover);
+  }
+  path.SetL(path.GetL() + float4(path.GetThp() * light, 0.0f));
+  path.SetThp(path.GetThp() * through);
+}
 
 void nextHit(inout PathState path, const PathTracer::WorkingContext context)
 {
@@ -89,6 +190,12 @@ void nextHit(inout PathState path, const PathTracer::WorkingContext context)
     {
       query.CommitNonOpaqueTriangleHit();
     }
+  }
+
+  // 10: a roughness of about 0.4. Whatever is rougher shows no smoke that anyone could tell.
+  if (args.hasParticles != 0 && path.getVertexIndex() == 1 && (pdf == 0.0f || pdf > 10.0f))
+  {
+    crossSheets(path, ray, query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax);
   }
 
   if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)

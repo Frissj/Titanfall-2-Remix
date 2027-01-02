@@ -1,4 +1,8 @@
 #include "rtx/pass/rtxpt/rtxpt_particles.slangh"
+#include "rtx/pass/rtxpt/rtxpt_light_at.slangh"
+
+layout(binding = RTXPT_BINDING_SKY_PROBE)
+SamplerCube<float3> SkyProbe;
 
 // The kinds of sheet, by the mark in their second extension. The formulas are those of
 // opaque_surface_material_interaction.slangh, the fields are listed in rtx_uv_distortion.h.
@@ -44,8 +48,37 @@ float3 limitLight(const float3 color)
   return color * (most / max(brightestOf(color), most));
 }
 
+// What glass mirrors: one ray, and the light volume at what it hits. Nothing here is random, so nothing needs a denoiser.
+// ponytail: always sharp, and lit by the volume alone, so a mirrored wall has no sharp shadows and no reflections.
+float3 mirrored(const float3 position, const float3 direction)
+{
+  RayDesc ray;
+  ray.Origin = position;
+  ray.Direction = direction;
+  ray.TMin = 0.5f;
+  ray.TMax = 1000000.0f;
+  RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+  query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, OBJECT_MASK_OPAQUE, ray);
+  while (query.Proceed())
+  {
+    if (alphaTestHit((query.CandidateInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
+                     query.CandidateTriangleBarycentrics(), position + direction * query.CandidateTriangleRayT(), 0.5f))
+    {
+      query.CommitNonOpaqueTriangleHit();
+    }
+  }
+  if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+  {
+    return cb.skyBrightness * SkyProbe.SampleLevel(direction, 0);
+  }
+  const Surface surface = surfaces[(query.CommittedInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + query.CommittedGeometryIndex()];
+  const GamePoint hit = loadPoint(surface, query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(), direction,
+                                  2.0f * cb.screenSpacePixelSpreadHalfAngle * (length(position - args.cameraPosition) + query.CommittedRayT()), false);
+  const GameMaterial found = loadMaterial(surface, hit);
+  return (found.albedo + found.specular) * lightAt(hit.position) + found.emission;
+}
+
 // Two glowing textures (TwoTextureLook in d3d11_rtx.cpp): a robot's weak points, and the third layer of an energy shield.
-// ponytail: without the bright line where a shield meets the ground (shieldEdgeGlow).
 Sheet twoTextures(const Surface surface, const OpaqueSurfaceMaterial material, const SubsurfaceMaterial glow1, const SubsurfaceMaterial glow2,
                   const SamplerState textureSampler, const ParticleVertex input, const float edge)
 {
@@ -85,6 +118,15 @@ Sheet twoTextures(const Surface surface, const OpaqueSurfaceMaterial material, c
   Sheet sheet;
   sheet.lit = float3(0.0f);
   sheet.glow = clamp(covers || solid ? sum : sum * brightestOf(sum), float3(0.0f), float3(5.0f));
+  // The bright line where a shield meets the ground or a wall, as shieldEdgeGlow
+  const float reach = float(glow2.singleScatteringAlbedo.x);
+  if (reach > 0.0f)
+  {
+    const int2 pixel = clamp(int2(input.position.xy * cb.upscaleFactor + args.jitter), int2(0), int2(cb.camera.resolution) - 1);
+    const float behind = max(abs(SceneViewZ.Load(int3(pixel, 0))) - input.light.w, 0.0f);
+    sheet.glow += min(root * root * 25.0f * float3(glow2.volumetricAttenuationCoefficient)
+                      * pow(1.0f - saturate(behind / reach), max(float(glow2.singleScatteringAlbedo.y), 1e-3f)), float3(5.0f));
+  }
   sheet.cover = solid ? 1.0f : covers ? saturate(first.a * second.a * float(material.screenSpaceEmissiveTranslate.x) * float(surface.tFactor >> 24) / 255.0f) : 0.0f;
   return sheet;
 }
@@ -226,7 +268,7 @@ float4 main(ParticleVertex input) : SV_Target0
       float opacity = texel.a * input.color.a;
       float3 glow = float3(0.0f);
       if (material.emissiveIntensity != 0.0f && material.emissiveColorTextureIndex != BINDING_INDEX_INVALID
-          && (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) == 0)   // ponytail: no scan lines on holograms
+          && (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) == 0)
       {
         glow = textures[uint(material.emissiveColorTextureIndex)].Sample(textureSampler, look == kShield ? uv2 : uv).rgb;
         glow = ((material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_IS_SRGB) != 0 ? glow : gammaToLinear(glow)) * glowMask * float(material.emissiveIntensity);
@@ -236,7 +278,20 @@ float4 main(ParticleVertex input) : SV_Target0
 
       if (surfaceIsEngineAdditive(surface))
       {
-        // Light sheets and god rays: all light, no cover.
+        // Light sheets and god rays: all light, no cover. A hologram has the same fades, but glows with its texture and with
+        // lines that run over the screen (opaqueSurfaceMaterialInteractionCreate has the formula).
+        if ((material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) != 0 && material.emissiveColorTextureIndex != BINDING_INDEX_INVALID)
+        {
+          const float2 at = input.position.xy * cb.upscaleFactor / float2(cb.camera.resolution);
+          const float2 lineUv = float2(dot(at, float2(material.screenSpaceEmissiveMatRow0)), dot(at, float2(material.screenSpaceEmissiveMatRow1)))
+                              + float2(material.screenSpaceEmissiveTranslate) * cb.screenSpaceEmissiveTime;
+          const float3 tint = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_TINT_FROM_CONSTANT) != 0 ? float3(material.emissiveColorConstant) : float3(1.0f);
+          float3 lines = textures[uint(material.emissiveColorTextureIndex)].SampleLevel(textureSampler, lineUv, 0).rgb
+                       * readOr(uint(material.screenSpaceEmissiveMaskTextureIndex), textureSampler, uv, float4(1.0f)).rgb;
+          lines = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_IS_SRGB) != 0 ? lines : gammaToLinear(lines);
+          const float3 detail = readOr(uint(material.detailTextureIndex), textureSampler, uv, float4(0.5f)).rgb * 2.0f;
+          body = limitLight(texel.rgb * detail * tint) + lines * tint * float(material.emissiveIntensity);
+        }
         sheet.glow = body * (opacity * engineAdditiveFade(surface.tFactor, input.toPoint, hit.normal));
       }
       else if (look == kUnlitSheet)
@@ -265,11 +320,18 @@ float4 main(ParticleVertex input) : SV_Target0
     }
     else
     {
-      // Anything else that blends, lit by the volume. ponytail: no reflections, so glass is only its dirt and colour.
+      // Anything else that blends, lit by the volume. What is smooth mirrors the scene, such as glass.
       const GameMaterial found = loadMaterial(surface, hit);
+      const float3 toward = normalize(input.toPoint);
+      const float3 normal = dot(found.shadingNormal, toward) > 0.0f ? -found.shadingNormal : found.shadingNormal;
+      const float3 reflectance = (found.specular + (1.0f - found.specular) * pow(saturate(1.0f + dot(normal, toward)), 5.0f)) * (found.colorOpacity * mask * shown);
       sheet.lit = surface.isEmissiveBlend ? float3(0.0f) : found.albedo * (found.colorOpacity * mask);
       sheet.glow = (found.emission * glowMask + (surface.isEmissiveBlend ? found.albedo : float3(0.0f))) * (found.opacity * mask);
       sheet.cover = found.opacity * mask;
+      if (!surface.isEmissiveBlend && !surface.isParticle && found.roughness < 0.4f && brightestOf(reflectance) > 1.0f / 255.0f)
+      {
+        sheet.glow += mirrored(hit.position, reflect(toward, normal)) * (reflectance / shown);
+      }
     }
   }
 

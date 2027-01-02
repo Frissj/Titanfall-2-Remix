@@ -29,6 +29,7 @@ namespace dxvk {
 
         CONSTANT_BUFFER(RTXPT_BINDING_CONSTANTS)
         STRUCTURED_BUFFER(RTXPT_BINDING_LAMP_GRID)
+        STRUCTURED_BUFFER(RTXPT_BINDING_LIGHT_VOLUME)
         SAMPLERCUBE(RTXPT_BINDING_SKY_PROBE)
         SAMPLER2D(RTXPT_BINDING_SKY_LIGHT)
 
@@ -71,6 +72,8 @@ namespace dxvk {
         CONSTANT_BUFFER(RTXPT_BINDING_CONSTANTS)                  \
         STRUCTURED_BUFFER(RTXPT_BINDING_LIGHT_VOLUME)             \
         TEXTURE2D(RTXPT_BINDING_LINEAR_VIEW_Z)                    \
+        ACCELERATION_STRUCTURE(BINDING_ACCELERATION_STRUCTURE)    \
+        SAMPLERCUBE(RTXPT_BINDING_SKY_PROBE)                      \
       END_PARAMETER()
 
     class RtxptParticleVertexShader : public ManagedShader {
@@ -157,6 +160,7 @@ namespace dxvk {
     args.skyFromProbe = CompositePass::skyUseProbeForPrimaryRays() ? 1 : 0;
     args.useLampGrid = lampGrid() && lamps.count > 0 ? 1 : 0;
     args.frameIdx = frame;
+    args.hasParticles = particles() && particleReflections() ? 1 : 0;
     ctx->updateBuffer(m_constants, 0, sizeof(args), &args);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_constants);
 
@@ -189,6 +193,7 @@ namespace dxvk {
     // The light volume's time ends here, so the next one is the path tracer alone.
     ctx->markGpuStageBeforeNextDispatch();
 
+    ctx->bindResourceBuffer(RTXPT_BINDING_LIGHT_VOLUME, DxvkBufferSlice(m_lightVolume[0]));
     ctx->bindResourceView(RTXPT_BINDING_SKY_PROBE, ctx->getResourceManager().getSkyProbe(ctx).view, nullptr);
     ctx->bindResourceSampler(RTXPT_BINDING_SKY_PROBE, sampler);
     ctx->bindResourceView(RTXPT_BINDING_SKY_LIGHT, ctx->getResourceManager().getSkyMatte(ctx).view, nullptr);
@@ -252,7 +257,7 @@ namespace dxvk {
 
     // What the passes before wrote for compute and ray tracing shaders
     ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
     const Resources::Resource& target = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D extent = target.image->info().extent;
@@ -304,6 +309,11 @@ namespace dxvk {
     ctx->bindResourceBuffer(RTXPT_BINDING_CONSTANTS, DxvkBufferSlice(m_constants));
     ctx->bindResourceBuffer(RTXPT_BINDING_LIGHT_VOLUME, DxvkBufferSlice(m_lightVolume[0]));
     ctx->bindResourceView(RTXPT_BINDING_LINEAR_VIEW_Z, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
+    // For what glass mirrors
+    ctx->bindAccelerationStructure(BINDING_ACCELERATION_STRUCTURE, ctx->getResourceManager().getTLAS(Tlas::Opaque).accelStructure);
+    ctx->bindResourceView(RTXPT_BINDING_SKY_PROBE, ctx->getResourceManager().getSkyProbe(ctx).view, nullptr);
+    ctx->bindResourceSampler(RTXPT_BINDING_SKY_PROBE,
+      ctx->getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     for (const auto& [distance, instance] : m_sheets) {
@@ -315,6 +325,7 @@ namespace dxvk {
 
   void RtxptPass::showImguiSettings() {
     RemixGui::Checkbox("Particles", &particlesObject());
+    RemixGui::Checkbox("Particles In Reflections", &particleReflectionsObject());
     RemixGui::DragInt("Bounces", &bounceCountObject(), 0.1f, 0, 30);
     RemixGui::DragInt("Rough Bounces", &diffuseBounceCountObject(), 0.1f, 0, 30);
     RemixGui::DragInt("Lamps Compared Per Hit", &lightCandidatesObject(), 0.1f, 1, 32);

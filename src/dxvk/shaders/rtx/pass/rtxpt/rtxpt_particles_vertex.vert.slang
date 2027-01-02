@@ -1,23 +1,5 @@
 #include "rtx/pass/rtxpt/rtxpt_particles.slangh"
-
-// The light volume at the point, blended between the cells around it. Beyond the grid it is the nearest cell's.
-float3 lightAt(const float3 position)
-{
-  const float3 camera = args.cameraPosition;
-  const uint level = min(gridLevel(camera, position), RTXPT_LAMP_GRID_LEVELS - 1);
-  const float3 at = (position - gridCenter(camera, level)) / gridCellSize(level) + 0.5f * float(RTXPT_LAMP_GRID_WIDTH) - 0.5f;
-  const float3 corner = floor(at);
-  const float3 part = at - corner;
-  float3 light = float3(0.0f);
-  for (uint i = 0; i < 8; i++)
-  {
-    const int3 step = int3(i & 1, (i >> 1) & 1, i >> 2);
-    const float3 weight = lerp(1.0f - part, part, float3(step));
-    const int3 coord = clamp(int3(corner) + step, int3(0), int3(RTXPT_LAMP_GRID_WIDTH - 1));
-    light += LightVolume[gridIndex(uint3(coord), level)].rgb * (weight.x * weight.y * weight.z);
-  }
-  return light;
-}
+#include "rtx/pass/rtxpt/rtxpt_light_at.slangh"
 
 [shader("vertex")]
 ParticleVertex main(uint vertexId : SV_VertexID)
