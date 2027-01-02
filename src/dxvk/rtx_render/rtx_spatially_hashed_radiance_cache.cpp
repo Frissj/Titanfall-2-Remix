@@ -160,7 +160,7 @@ namespace dxvk {
     sharcArgs.cameraPosition = camera.getPosition();
     sharcArgs.cameraPositionPrev = camera.getPreviousPosition();
 
-    sharcArgs.accumulationFrameNum = SharcOptions::maxNumFramesToAccumulate();
+    sharcArgs.accumulationFrameNum = RtxptPass::isActive() ? RtxptPass::lightCacheFrames() : SharcOptions::maxNumFramesToAccumulate();
     sharcArgs.staleFrameNum = SharcOptions::staleFrameNumber();
     sharcArgs.radianceScale = 1e3f;
     sharcArgs.entriesNum = m_numEntries;

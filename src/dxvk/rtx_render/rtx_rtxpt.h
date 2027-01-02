@@ -36,6 +36,9 @@ namespace dxvk {
     RTX_OPTION("rtx.rtxpt", float, lightCacheMinBounces, 1.0f,
                "RTXPT: how many surfaces light must bounce off, on average, before the light cache is used. Out in the open most\n"
                "light comes straight from the sky, and the cache costs more than it saves. 0 always uses it.");
+    RTX_OPTION("rtx.rtxpt", uint32_t, lightCacheFrames, 30,
+               "RTXPT: how many frames of light the cache averages. At 100 bounced light trails a changing lamp by over a second and\n"
+               "walls drift twice as much as without the cache; at 10 they shimmer.");
     RTX_OPTION("rtx.rtxpt", bool, particles, true, "RTXPT: draws smoke, fire, sparks and light sheets over the picture.");
     RTX_OPTION("rtx.rtxpt", bool, particleReflections, true, "RTXPT: smooth surfaces mirror smoke, fire, sparks and light sheets.");
 
