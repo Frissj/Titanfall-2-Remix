@@ -180,7 +180,7 @@ float4 main(ParticleVertex input) : SV_Target0
   {
     // A particle, as the game's sprite shaders and fireCardInteractionCreate: texture, or the ramp's colour at the
     // texture's alpha, times brightness and the point's colour squared, times both alphas. An additive card covers nothing.
-    float4 color = textures[uint(material.albedoOpacityTextureIndex)].Sample(textureSampler, input.uv);
+    float4 color = readOr(uint(material.albedoOpacityTextureIndex), textureSampler, input.uv, float4(0.0f));
     if (layer2.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
     {
       color.rgb = textures[uint(layer2.subsurfaceTransmittanceTextureIndex)].SampleLevel(textureSampler, float2(color.a), 0).rgb;

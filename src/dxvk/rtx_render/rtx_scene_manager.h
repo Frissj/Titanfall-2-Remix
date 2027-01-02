@@ -497,7 +497,7 @@ private:
   // NV-DXVK [Phase2b]: shard-task body for one arena item (geom decide/apply +
   // instance work), and the ordered-tail continuation for items whose find
   // deferred. Defined in rtx_scene_manager.cpp.
-  void runShardedDrawItem(ShardedDrawBatchItem& item);
+  void runShardedDrawItem(ShardedDrawBatchItem& item, bool& geometryKept);
   void runShardedDrawTail(ShardedDrawBatchItem& item);
 
   // Consumes a draw call state and updates the scene state accordingly

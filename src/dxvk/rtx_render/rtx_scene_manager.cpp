@@ -2584,7 +2584,7 @@ namespace dxvk {
     DrawCallCache::CacheState cacheState = DrawCallCache::CacheState::kExisted;
     if (p2b != nullptr) {
       pBlas = p2b->pBlas;
-      if (!p2b->blasFirstDrawOfFrame) {
+      if (!p2b->blasFirstDrawOfFrame || p2b->geometryKept) {
         // Same-frame duplicate of this entry: the legacy path's touched-fast
         // branch (cacheMaterial + kUpdateInstance); cacheMaterial ran at flush.
         result = ObjectCacheState::kUpdateInstance;
@@ -2602,7 +2602,7 @@ namespace dxvk {
       }
       // NV-DXVK [Phase2b]: the flush-side copy (pBlas->input = drawCallState) ran
       // earlier; give it the buffers this draw holds now.
-      if (p2b->blasFirstDrawOfFrame) {
+      if (p2b->blasFirstDrawOfFrame && !p2b->geometryKept) {
         RasterGeometry& cachedGeo = pBlas->input.geometryData;
         const RasterGeometry& liveGeo = drawCallState.geometryData;
         cachedGeo.positionBuffer     = liveGeo.positionBuffer;
@@ -3081,8 +3081,9 @@ namespace dxvk {
       }
 
       jobs::parallelFor("scene.update", jobs::Priority::RenderPath, static_cast<uint32_t>(shards.size()), 1u, [&](uint32_t s) {
+        bool geometryKept = false;
         for (const uint32_t i : shards[s]) {
-          runShardedDrawItem(batch[i]);
+          runShardedDrawItem(batch[i], geometryKept);
         }
       }, *jobs::current());
     });
@@ -3130,11 +3131,36 @@ namespace dxvk {
     }
   }
 
+  // What processGeometryInfo does to geometry whose shape stays and whose buffers all stay too: a few plain fields.
+  // False if a buffer could come or go, or its slot could be shared with other geometry: those need the command thread.
+  static bool keepGeometry(const DrawCallState& drawCallState, RaytraceGeometry& geometry) {
+    const RasterGeometry& input = drawCallState.getGeometryData();
+    if (drawCallState.isGeometryOverriden() || !input.positionBuffer.defined() || input.vertexCount == 0
+        || geometry.previousPositionBuffer.defined()
+        || input.color0Buffer.defined() != geometry.color0Buffer.defined()
+        || input.particlePickingBuffer.defined() || geometry.particlePickingBuffer.defined()
+        || input.vguiFontBoundsBuffer.defined() || geometry.vguiFontBoundsBuffer.defined()
+        || input.vguiImgBoundsBuffer.defined() || geometry.vguiImgBoundsBuffer.defined()
+        || input.vguiStylesBuffer.defined() || geometry.vguiStylesBuffer.defined()) {
+      return false;
+    }
+    geometry.particlePickingPrimitivesPerParticle = input.particlePickingPrimitivesPerParticle;
+    geometry.lastBoneHash = drawCallState.getSkinningState().boneHash;
+    geometry.cullMode = drawCallState.getCullMode();
+    geometry.frontFace = input.frontFace;
+    geometry.hashes = input.hashes;
+    if (!drawCallState.shouldGenerateSmoothNormals()) {
+      geometry.smoothNormalsApplied = false;
+    }
+    return true;
+  }
+
   // NV-DXVK [Phase2b]: one arena item's shard-task body — geom decide + CPU
   // bookkeeping (the flush-side halves of onSceneObject{Added,Updated}) and the
   // instance work, under exclusive BLAS ownership. Runs on a worker (or the
   // game thread via the inline fallback).
-  void SceneManager::runShardedDrawItem(ShardedDrawBatchItem& item) {
+  // geometryKept goes from the first draw of an entry to the others in its shard (ShardedDrawInfo::geometryKept).
+  void SceneManager::runShardedDrawItem(ShardedDrawBatchItem& item, bool& geometryKept) {
     DrawCallState& dcs = *item.dcs;
     ShardedDrawInfo& info = *item.info;
     BlasEntry* pBlas = info.pBlas;
@@ -3157,11 +3183,14 @@ namespace dxvk {
         pBlas->clearMaterialCache();
         pBlas->input = dcs;
       }
+      geometryKept = r == ObjectCacheState::kUpdateInstance && keepGeometry(dcs, pBlas->modifiedGeometryData);
     } else {
       // Same-frame duplicate: onSceneObjectUpdated's touched-fast path.
       info.geomResult = static_cast<int8_t>(ObjectCacheState::kUpdateInstance);
       pBlas->cacheMaterial(dcs.getMaterialData());
     }
+
+    info.geometryKept = geometryKept;
 
     // ---- instance work (Steps 3-4) ---------------------------------------
     t_shardPhase.info = &info;
@@ -3188,6 +3217,13 @@ namespace dxvk {
       }
     }
     info.instances.assign(sShardInstances.begin(), sShardInstances.end());
+    if (geometryKept) {
+      for (ShardedDrawInfo::PendingInstanceOps& ops : info.pendingOps) {
+        if (ops.instance != nullptr && std::exchange(ops.bindBuffers, false)) {
+          m_instanceManager.bindInstanceBuffersFromBlas(*pBlas, *ops.instance);
+        }
+      }
+    }
 
     t_shardPhase = ShardedInstancePhase {};
   }

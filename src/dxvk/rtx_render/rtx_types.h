@@ -1305,6 +1305,7 @@ struct ShardedDrawInfo {
   bool blasFirstDrawOfFrame = false; // frameLastTouched != fid BEFORE the pre-pass stamped it
   bool needsTailContinuation = false;// set on a dedup miss by a worker; consumed by the ordered tail
   int8_t geomResult = -1;            // SceneManager::ObjectCacheState decided at flush; <0 = none
+  bool geometryKept = false;         // no buffer changes, so the worker finished the geometry and the surface bindings
   BlasEntry* pBlas = nullptr;        // stable node pointer (see rtx_draw_call_cache.h:39) until GC
 
   // NV-DXVK [Phase2b]: per-INSTANCE deferred work recorded by updateInstance on
