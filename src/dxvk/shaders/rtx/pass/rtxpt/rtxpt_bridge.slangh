@@ -1,0 +1,867 @@
+// What RTXPT needs to know about our scene: geometry, materials, lights and sky, read straight from the scene
+// buffers. None of the resolver, integrator or material interaction code of the other renderers is used here.
+// The parts of RTXPT this file stands in for are skipped by defining their include guards.
+// With RTXPT_SCENE_ONLY it has only what reads the scene, for the passes that trace no paths.
+#pragma once
+
+#ifndef RTXPT_SCENE_ONLY
+#define PATH_TRACER_MODE 0                      // PT_REFERENCE
+#define ActiveBSDF StandardBSDF
+#define NON_PATH_TRACING_PASS 0
+#define IGNORE_RAY_PAYLOAD 1
+#define RTXPT_NESTED_DIELECTRICS_QUALITY 0
+#define RTXPT_MATERIAL_HAS_TRANSMISSION 0
+#define RTXPT_MATERIAL_THIN_SURFACE false
+#define PT_NEE_ENABLED 1
+#define PT_USE_RESTIR_DI 0
+#define PT_USE_RESTIR_GI 0
+#define PT_ENABLE_RUSSIAN_ROULETTE 1
+#define RTXPT_USE_APPROXIMATE_MIS 1
+#define RTXPT_FIREFLY_FILTER 1
+#define RTXPT_SHARC_TRAIN 0
+#define RTXPT_SHARC_CONSUME 0
+#define RTXPT_LIGHTING_ENABLE_BSDF_FEEDBACK 0
+#define RTXPT_NEE_FULL_SAMPLE_COUNT 1
+#define RTXPT_ENABLE_LOW_DISCREPANCY_SAMPLER_FOR_BSDF 1
+#define RTXPT_LP_TYPES_USE_16BIT_PRECISION 0
+#define RTXPT_NEE_MIS_HEURISTIC MISHeuristic::Balance
+#define NEEAT_ENABLE_ENVMAP_PROCESSING 0
+#define NEEAT_INVALID_LIGHT_INDEX 0xFFFFFFFF
+#define POLYLIGHT_LIGHT_CLUSTER 0
+#define HLF_MAX 6.5504e+4F
+
+#define __LIGHTING_TYPES_HLSLI__
+#define __PATH_TRACER_SHARED_H__
+#define __PATH_PAYLOAD_HLSLI__
+#define __PATH_TRACER_DEBUG_HLSLI__
+#define __DENOISING_LAYERS_HLSLI__
+#define __PATH_TRACER_DENOISING_LAYERS_HLSLI__
+#define __PATH_TRACER_DENOISING_LAYERS_HANDLE_HIT_HLSLI__
+#define __TEXTURE_SAMPLER_HLSLI__
+#define __HOMOGENEOUS_VOLUME_SAMPLER_HLSLI__
+#define __PATH_TRACER_SURFACE_BRIDGE_HLSLI__
+#define __PATH_TRACER_BRIDGE_HLSLI__
+
+struct PathTracerCameraData
+{
+  float3 PosW;
+  float NearZ;
+  float FarZ;
+  float3 CameraU;
+  float3 CameraV;
+  float3 CameraW;
+  uint2 ViewportSize;
+  float ApertureRadius;
+};
+
+struct PathTracerConstants
+{
+  float fireflyFilterThreshold;
+  uint NEECandidateSamples;
+};
+
+struct DebugContext
+{
+  uint unused;
+  void Reset(uint2 pixelPos, uint sampleIndex) { }
+};
+
+struct DenoisingLayersContext
+{
+  uint unused;
+  void StartPixel(uint2 pixelPos) { }
+};
+
+struct ExplicitRayConesLodTextureSampler { uint unused; };
+
+// From RTXPT's Lighting/PolymorphicLight.h
+struct LightSample
+{
+  float3 Li;                    // already divided by the pdf
+  float Distance;
+  float3 Direction;
+  uint LightIndex;
+  float SelectionPdf;
+  float SolidAnglePdf;
+  bool LightSampleableByBSDF;
+  bool FromLocalDistribution;
+
+  bool Valid() { return Li.x > 0 || Li.y > 0 || Li.z > 0; }
+};
+
+// A method may change its struct in HLSL; Slang wants it said. RTXPT's void methods are its setters.
+#define void [mutating] void
+#define inverse rtxptInverse
+#include "rtx/external/rtxpt/PathTracer/PathTracerTypes.hlsli"
+#include "rtx/external/rtxpt/PathTracer/Surface/Surface.hlsli"
+#undef inverse
+#undef void
+
+// ---- Lights: the sun, and the game's lamps with their own fade ----
+
+struct PolymorphicLightSample
+{
+  float3 Position;
+  float3 Radiance;
+  float SolidAnglePdf;
+  bool LightSampleableByBSDF;
+};
+
+typedef MemoryPolymorphicLight PolymorphicLightInfoFull;
+
+// The sun comes from the sky's settings. It is not in the light list (sampleAtmosphereSunLight, evalAtmosphereSunNEE).
+// ponytail: sunAsRtxdiLight, which does put it there, is not supported.
+static AtmosphereSunSample s_sun;
+static const uint kSunIndex = 0xFFFFFFFE;
+
+namespace PolymorphicLight
+{
+  // Radiance is what a white wall facing the light gives back, times pi, so RTXPT's 1/pi takes it out again.
+  // Neither light can be hit by a ray, so the solid angle does not matter and its pdf stays 1.
+  PolymorphicLightSample CalcSample(const PolymorphicLightInfoFull light, const float2 rnd, const float3 position)
+  {
+    PolymorphicLightSample result;
+    result.SolidAnglePdf = 1.0f;
+    result.LightSampleableByBSDF = false;
+    const uint type = (light.data3.w >> 29) & lightTypeMask;
+
+    if (type == lightTypeDistant)
+    {
+      // Already the light a surface facing the sun gets, so there is no pi.
+      result.Position = position + getJitteredSunDirection(s_sun.direction, s_sun.coneAngle, rnd.x, rnd.y) * 1000000.0f;
+      result.Radiance = s_sun.radiance;
+      return result;
+    }
+
+    const float3 center = asfloat(light.data0.xyz);
+    const float radius = f16tof32(light.data0.w & 0xFFFF);
+    const float3 toLamp = center - position;
+
+    // ponytail: a point on the near half of the lamp, not the exact cap the shaded point sees
+    const float z = 1.0f - 2.0f * rnd.x;
+    const float ring = sqrt(max(0.0f, 1.0f - z * z));
+    float3 onSphere = float3(ring * cos(rnd.y * K_2PI), ring * sin(rnd.y * K_2PI), z);
+    onSphere *= dot(onSphere, toLamp) > 0.0f ? -1.0f : 1.0f;
+    result.Position = center + onSphere * radius;
+    result.Radiance = lampLight(light, toLamp) * K_PI;
+    return result;
+  }
+}
+
+static uint s_lampCell = 0xFFFFFFFF;   // the shaded point's cell in the lamp grid
+
+// RTXPT draws from two lists. Here "global" is the sun, always drawn once, and "local" is the lamps.
+struct LightSampler
+{
+  uint SunCount;
+  uint LampIndex;
+  uint LampCount;
+  bool IsScreenSpaceCoherent;
+
+  bool IsEmpty() { return SunCount + LampCount == 0; }
+  bool IsTemporalFeedbackRequired() { return false; }
+  void InsertFeedbackFromNEE(const uint lightIndex, const float globalPdf, const float weight, const float rnd) { }
+
+  uint SampleGlobal(const float rnd, out float pdf)
+  {
+    pdf = 1.0f;
+    return kSunIndex;
+  }
+
+  uint SampleLocal(const float rnd, out float pdf)
+  {
+    if (s_lampCell != 0xFFFFFFFF)
+    {
+      const uint2 lamp = LampGrid[s_lampCell * RTXPT_LAMP_GRID_SLOTS + min(uint(rnd * RTXPT_LAMP_GRID_SLOTS), RTXPT_LAMP_GRID_SLOTS - 1)];
+      pdf = asfloat(lamp.y);
+      return lamp.x;
+    }
+    pdf = LampCount > 0 ? 1.0f / float(LampCount) : 0.0f;
+    return LampIndex + min(uint(rnd * LampCount), max(LampCount, 1u) - 1u);
+  }
+
+  PolymorphicLightInfoFull LoadLight(const uint index)
+  {
+    if (index == kSunIndex)
+    {
+      PolymorphicLightInfoFull sun = (PolymorphicLightInfoFull)0;
+      sun.data3.w = lightTypeDistant << 29;
+      return sun;
+    }
+    return lights[index];
+  }
+
+  void GetCandidateSampleCounts(const uint total, out uint localCount, out uint globalCount)
+  {
+    globalCount = min(SunCount, 1u);
+    localCount = total - globalCount;
+  }
+
+  // No light is in both lists.
+  void ComputeLightSelectionPdfs(const LightSample s, const uint localCount, const uint globalCount,
+                                 out float thisPdf, out float otherPdf, out float thisCount, out float otherCount)
+  {
+    thisPdf = s.SelectionPdf;
+    otherPdf = 0.0f;
+    thisCount = s.FromLocalDistribution ? localCount : globalCount;
+    otherCount = s.FromLocalDistribution ? globalCount : localCount;
+  }
+
+  // No ray can hit these lights, and nothing a ray can hit is in these lists, so neither side shares with the other.
+  float ComputeLightVsBSDF_MIS_ForLight_Approx(const LightSample s, const uint candidates, const uint fullSamples, float bsdfPdf) { return 1.0f; }
+  float ComputeLightVsBSDF_MIS_ForBSDF_Approx(float bsdfPdf, const uint candidates, const uint fullSamples) { return 1.0f; }
+  void ComputeAnalyticLightProxyContributionWithMIS(inout lpfloat3 emission, const uint lightIndex, lpfloat bsdfPdf, const float3 previousVertex,
+                                                    const float3 rayDir, const uint candidates, const uint fullSamples, const bool useApproxMIS) { }
+};
+
+// ---- Sky ----
+
+static bool s_isPrimaryRay = true;   // the camera sees the game's own sky picture, bounces see the cube made from it
+static bool s_seesEngineSky = false; // a rough bounce: the game lights with its sky colour, and the painted sky is only looked at
+static uint2 s_pixel;
+static bool s_isSkyCamera = false;
+static bool s_isViewModel = false;
+static bool s_isStatic = false;
+static bool s_isEmissive = false;
+static float4 s_fog = float4(0.0f);   // the game's fog in front of the first hit: colour and coverage
+
+#endif // RTXPT_SCENE_ONLY
+
+// What the 3D skybox's camera drew, and the sky behind everything, has that camera's fog.
+float4 gameFog(const float3 ray, const bool sky)
+{
+  return sky
+    ? evalEngineFog(args.skyFog[0], args.skyFog[1], args.skyFog[2], args.skyFog[3], args.skyFog[4], ray, 0.0f)
+    : evalEngineFog(args.fog[0], args.fog[1], args.fog[2], args.fog[3], args.fog[4], ray, cameraGetWorldPosition(cb.camera).z);
+}
+
+#ifndef RTXPT_SCENE_ONLY
+struct EnvMap
+{
+  uint unused;
+  float3 ToLocal(float3 dir) { return dir; }
+  float3 EvalLocal(float3 dir, float mip)
+  {
+    if (s_isPrimaryRay && args.skyFromProbe == 0)
+    {
+      return cb.skyBrightness * SkyLight.SampleLevel((float2(s_pixel) + 0.5f) / float2(cb.camera.resolution), 0).rgb;
+    }
+    return s_seesEngineSky ? float3(cb.atmosphereArgs.skyTint) : cb.skyBrightness * SkyProbe.SampleLevel(dir, 0);
+  }
+};
+
+#endif // RTXPT_SCENE_ONLY
+
+// ---- Geometry ----
+
+uint3 triangleIndices(const Surface surface, const uint primitiveIndex)
+{
+  const uint first = primitiveIndex * 3 + surface.firstIndex;
+  const uint buffer = surface.indexBufferIndex;
+  if (buffer == BINDING_INDEX_INVALID)
+  {
+    return uint3(first, first + 1, first + 2);
+  }
+  if (surface.indexStride == 4)
+  {
+    return uint3(indices32[nonuniformEXT(buffer)][first], indices32[nonuniformEXT(buffer)][first + 1], indices32[nonuniformEXT(buffer)][first + 2]);
+  }
+  return uint3(indices[nonuniformEXT(buffer)][first], indices[nonuniformEXT(buffer)][first + 1], indices[nonuniformEXT(buffer)][first + 2]);
+}
+
+float3 loadFloat3(const uint buffer, const uint element)
+{
+  return float3(geometries[nonuniformEXT(buffer)][element], geometries[nonuniformEXT(buffer)][element + 1], geometries[nonuniformEXT(buffer)][element + 2]);
+}
+
+float2 loadTexcoord(const Surface surface, const uint index)
+{
+  const uint buffer = surface.texcoordBufferIndex;
+  const uint element = (index * uint(surface.texcoordStride) + surface.texcoordOffset) / 4;
+  float2 uv = float2(geometries[nonuniformEXT(buffer)][element], geometries[nonuniformEXT(buffer)][element + 1]);
+  if (surface.texcoordEncoding == 1u)
+  {
+    uv = float2(int2(asuint(uv) >> 3) + int(0xf0000000)) * 0.000061f;
+  }
+  return mul(surface.textureTransform, float4(uv, 1.0f, 1.0f));
+}
+
+float4 loadVertexColor(const Surface surface, const uint index)
+{
+  const uint element = (index * uint(surface.color0Stride) + surface.color0Offset) / 4;
+  const uint bits = asuint(geometries[nonuniformEXT(uint(surface.color0BufferIndex))][element]);
+  return float4((bits >> 16) & 0xFF, (bits >> 8) & 0xFF, bits & 0xFF, bits >> 24) / 255.0f;
+}
+
+float3 loadNormal(const Surface surface, const uint index, const float3 fallback)
+{
+  const uint buffer = surface.normalBufferIndex;
+  const uint element = (index * uint(surface.normalStride) + surface.normalOffset) / 4;
+  float3 normal;
+  if (surface.normalsEncoded)
+  {
+    const uint bits = asuint(geometries[nonuniformEXT(buffer)][element]);
+    normal = unsignedOctahedralToSphereDirection(float2(bits & 0xFFFF, bits >> 16) / 65535.0f);
+  }
+  else
+  {
+    normal = loadFloat3(buffer, element);
+  }
+  return safeNormalize(mul(surface.normalObjectToWorld, normal), fallback);
+}
+
+// Titanfall 2's static props fade out by distance, see isSurfaceClipped.
+bool isClipped(const Surface surface, const float3 position, const float rnd)
+{
+  const float fadeDistance = surface.fadeDistance * cb.propFadeScale;
+  if (fadeDistance > 0.0f)
+  {
+    const float3 toProp = mul(surface.objectToWorld, float4(0.0f, 0.0f, 0.0f, 1.0f)) - cameraGetWorldPosition(cb.camera);
+    if (rnd * 0.21f >= 1.21f - dot(toProp, toProp) / (fadeDistance * fadeDistance))
+    {
+      return true;
+    }
+  }
+  return surface.isClipPlaneEnabled && dot(surface.clipPlane.xyz, position) + surface.clipPlane.w < 0.0f;
+}
+
+// Whether a candidate hit on geometry that is not solid stops the ray.
+bool alphaTestHit(const uint surfaceIndex, const uint primitiveIndex, const float2 barycentrics, const float3 position, const float rnd)
+{
+  const Surface surface = surfaces[surfaceIndex];
+  if (isClipped(surface, position, rnd))
+  {
+    return false;
+  }
+  if (surface.isFullyOpaque)
+  {
+    return true;
+  }
+
+  const OpaqueSurfaceMaterial material = reinterpret<OpaqueSurfaceMaterial>(surfaceMaterials[surface.surfaceMaterialIndex]);
+  if ((material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL) != 0)
+  {
+    return true;
+  }
+
+  float alpha = material.albedoOpacityConstant.a;
+  const uint3 idx = triangleIndices(surface, primitiveIndex);
+  if (material.albedoOpacityTextureIndex != BINDING_INDEX_INVALID && surface.texcoordBufferIndex != BINDING_INDEX_INVALID)
+  {
+    const float2 uv0 = loadTexcoord(surface, idx.x);
+    const float2 uv = uv0 + (loadTexcoord(surface, idx.y) - uv0) * barycentrics.x + (loadTexcoord(surface, idx.z) - uv0) * barycentrics.y;
+    // Mip 0, like the opacity micromaps (kCutoutLodBias).
+    alpha = textures[nonuniformEXT(uint(material.albedoOpacityTextureIndex))].SampleLevel(samplers[nonuniformEXT(uint(material.samplerIndex))], uv, 0).a;
+  }
+
+  float vertexAlpha = 1.0f;
+  if (surface.color0BufferIndex != BINDING_INDEX_INVALID)
+  {
+    vertexAlpha = loadVertexColor(surface, idx.x).a * (1.0f - barycentrics.x - barycentrics.y)
+                + loadVertexColor(surface, idx.y).a * barycentrics.x + loadVertexColor(surface, idx.z).a * barycentrics.y;
+  }
+  const float factorAlpha = float(surface.tFactor >> 24) / 255.0f;
+  float alphaArg1, alphaArg2;
+  chooseTextureArgument(alphaArg1, surface.textureAlphaArg1Source, alpha, vertexAlpha, factorAlpha, alpha);
+  chooseTextureArgument(alphaArg2, surface.textureAlphaArg2Source, alpha, vertexAlpha, factorAlpha, 1.0f);
+  chooseTextureOperationAlpha(alpha, surface.textureAlphaOperation, alphaArg1, alphaArg2);
+
+  float opacity, unusedInfluence;
+  calcOpaqueSurfaceMaterialOpacity(vec3(0.0f), alpha, surface, opacity, unusedInfluence);
+  return opacity > rnd;
+}
+
+// A point on a triangle, in the world.
+struct GamePoint
+{
+  float3 position;
+  float3 toPrevious;    // only for what the camera sees
+  float positionSize;   // the largest coordinate that went into it, for the rounding error
+  float3 faceNormal;    // towards the ray
+  float3 normal;
+  float3 tangent;
+  float tangentSign;
+  float2 uv;
+  float2 gradientX;     // how much of the texture the ray cone covers
+  float2 gradientY;
+  float4 vertexColor;
+};
+
+GamePoint loadPoint(const Surface surface, const uint primitiveIndex, const float2 barycentrics, const float3 rayDir, const float coneWidth,
+                    const bool isPrimary)
+{
+  GamePoint result;
+  const uint3 idx = triangleIndices(surface, primitiveIndex);
+  const float3 bary = float3(1.0f - barycentrics.x - barycentrics.y, barycentrics);
+
+  // Position
+  const uint positionBuffer = surface.positionBufferIndex;
+  const uint3 positionElements = (idx * uint(surface.positionStride) + surface.positionOffset) / 4;
+  const float3 o0 = loadFloat3(positionBuffer, positionElements.x);
+  const float3 o1 = loadFloat3(positionBuffer, positionElements.y);
+  const float3 o2 = loadFloat3(positionBuffer, positionElements.z);
+  const float3 p0 = mul(surface.objectToWorld, float4(o0, 1.0f));
+  const float3 p1 = mul(surface.objectToWorld, float4(o1, 1.0f));
+  const float3 p2 = mul(surface.objectToWorld, float4(o2, 1.0f));
+  const float3 objectPosition = o0 * bary.x + o1 * bary.y + o2 * bary.z;
+  result.position = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+  const float3 largest = max(max(abs(result.position), abs(o0)), max(abs(o1), abs(o2)));
+  result.positionSize = max(largest.x, max(largest.y, largest.z));
+
+  result.toPrevious = float3(0.0f);
+  if (isPrimary && !surface.isStatic)
+  {
+    float3 previousPosition = objectPosition;
+    if (surface.previousPositionBufferIndex != BINDING_INDEX_INVALID)
+    {
+      const uint previousBuffer = surface.previousPositionBufferIndex;
+      previousPosition = loadFloat3(previousBuffer, positionElements.x) * bary.x + loadFloat3(previousBuffer, positionElements.y) * bary.y
+                       + loadFloat3(previousBuffer, positionElements.z) * bary.z;
+    }
+    result.toPrevious = mul(surface.prevObjectToWorld, float4(previousPosition, 1.0f)) - result.position;
+  }
+
+  // Normals
+  const float3 edge1 = p1 - p0;
+  const float3 edge2 = p2 - p0;
+  const float3 areaNormal = cross(edge1, edge2);
+  float3 faceNormal = safeNormalize(areaNormal, float3(0.0f, 0.0f, 1.0f));
+  faceNormal *= dot(faceNormal, rayDir) > 0.0f ? -1.0f : 1.0f;
+  float3 normal = faceNormal;
+  if (surface.normalBufferIndex != BINDING_INDEX_INVALID)
+  {
+    float3 n0 = loadNormal(surface, idx.x, faceNormal);
+    float3 n1 = loadNormal(surface, idx.y, faceNormal);
+    float3 n2 = loadNormal(surface, idx.z, faceNormal);
+    if (surface.isFullyOpaque || !surface.isBlendingDisabled)   // surfaceKeepsAuthoredNormal: a leaf's normals point where the artist wanted
+    {
+      n0 *= dot(n0, faceNormal) < 0.0f ? -1.0f : 1.0f;
+      n1 *= dot(n1, faceNormal) < 0.0f ? -1.0f : 1.0f;
+      n2 *= dot(n2, faceNormal) < 0.0f ? -1.0f : 1.0f;
+    }
+    normal = safeNormalize(n0 * bary.x + n1 * bary.y + n2 * bary.z, faceNormal);
+  }
+  result.faceNormal = faceNormal;
+  result.normal = normal;
+
+  // Texture coordinates
+  result.uv = float2(0.0f);
+  result.gradientX = float2(0.0f);
+  result.gradientY = float2(0.0f);
+  result.tangent = float3(0.0f);
+  result.tangentSign = 0.0f;
+  if (surface.texcoordBufferIndex != BINDING_INDEX_INVALID)
+  {
+    const float2 uv0 = loadTexcoord(surface, idx.x);
+    const float2 duv1 = loadTexcoord(surface, idx.y) - uv0;
+    const float2 duv2 = loadTexcoord(surface, idx.z) - uv0;
+    result.uv = uv0 + duv1 * bary.y + duv2 * bary.z;
+
+    const float determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(determinant) > 1e-12f)
+    {
+      const float3 tangent = (edge1 * duv2.y - edge2 * duv1.y) * sign(determinant);
+      const float3 bitangent = (edge2 * duv1.x - edge1 * duv2.x) * sign(determinant);
+      result.tangent = safeNormalize(tangent - normal * dot(tangent, normal), float3(0.0f));
+      result.tangentSign = dot(cross(normal, result.tangent), bitangent) < 0.0f ? -1.0f : 1.0f;
+    }
+
+    const float slope = max(abs(dot(faceNormal, rayDir)), 1e-3f);
+    const float areaSquared = max(dot(areaNormal, areaNormal), 1e-20f);
+    if (isPrimary)
+    {
+      // The cone's ellipse on the triangle: long along the ray, narrow across it.
+      const float3 along = safeNormalize(rayDir - faceNormal * dot(rayDir, faceNormal), safeNormalize(edge1, float3(1.0f, 0.0f, 0.0f)));
+      const float3 across = cross(faceNormal, along);
+      const float3 toBary1 = cross(edge2, areaNormal) / areaSquared;
+      const float3 toBary2 = cross(areaNormal, edge1) / areaSquared;
+      result.gradientX = (duv1 * dot(along, toBary1) + duv2 * dot(along, toBary2)) * (coneWidth / slope);
+      result.gradientY = (duv1 * dot(across, toBary1) + duv2 * dot(across, toBary2)) * coneWidth;
+    }
+    else
+    {
+      const float footprint = coneWidth * sqrt(abs(determinant) / (sqrt(areaSquared) * slope));
+      result.gradientX = float2(footprint, 0.0f);
+      result.gradientY = float2(0.0f, footprint);
+    }
+    result.gradientX *= cb.upscaleFactor;
+    result.gradientY *= cb.upscaleFactor;
+  }
+
+  result.vertexColor = float4(1.0f);
+  if (surface.color0BufferIndex != BINDING_INDEX_INVALID)
+  {
+    result.vertexColor = loadVertexColor(surface, idx.x) * bary.x + loadVertexColor(surface, idx.y) * bary.y + loadVertexColor(surface, idx.z) * bary.z;
+  }
+  return result;
+}
+
+// What the game's textures say at that point.
+struct GameMaterial
+{
+  float3 albedo;
+  float3 specular;
+  float roughness;
+  float3 emission;
+  float3 shadingNormal;
+  float opacity;         // only for what blends, such as a decal
+  float colorOpacity;    // what the colours still have to be multiplied with
+};
+
+// Whether two extensions say how it moves or fades (hasUvDistortion). Its detail slot then holds something else.
+bool materialHasLook(const OpaqueSurfaceMaterial material)
+{
+  return (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) == 0
+      && material.screenSpaceEmissiveMaskTextureIndex != BINDING_INDEX_INVALID;
+}
+
+GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
+{
+  GameMaterial result;
+  const OpaqueSurfaceMaterial material = reinterpret<OpaqueSurfaceMaterial>(surfaceMaterials[surface.surfaceMaterialIndex]);
+  const SamplerState textureSampler = samplers[nonuniformEXT(uint(material.samplerIndex))];
+  #define READ_TEXTURE(index) textures[nonuniformEXT(uint(index))].SampleGrad(textureSampler, hit.uv, hit.gradientX, hit.gradientY)
+
+  // Colour
+  const uint factorBits = surface.tFactor;
+  const float4 factor = float4((factorBits >> 16) & 0xFF, (factorBits >> 8) & 0xFF, factorBits & 0xFF, factorBits >> 24) / 255.0f;
+
+  float3 albedo = material.albedoOpacityConstant.rgb;
+  float alpha = material.albedoOpacityConstant.a;
+  bool albedoIsLinear = false;
+  if (material.albedoOpacityTextureIndex != BINDING_INDEX_INVALID)
+  {
+    const float4 texel = READ_TEXTURE(material.albedoOpacityTextureIndex);
+    albedo = texel.rgb;
+    alpha = texel.a;
+    albedoIsLinear = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_SRGB) != 0;
+    if (material.ambientOcclusionTextureIndex != BINDING_INDEX_INVALID)
+    {
+      albedo *= READ_TEXTURE(material.ambientOcclusionTextureIndex).r;
+    }
+    if (material.detailTextureIndex != BINDING_INDEX_INVALID && cb.disableDetailOverlay == 0 && !materialHasLook(material))
+    {
+      albedo *= READ_TEXTURE(material.detailTextureIndex).rgb * 2.0f;
+    }
+  }
+  float3 colorArg1, colorArg2;
+  chooseTextureArgument(colorArg1, surface.textureColorArg1Source, albedo, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+  chooseTextureArgument(colorArg2, surface.textureColorArg2Source, albedo, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+  chooseTextureOperationColor(albedo, surface.textureColorOperation, colorArg1, colorArg2);
+  albedo *= surface.isTextureFactorBlend ? factor.rgb : float3(1.0f);
+
+  result.opacity = 1.0f;
+  if (!surface.isFullyOpaque && !surface.isBlendingDisabled && (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL) == 0)
+  {
+    float alphaArg1, alphaArg2, unusedInfluence;
+    chooseTextureArgument(alphaArg1, surface.textureAlphaArg1Source, alpha, hit.vertexColor.a, factor.a, alpha);
+    chooseTextureArgument(alphaArg2, surface.textureAlphaArg2Source, alpha, hit.vertexColor.a, factor.a, 1.0f);
+    chooseTextureOperationAlpha(alpha, surface.textureAlphaOperation, alphaArg1, alphaArg2);
+    calcOpaqueSurfaceMaterialOpacity(albedo, alpha, surface, result.opacity, unusedInfluence);
+  }
+  result.colorOpacity = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_PREMULTIPLIED) != 0 ? 1.0f : result.opacity;
+
+  albedo = saturate((albedoIsLinear ? albedo : gammaToLinear(albedo)) * cb.opaqueMaterialArgs.albedoScale + cb.opaqueMaterialArgs.albedoBias);
+
+  float3 specular = float3(0.04f);
+  if (material.metallicTextureIndex != BINDING_INDEX_INVALID)
+  {
+    specular = READ_TEXTURE(material.metallicTextureIndex).rgb;   // the game's reflection colour
+  }
+  else
+  {
+    const float metallic = saturate(material.metallicConstant * cb.opaqueMaterialArgs.metallicScale + cb.opaqueMaterialArgs.metallicBias);
+    specular = lerp(specular, albedo, metallic);
+    albedo *= 1.0f - metallic;
+  }
+
+  float roughness = material.roughnessConstant;
+  if (material.roughnessTextureIndex != BINDING_INDEX_INVALID)
+  {
+    roughness = max(1.0f - READ_TEXTURE(material.roughnessTextureIndex).r, 0.04f);
+  }
+  result.roughness = saturate(roughness * cb.opaqueMaterialArgs.roughnessScale + cb.opaqueMaterialArgs.roughnessBias);
+
+  // Light the surface gives off. ponytail: no scrolling screens on the gun and no wall screens yet.
+  float3 emission = float3(0.0f);
+  if (material.emissiveIntensity != 0.0f && (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_SCREEN_SPACE_EMISSIVE) == 0)
+  {
+    if (material.emissiveColorTextureIndex != BINDING_INDEX_INVALID)
+    {
+      emission = READ_TEXTURE(material.emissiveColorTextureIndex).rgb;
+      emission = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_IS_SRGB) != 0 ? emission : gammaToLinear(emission);
+      emission *= (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_EMISSIVE_TINT_FROM_CONSTANT) != 0 ? float3(material.emissiveColorConstant) : float3(1.0f);
+    }
+    else
+    {
+      emission = gammaToLinear(float3(material.emissiveColorConstant));
+    }
+    chooseTextureArgument(colorArg1, surface.textureColorArg1Source, emission, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+    chooseTextureArgument(colorArg2, surface.textureColorArg2Source, emission, hit.vertexColor.rgb, factor.rgb, float3(1.0f));
+    chooseTextureOperationColor(emission, surface.textureColorOperation, colorArg1, colorArg2);
+    emission *= (surface.isTextureFactorBlend ? factor.rgb : float3(1.0f)) * material.emissiveIntensity;
+  }
+  if ((material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_BAKED_ALBEDO_AS_EMISSIVE) != 0)
+  {
+    emission = albedo;
+    albedo = float3(0.0f);
+    specular = float3(0.0f);
+  }
+  if (surface.isMatte)
+  {
+    albedo = float3(0.0f);
+    specular = float3(0.0f);
+  }
+  result.albedo = albedo;
+  result.specular = specular;
+  result.emission = emission;
+
+  result.shadingNormal = hit.normal;
+  if (material.normalTextureIndex != BINDING_INDEX_INVALID && hit.tangentSign != 0.0f)
+  {
+    const float2 tilt = (READ_TEXTURE(material.normalTextureIndex).xy * 2.86766f - 1.43945f) * cb.opaqueMaterialArgs.normalIntensity;
+    result.shadingNormal = normalize(hit.tangent * tilt.x + cross(hit.normal, hit.tangent) * (hit.tangentSign * tilt.y) + hit.normal);
+  }
+  return result;
+}
+
+#ifndef RTXPT_SCENE_ONLY
+// The game's decals, painted onto what the camera sees, lowest layer first.
+// ponytail: bounces do not see them, and a point keeps its four topmost ones.
+void paintDecals(inout GameMaterial material, const float3 position, const float3 rayDir, const float coneWidth)
+{
+  static const uint kMaxDecals = 4;
+  uint4 decals[kMaxDecals];   // surface, triangle, barycentrics; in layer order
+  uint keys[kMaxDecals];
+  uint count = 0;
+
+  const float3 origin = cameraGetWorldPosition(cb.camera);
+  const float hitDistance = length(position - origin);
+  RayDesc ray;
+  ray.Origin = origin;
+  ray.Direction = rayDir;
+  ray.TMin = max(hitDistance * 0.995f - 4.0f, 0.0f);
+  ray.TMax = hitDistance * 1.001f;
+
+  RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+  // Decals have this bit, the smoke does not.
+  query.TraceRayInline(unorderedTLAS, RAY_FLAG_NONE, OBJECT_MASK_UNORDERED_BLENDED_INTERSECTION_PRIMITIVE, ray);
+  while (query.Proceed())
+  {
+    const uint surfaceIndex = (query.CandidateInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + query.CandidateGeometryIndex();
+    if (!surfaces[surfaceIndex].isDecal)
+    {
+      continue;
+    }
+    const uint primitiveIndex = query.CandidatePrimitiveIndex();
+    const uint key = (uint(surfaces[surfaceIndex].decalSortOrder) << 24) + ((query.CandidateGeometryIndex() & 0xFF) << 16) + (primitiveIndex & 0xFFFF);
+    if (count == kMaxDecals)
+    {
+      if (key < keys[0])
+      {
+        continue;
+      }
+      for (uint i = 1; i < kMaxDecals; i++)
+      {
+        keys[i - 1] = keys[i];
+        decals[i - 1] = decals[i];
+      }
+      count--;
+    }
+    uint place = count++;
+    for (; place > 0 && keys[place - 1] > key; place--)
+    {
+      keys[place] = keys[place - 1];
+      decals[place] = decals[place - 1];
+    }
+    keys[place] = key;
+    decals[place] = uint4(surfaceIndex, primitiveIndex, asuint(query.CandidateTriangleBarycentrics()));
+  }
+
+  for (uint i = 0; i < count; i++)
+  {
+    const Surface surface = surfaces[decals[i].x];
+    const GamePoint hit = loadPoint(surface, decals[i].y, asfloat(decals[i].zw), rayDir, coneWidth, true);
+    if (isClipped(surface, hit.position, 0.5f))
+    {
+      continue;
+    }
+    const GameMaterial decal = loadMaterial(surface, hit);
+    material.albedo = material.albedo * (1.0f - decal.opacity) + decal.albedo * decal.colorOpacity;
+    material.specular = material.specular * (1.0f - decal.opacity) + decal.specular * decal.colorOpacity;
+    material.roughness = lerp(material.roughness, decal.roughness, decal.opacity);
+    material.emission = lerp(material.emission, decal.emission, decal.opacity);
+    material.shadingNormal = safeNormalize(lerp(material.shadingNormal, decal.shadingNormal, decal.opacity), material.shadingNormal);
+  }
+}
+
+// ---- The functions RTXPT calls ----
+
+namespace Bridge
+{
+  uint getSampleIndex() { return cb.frameIdx; }
+  float getNoisyRadianceAttenuation() { return 1.0f; }
+  uint getMaxBounceLimit() { return args.bounceCount; }
+  uint getMaxDiffuseBounceLimit() { return args.diffuseBounceCount; }
+  float DiffuseEnvironmentMapMIPOffset() { return 0.0f; }
+  lpfloat loadIoR(const uint materialID) { return 1.5f; }
+
+  EnvMap CreateEnvMap()
+  {
+    EnvMap envMap;
+    envMap.unused = 0;
+    return envMap;
+  }
+
+  LightSampler CreateLightSampler(const uint2 pixelPos, bool isScreenSpaceCoherent)
+  {
+    LightSampler result;
+    result.SunCount = s_sun.valid ? 1 : 0;
+    result.LampIndex = cb.lightRanges[lightTypeSphere].offset;
+    result.LampCount = cb.lightRanges[lightTypeSphere].count;
+    result.IsScreenSpaceCoherent = isScreenSpaceCoherent;
+    return result;
+  }
+
+  LightSampler CreateLightSampler(const uint2 pixelPos, float rayConeWidth, float totalPathLength)
+  {
+    return CreateLightSampler(pixelPos, false);
+  }
+
+  PathTracer::WorkingContext GetWorkingContext()
+  {
+    PathTracer::WorkingContext context;
+    context.OutputColor = ColorOutput;
+    context.PtConsts.fireflyFilterThreshold = args.fireflyThreshold;
+    context.PtConsts.NEECandidateSamples = args.lightCandidates;
+    context.Debug.unused = 0;
+    context.DenoisingLayers.unused = 0;
+    return context;
+  }
+
+  bool traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pathVertexIndex, const uint2 pixelPos, DebugContext debug)
+  {
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(topLevelAS, cb.enableCullingSecondaryRays ? RAY_FLAG_CULL_BACK_FACING_TRIANGLES : RAY_FLAG_NONE, OBJECT_MASK_OPAQUE, ray);
+    uint seed = Hash32Combine(Hash32(pixelPos.x | (pixelPos.y << 16)), cb.frameIdx * 64 + pathVertexIndex * 2 + 1);
+    while (query.Proceed())
+    {
+      seed = Hash32(seed);
+      if (alphaTestHit((query.CandidateInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
+                       query.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * query.CandidateTriangleRayT(), Hash32ToFloat(seed)))
+      {
+        query.CommitNonOpaqueTriangleHit();
+      }
+    }
+    return query.CommittedStatus() == COMMITTED_NOTHING;
+  }
+
+  PathTracer::Surface loadSurface(const uint surfaceIndex, const uint primitiveIndex, const float2 barycentrics, const float3 rayDir,
+                                  const RayCone rayCone, const int pathVertexIndex, const uint2 pixelPos, DebugContext debug)
+  {
+    const Surface surface = surfaces[surfaceIndex];
+    const GamePoint hit = loadPoint(surface, primitiveIndex, barycentrics, rayDir, rayCone.getWidth(), pathVertexIndex == 1);
+    GameMaterial material = loadMaterial(surface, hit);
+    if (pathVertexIndex == 1 && cb.enableDecalMaterialBlending)
+    {
+      paintDecals(material, hit.position, rayDir, rayCone.getWidth());
+    }
+
+    s_lampCell = args.useLampGrid != 0 ? gridCell(args.cameraPosition, hit.position) : 0xFFFFFFFF;
+    s_isSkyCamera = surface.isSkyCamera;
+    s_isViewModel = surface.isViewModel;
+    s_isStatic = surface.isStatic;
+    s_isEmissive = any(material.emission > 0.0f);
+
+    ShadingData shading = ShadingData::make();
+    shading.posW = hit.position;
+    shading.V = -rayDir;
+    shading.frontFacing = true;
+    shading.toPrevPosW = hit.toPrevious;
+    shading.N = material.shadingNormal;
+    shading.faceNCorrected = hit.faceNormal;
+    shading.SetGeometryNormalAndShadowTerminatorK(hit.normal, 0.0f);
+    shading.SetTangentW(float4(hit.tangent, hit.tangentSign));
+    shading.AdjustShadingNormalAndComputeTangentSpace(true, false);
+
+    // RTXPT leaves 4 float steps, for meshes placed by their instance. Ours are placed when the BLAS is built, in steps
+    // that differ from the ones above, so a ray that started that close would hit its own surface.
+    shading.SetMaterialIDAndPosErrorScale(0, 16.0f * hit.positionSize);
+    shading.shadingFlags.setActiveLobes((uint)LobeType::All);
+    shading.SetIoR(1.0f, 1.5f);
+    shading.SetEmission(material.emission);
+
+    StandardBSDF bsdf = StandardBSDF::make(StandardBSDFData::make(material.albedo, material.specular, material.roughness, 0.0f, float3(0.0f), 0.0f, 0.0f));
+    return PathTracer::Surface::make(shading, bsdf, 0xFFFFFFFF, 0xFFFFFFFF);
+  }
+
+  // ---- Guides for ray reconstruction, from the first hit ----
+
+  void exportGuides(const uint2 pixelPos, const float hitDistance, const float3 toPrevious, const float3 diffuse, const float3 specular,
+                    const float3 normal, const float roughness)
+  {
+    const float3 direction = cameraPixelCoordinateToDirection(cb.camera, pixelPos, false).worldDirection;
+    const float2 ndc = cameraPixelCoordinateToNDC(cb.camera, pixelPos);
+    const float4 clip = mul(cb.camera.worldToProjectionJittered, float4(cameraGetWorldPosition(cb.camera) + direction * hitDistance, 1.0f));
+    MotionOutput[pixelPos] = cameraCalcMotionVectorPixel(cb.camera, ndc, cameraTranslatedWorldPosToPrevNDC(cb.camera, direction * hitDistance, toPrevious));
+    DepthOutput[pixelPos] = clip.z / clip.w;
+    LinearViewZOutput[pixelPos] = mul(cb.camera.translatedWorldToView, float4(direction * hitDistance, 1.0f)).z;
+    AlbedoOutput[pixelPos] = float4(diffuse, 0.0f);
+    SpecularOutput[pixelPos] = float4(specular, 0.0f);
+    NormalOutput[pixelPos] = float4(normal, 0.0f);
+    RoughnessOutput[pixelPos] = roughness;
+    DisocclusionOutput[pixelPos] = 0.0f;
+    SharedFlagsOutput[pixelPos] = uint16_t(s_isViewModel ? GEOMETRY_FLAGS_VIEW_MODEL : s_isSkyCamera ? GEOMETRY_FLAGS_SKY_CAMERA : 0);
+    MotionBlurSurfaceFlags flags;
+    flags.isViewModel = s_isViewModel;
+    flags.isStatic = s_isStatic;
+    flags.isEmissive = s_isEmissive;
+    flags.isMaskOut = false;
+    motionBlurSurfaceFlagsWriteToGBuffer(flags, pixelPos, SurfaceFlagsOutput);
+    s_fog = gameFog(direction * hitDistance, s_isSkyCamera);
+  }
+
+  void ExportSurfaceInit(uint2 pixelPos) { }
+
+  void ExportNonSurface(const PathState path, float3 virtualWorldPos, float3 motionVectors)
+  {
+    if (path.getVertexIndex() != 1)
+    {
+      return;
+    }
+    const uint2 pixelPos = path.GetPixelPos();
+    const float3 direction = cameraPixelCoordinateToDirection(cb.camera, pixelPos, false).worldDirection;
+    const float4 previousClip = mul(cb.camera.prevWorldToProjection, float4(direction, 0.0f));
+    // The sky cube was drawn with the fog in it.
+    s_fog = args.skyFromProbe != 0 ? float4(0.0f) : gameFog(direction * cb.primaryDirectMissLinearViewZ, true);
+    const float3 sky = lerp(CreateEnvMap().EvalLocal(direction, 0.0f), s_fog.rgb, s_fog.a);
+    MotionOutput[pixelPos] = cameraCalcMotionVectorPixel(cb.camera, cameraPixelCoordinateToNDC(cb.camera, pixelPos), previousClip.xy / previousClip.w);
+    DepthOutput[pixelPos] = cb.clearColorDepth;
+    LinearViewZOutput[pixelPos] = cb.primaryDirectMissLinearViewZ;
+    AlbedoOutput[pixelPos] = float4(sqrt(sky / (1.0f + sky)), 0.0f);   // RTXPT's trick: the sky needs some colour to hold on to
+    SpecularOutput[pixelPos] = float4(0.0f);
+    NormalOutput[pixelPos] = float4(-direction, 0.0f);
+    RoughnessOutput[pixelPos] = 1.0f;
+    DisocclusionOutput[pixelPos] = 0.0f;
+    SharedFlagsOutput[pixelPos] = uint16_t(GEOMETRY_FLAGS_SKY_CAMERA);
+    SurfaceFlagsOutput[pixelPos] = kPrimarySurfaceFlagPrimaryRayMiss;
+  }
+
+  void ExportSurface(const PathState path, PathTracer::Surface surface, float sceneLength, float3 motionVectors)
+  {
+    if (path.getVertexIndex() != 1)
+    {
+      return;
+    }
+    float3 diffuse, specular;
+    surface.bsdf.estimateSpecDiffBSDF(diffuse, specular, surface.shadingData.N, surface.shadingData.V);
+    exportGuides(path.GetPixelPos(), sceneLength, surface.shadingData.toPrevPosW, diffuse, specular,
+                 surface.shadingData.N, surface.bsdf.data.Roughness());
+  }
+}
+
+#define void [mutating] void
+#include "rtx/external/rtxpt/PathTracer/PathTracer.hlsli"
+#include "rtx/external/rtxpt/PathTracer/PathTracerHandleHit.hlsli"
+#undef void
+#endif // RTXPT_SCENE_ONLY

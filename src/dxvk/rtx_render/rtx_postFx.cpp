@@ -21,6 +21,7 @@
 */
 #include "rtx_context.h"
 #include "rtx_postFx.h"
+#include "rtx_rtxpt.h"
 #include "rtx_scene_manager.h"
 #include "dxvk_device.h"
 #include "dxvk_scoped_annotation.h"
@@ -92,7 +93,7 @@ namespace dxvk {
         STRUCTURED_BUFFER(POST_FX_HAZE_SHEET_CONSTANTS)
       END_PARAMETER()
 
-      INTERFACE_OUTPUT_SLOTS(2);
+      INTERFACE_OUTPUT_SLOTS(3);
     };
 
     class HazeSheetFragmentShader : public ManagedShader
@@ -108,8 +109,8 @@ namespace dxvk {
         SAMPLER2D(POST_FX_HAZE_SHEET_OPACITY_INPUT)
       END_PARAMETER()
 
-      INTERFACE_INPUT_SLOTS(2);
-      INTERFACE_OUTPUT_SLOTS(2);
+      INTERFACE_INPUT_SLOTS(3);    // one bit per slot
+      INTERFACE_OUTPUT_SLOTS(3);
     };
 
     PREWARM_SHADER_PIPELINE(HazeSheetVertexShader);
@@ -285,7 +286,9 @@ namespace dxvk {
 
     ctx->pushConstants(0, sizeof(postFxArgs), &postFxArgs);
 
-    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SCREEN_SPACE_MOTION_INPUT, rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view, nullptr);
+    // RTXPT writes the one for ray reconstruction alone.
+    ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SCREEN_SPACE_MOTION_INPUT, RtxptPass::isActive()
+      ? rtOutput.m_downscaled.primaryScreenSpaceMotionVectorDLSSRR.view : rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view, nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_SURFACE_FLAGS_INPUT, rtOutput.m_downscaled.primarySurfaceFlagsIntermediateTexture2.view(Resources::AccessType::Read), nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_MOTION_BLUR_BLUE_NOISE_TEXTURE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);

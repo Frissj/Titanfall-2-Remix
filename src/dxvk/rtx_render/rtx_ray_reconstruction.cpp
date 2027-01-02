@@ -173,10 +173,12 @@ namespace dxvk {
 
     // The compacted GBuffer writes the guides in their final form,
     // so this pass only has work for the disocclusion mask blur and debug views.
-    const bool preparePassHasWork =
+    // RTXPT also writes them in their final form, and no specular hit distance.
+    const bool rtxpt = RtxptPass::isActive();
+    const bool preparePassHasWork = !rtxpt && (
       rtOutput.m_raytraceArgs.sparseRenderingArgs.mode == SparseRenderingMode::Off ||
       enableDisocclusionMaskBlur() ||
-      rtOutput.m_raytraceArgs.debugView != DEBUG_VIEW_DISABLED;
+      rtOutput.m_raytraceArgs.debugView != DEBUG_VIEW_DISABLED);
 
     if (preparePassHasWork) {
       ScopedGpuProfileZone(ctx, "Prepare DLSS");
@@ -264,7 +266,7 @@ namespace dxvk {
         rtOutput.m_downscaled.primaryWorldShadingNormalDLSSRR.view(Resources::AccessType::Read),
         specularAlbedoGuide.view,
         rtOutput.m_downscaled.primaryPerceptualRoughness.view,
-        rtOutput.m_downscaled.rayReconstructionHitDistance.view(Resources::AccessType::Read),
+        rtxpt ? nullptr : rtOutput.m_downscaled.rayReconstructionHitDistance.view(Resources::AccessType::Read),
         colorBeforeTransparencyGuide ? rtOutput.m_colorBeforeTransparency.view : nullptr
       };
 
@@ -329,8 +331,8 @@ namespace dxvk {
       buffers.pSpecularAlbedo = specularAlbedoInput;
       buffers.pNormals = normalsInput;
       buffers.pRoughness = &rtOutput.m_downscaled.primaryPerceptualRoughness;
-      buffers.pHitDistance = useSpecularHitDistance() ? &rtOutput.m_downscaled.rayReconstructionHitDistance.resource(Resources::AccessType::Read) : nullptr;
-      buffers.pDisocclusionMask = enableDisocclusionMaskBlur()
+      buffers.pHitDistance = useSpecularHitDistance() && !rtxpt ? &rtOutput.m_downscaled.rayReconstructionHitDistance.resource(Resources::AccessType::Read) : nullptr;
+      buffers.pDisocclusionMask = enableDisocclusionMaskBlur() && !rtxpt
         ? &rtOutput.m_downscaled.primaryDisocclusionMaskForRR.resource(Resources::AccessType::Read)
         : &rtOutput.m_downscaled.primaryDisocclusionThresholdMix;
       buffers.pColorBeforeTransparency = colorBeforeTransparencyGuide ? &rtOutput.m_colorBeforeTransparency : nullptr;

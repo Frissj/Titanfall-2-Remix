@@ -1,0 +1,39 @@
+// The game's particles and see-through sheets, drawn as triangles over the finished picture. No ray meets them.
+#pragma once
+
+#define RTXPT_SCENE_ONLY
+#include "rtx/pass/common_bindings.slangh"
+#include "rtx/pass/rtxpt/rtxpt_args.h"
+#include "rtx/pass/rtxpt/rtxpt_lamp.slangh"
+#include "rtx/pass/composite/engine_fog.slangh"
+#include "rtx/pass/instance_definitions.h"
+#include "rtx/utility/math.slangh"
+#include "rtx/utility/color.slangh"
+#include "rtx/utility/packing.slangh"
+#include "rtx/concept/camera/camera.slangh"
+#include "rtx/concept/surface_material/opaque_surface_material_blending.slangh"
+
+layout(binding = RTXPT_BINDING_CONSTANTS)
+ConstantBuffer<RtxptArgs> args;
+
+layout(binding = RTXPT_BINDING_LIGHT_VOLUME)
+StructuredBuffer<float4> LightVolume;
+
+layout(binding = RTXPT_BINDING_LINEAR_VIEW_Z)
+Texture2D<float> SceneViewZ;
+
+layout(push_constant)
+ConstantBuffer<RtxptParticleArgs> draw;
+
+#include "rtx/pass/rtxpt/rtxpt_bridge.slangh"
+
+struct ParticleVertex
+{
+  float4 position : SV_Position;
+  float2 uv       : TEXCOORD0;
+  float4 color    : TEXCOORD1;
+  float4 light    : TEXCOORD2;   // from the light volume; w = distance ahead of the camera (SV_Position.w is 1/w in Vulkan)
+  float4 fog      : TEXCOORD3;
+  float3 toPoint  : TEXCOORD4;   // from the camera
+  float3 normal   : TEXCOORD5;
+};

@@ -170,8 +170,9 @@ namespace dxvk {
     ImportanceSampled = 0,   // Importance sampled integration - provides the noisiest output and used primarily for reference comparisons
     ReSTIRGI = 1,            // Importance Sampled + ReSTIR GI integrations
     NeuralRadianceCache = 2, // Implements a live trained neural network to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.
-    SHaRC = 3,               // Implements a Spatially Hashed Radiance Cache (SHaRC) to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.        
-  
+    SHaRC = 3,               // Implements a Spatially Hashed Radiance Cache (SHaRC) to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.
+    RTXPT = 4,               // NVIDIA's RTXPT path tracer in place of every ray tracing pass, see RtxptPass.
+
     Count
   };
 
@@ -670,7 +671,9 @@ namespace dxvk {
                    "2: RTX Neural Radiance Cache (NRC). NRC is an AI based world space radiance cache. It is live trained by the path tracer\n"
                    "   and remains available as an alternative cache path.\n"
                    "3: Spatially Hashed Radiance Cache (SHaRC). SHaRC is the default world-space radiance cache. It uses a spatial hash\n"
-                   "   to store radiance and allows paths to terminate early by looking up cached values.\n",
+                   "   to store radiance and allows paths to terminate early by looking up cached values.\n"
+                   "4: RTXPT. NVIDIA's RTXPT path tracer, in place of every other ray tracing pass. Needs Ray Reconstruction.\n"
+                   "   Basic so far: no particles, decals, glass, fog or screens.\n",
                    args.environment = "RTX_INTEGRATE_INDIRECT_MODE",
                    args.flags = RtxOptionFlags::UserSetting);
     RTX_OPTION_ARGS("rtx", UpscalerType, upscalerType, UpscalerType::DLSS, "Upscaling boosts performance with varying degrees of image quality tradeoff depending on the type of upscaler and the quality mode/preset.",

@@ -1121,7 +1121,8 @@ namespace dxvk {
     if (!RtxOptions::isRayReconstructionEnabled()) {
       return false;
     }
-    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
+    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI
+     || RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::RTXPT) {
       return false;
     }
     return true;

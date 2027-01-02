@@ -456,6 +456,7 @@ namespace dxvk {
     // We still need to clear caches even if the scene wasn't rendered
     m_bindlessResourceManager.releaseBufferDescriptors(ctx, needWfi);
     m_bufferCache.clear();
+    m_plainMaterials.clear();
     m_preCreationSurfaceMaterialMap.clear();
     m_volumeMaterialCache.clear();
 
@@ -702,6 +703,7 @@ namespace dxvk {
     // texture manager, and DxvkObjects destroys both before it destroys us. This is
     // the only point on the teardown path where everything they touch is still alive.
     jobs::flush(m_freeing);
+    m_plainMaterials.clear();
     m_pReplacer->onDestroy();
 
     m_accelManager.onDestroy();
@@ -2959,9 +2961,19 @@ namespace dxvk {
     struct Look {
       std::shared_ptr<const ReplacementBucket> replacements;
       XXH64_hash_t hashes[3] = { kEmptyHash, kEmptyHash, kEmptyHash };
+      XXH64_hash_t newMaterial = kEmptyHash;   // the key of a material that m_plainMaterials did not have
       bool ready = false;
     };
     std::vector<Look> looks(batch.size());
+
+    // Materials that are the game's own, kept from frame to frame. Nothing changes one once it is made.
+    if (std::exchange(m_plainMaterialOptions, RtxOptionImpl::getChangeCount()) != RtxOptionImpl::getChangeCount()) {
+      m_plainMaterials.clear();
+    } else if (fid % 256u == 0u) {
+      for (auto it = m_plainMaterials.begin(); it != m_plainMaterials.end(); ) {
+        it = fid - it->second.lastFrame.load(std::memory_order_relaxed) > 256u ? m_plainMaterials.erase(it) : std::next(it);
+      }
+    }
     std::vector<std::vector<uint32_t>> shards;
     std::unordered_map<BlasEntry*, uint32_t> shardOf;
 
@@ -2989,7 +3001,22 @@ namespace dxvk {
         look.hashes[2] = dcs.getHashLegacy(rules::LegacyAssetHash1);
         look.replacements = m_pReplacer->getReplacementsForMesh(look.hashes[2]);
       }
-      batch[i].info->renderMaterial = std::make_shared<MaterialData>(determineMaterialData(nullptr, dcs));
+      std::shared_ptr<MaterialData>& material = batch[i].info->renderMaterial;
+      size_t portal;
+      const bool plain = dcs.findMaterialReplacement([this](XXH64_hash_t hash) { return m_pReplacer->getReplacementMaterial(hash); }) == nullptr
+        && !RtxOptions::getRayPortalTextureIndex(dcs.getMaterialData().getHash(), portal);
+      const XXH64_hash_t key = plain ? dcs.getMaterialData().getOpaqueConversionKey() : kEmptyHash;
+      // Only read here: what is missing goes in when the next stage runs, alone.
+      const auto known = plain ? m_plainMaterials.find(key) : m_plainMaterials.end();
+      if (known != m_plainMaterials.end()) {
+        material = known->second.material;
+        if (known->second.lastFrame.load(std::memory_order_relaxed) != fid) {
+          known->second.lastFrame.store(fid, std::memory_order_relaxed);
+        }
+      } else {
+        material = std::make_shared<MaterialData>(determineMaterialData(nullptr, dcs));
+        look.newMaterial = key;
+      }
     });
 
     // The shared tables, in order: camera, fog, resident records and the geometry cache.
@@ -3001,6 +3028,11 @@ namespace dxvk {
         info.route = ShardedDrawInfo::Route::kLegacyCS;
         if (!look.ready) {
           continue;
+        }
+        if (look.newMaterial != kEmptyHash) {
+          PlainMaterial& kept = m_plainMaterials[look.newMaterial];
+          kept.material = info.renderMaterial;
+          kept.lastFrame.store(fid, std::memory_order_relaxed);
         }
         dcs.cameraType = m_cameraManager.processCameraData(dcs);
         info.cameraDone = true;

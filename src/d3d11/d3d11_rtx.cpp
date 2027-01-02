@@ -11026,6 +11026,16 @@ namespace dxvk {
           (c[3] + (end[3] - c[3]) * t) * (1.0f + t * (crop[0] - 1.0f)), uv[2] + (uv[0] - uv[2]) * where[1], uv[1] + (uv[3] - uv[1]) * where[2]);
     }
 
+    // As the camera sees them; then as light, if that differs and anyone asks. Both make the same cards in the same order.
+    const float zoomRight = length(Vector3(clip[0], clip[1], clip[2])), zoomUp = length(Vector3(clip[4], clip[5], clip[6]));
+    uint32_t made = 0u, clear = 0u, faint = 0u, cut = 0u;   // the threads share cardCounts: once per draw, not per card
+    cards.indices.reserve(points ? size_t(count) * 6 : 0u);
+    for (const bool seen : { true, false }) {
+    if (!seen) {
+      if (!points || !faded || source.sky || !(gun || brightest > 1.05f)) break;
+      light.vertices.swap(cards.vertices);   // add() fills cards.vertices: swapped back below
+      cards.vertices.reserve(light.vertices.size());
+    }
     for (UINT i = 0; points && i < count; ++i) {
       if (!decode(fields[0], i, p) || !decode(fields[1], i, c) || !decode(fields[2], i, uv) || !decode(fields[3], i, uvNext) || !decode(fields[4], i, shape)) {
         ONCE(Logger::warn("[FireLight] points not readable"));
@@ -11055,8 +11065,8 @@ namespace dxvk {
       uint32_t screenArea = 0u;
       const Vector3 toCard = at - Vector3(camera[0], camera[1], camera[2]);
       const float depth = dot(toCard, forward);
-      if (depth > 1.0f && nearFade > 0.0f && !source.sky) {
-        const float zoomX = length(Vector3(clip[0], clip[1], clip[2])) / depth, zoomY = length(Vector3(clip[4], clip[5], clip[6])) / depth;
+      if (seen && depth > 1.0f && nearFade > 0.0f && !source.sky) {
+        const float zoomX = zoomRight / depth, zoomY = zoomUp / depth;
         const float size = std::min(wide, limits[1] * distance), x = dot(toCard, right) * zoomX, y = dot(toCard, up) * zoomY;
         const float across  = std::min(x + size * zoomX, 1.0f) - std::max(x - size * zoomX, -1.0f);
         const float upwards = std::min(y + size * zoomY, 1.0f) - std::max(y - size * zoomY, -1.0f);
@@ -11067,41 +11077,43 @@ namespace dxvk {
         if (weight < 1.0f / 255.0f) continue;
         const float (&frame)[4] = next == 0 ? uv : uvNext;
         const uint32_t alpha = byte(opacity * farFade * nearFade * weight);
-        cardCounts().made.fetch_add(screenArea, std::memory_order_relaxed);
-        if (alpha == 0u) cardCounts().clear.fetch_add(screenArea, std::memory_order_relaxed);
-        if (alpha <= 2u) cardCounts().faint.fetch_add(screenArea, std::memory_order_relaxed);
+        made += screenArea;
+        if (alpha == 0u) clear += screenArea;
+        if (alpha <= 2u) faint += screenArea;
         if (byte(opacity * farFade * weight) == 0u) continue;
         float range[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
         if (picture != nullptr) {
           // A small card is read from a smaller picture, whose texels reach further. 800: pixels up the screen, about.
-          const float pixels = wide * length(Vector3(clip[4], clip[5], clip[6])) / std::max(distance, 1.0f) * 800.0f;
+          const float pixels = wide * zoomUp / std::max(distance, 1.0f) * 800.0f;
           const float texels = std::max(std::abs(frame[0] - frame[2]) * picture->width, std::abs(frame[1] - frame[3]) * picture->height);
           if (!picture->reach(cards.additive && cards.ramp == nullptr, frame, 1.0f + std::ceil(texels / std::max(pixels, 1.0f)), range)) {
-            cardCounts().cut.fetch_add(screenArea, std::memory_order_relaxed);
+            cut += screenArea;
             continue;
           }
-          cardCounts().cut.fetch_add(uint32_t(float(screenArea) * (1.0f - 0.25f * (range[1] - range[0]) * (range[3] - range[2]))), std::memory_order_relaxed);
+          cut += uint32_t(float(screenArea) * (1.0f - 0.25f * (range[1] - range[0]) * (range[3] - range[2])));
         }
-        for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
-          cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
-        // As light, then as seen. The game fades a card's colour as well as its opacity; colours are kept as roots.
-        for (const bool seen : { false, true }) {
-          const float fade = seen ? farFade * nearFade : farFade, size = !seen ? wide : nearFade > 0.0f ? std::min(wide, limits[1] * distance) : 0.0f;
-          const float root = std::sqrt(fade);
-          for (int corner = 0; corner < 4; ++corner) {
-            const float su = range[corner == 1 || corner == 2 ? 1 : 0], sv = range[corner >= 2 ? 3 : 2];
-            add(at + (u * su + v * sv) * size, c[0] * root, c[1] * root, c[2] * root, opacity * fade * weight,
-              frame[2] + (frame[0] - frame[2]) * (0.5f + 0.5f * su), frame[3] + (frame[1] - frame[3]) * (0.5f + 0.5f * sv));
-            if (!seen) {
-              light.vertices.push_back(cards.vertices.back());
-              cards.vertices.pop_back();
-            }
-          }
+        if (seen)
+          for (const uint32_t corner : { 0u, 1u, 2u, 0u, 2u, 3u })
+            cards.indices.push_back(uint32_t(cards.vertices.size()) + corner);
+        // The game fades a card's colour as well as its opacity; colours are kept as roots.
+        const float fade = seen ? farFade * nearFade : farFade, size = !seen ? wide : nearFade > 0.0f ? std::min(wide, limits[1] * distance) : 0.0f;
+        const float root = std::sqrt(fade);
+        for (int corner = 0; corner < 4; ++corner) {
+          const float su = range[corner == 1 || corner == 2 ? 1 : 0], sv = range[corner >= 2 ? 3 : 2];
+          add(at + (u * su + v * sv) * size, c[0] * root, c[1] * root, c[2] * root, opacity * fade * weight,
+            frame[2] + (frame[0] - frame[2]) * (0.5f + 0.5f * su), frame[3] + (frame[1] - frame[3]) * (0.5f + 0.5f * sv));
         }
       }
     }
-    if (!faded)
-      light.vertices.clear();
+    if (!seen)
+      light.vertices.swap(cards.vertices);
+    }
+    if (made != 0u) {
+      cardCounts().made.fetch_add(made, std::memory_order_relaxed);
+      cardCounts().clear.fetch_add(clear, std::memory_order_relaxed);
+      cardCounts().faint.fetch_add(faint, std::memory_order_relaxed);
+      cardCounts().cut.fetch_add(cut, std::memory_order_relaxed);
+    }
 
     if (source.sky && !cards.vertices.empty()) {
       const float scale = RtxOptions::skyReprojectScale();

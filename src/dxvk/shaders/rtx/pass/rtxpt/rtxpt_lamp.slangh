@@ -1,0 +1,64 @@
+// The game's lamps, for the lamp grid and for the path tracer.
+#pragma once
+
+#include "rtx/concept/light/light.h"
+#include "rtx/utility/packing.slangh"
+
+uint lampMode(const MemoryPolymorphicLight light) { return (light.data3.w >> 1) & 0x7; }
+float lampRange(const MemoryPolymorphicLight light) { return f16tof32(light.data3.x & 0xFFFF); }
+
+// sphereLightCalcGameFade without its spot: how much of the lamp's light is left at this distance.
+float lampFade(const MemoryPolymorphicLight light, const float distance2)
+{
+  const float range = lampRange(light);
+  const float x = min(distance2 / (range * range), 1.0f);
+  return (lampMode(light) & 2) != 0
+    ? (1.0f - x * x) * (1.0f - x * x) / (distance2 + 1.0f)
+    : max(1.0f + sqrt(x) * f16tof32(light.data3.y & 0xFFFF) + x * f16tof32(light.data3.y >> 16), 0.0f);
+}
+
+// What a white wall facing the lamp gives back, with nothing in between (sphereLightCreate, sphereLightCalcGameFade).
+float3 lampLight(const MemoryPolymorphicLight light, const float3 toLamp)
+{
+  const uint mode = lampMode(light);
+  const float distance2 = dot(toLamp, toLamp);
+  float fade = lampFade(light, distance2);
+  if ((mode & 4) != 0)
+  {
+    const float spot = saturate(asfloat(light.data2.w) + dot(asfloat(light.data2.xyz), toLamp / sqrt(max(distance2, 1e-6f))));
+    fade *= spot + f16tof32(light.data3.x >> 16) * (spot * spot - spot);
+  }
+  return mode != 0 ? logLuv32ToRadiance(light.data1.x) * fade : float3(0.0f);
+}
+
+// ---- The grid around the camera: nested cubes of cells (rtxpt_args.h), that step along with it by whole cells ----
+
+float gridCellSize(const uint level) { return RTXPT_LAMP_GRID_CELL_SIZE * float(1u << (2 * level)); }
+
+float3 gridCenter(const float3 camera, const uint level) { return floor(camera / gridCellSize(level) + 0.5f) * gridCellSize(level); }
+
+uint gridIndex(const uint3 coord, const uint level)
+{
+  return coord.x + RTXPT_LAMP_GRID_WIDTH * (coord.y + RTXPT_LAMP_GRID_WIDTH * (coord.z + RTXPT_LAMP_GRID_WIDTH * level));
+}
+
+// The smallest level that holds the point, which is RTXPT_LAMP_GRID_LEVELS when it lies outside all of them.
+uint gridLevel(const float3 camera, const float3 position)
+{
+  const float3 away = abs(position - camera);
+  const float reach = (0.5f * float(RTXPT_LAMP_GRID_WIDTH) - 0.5f) * RTXPT_LAMP_GRID_CELL_SIZE;   // the camera is up to half a cell off the middle
+  const float farthest = max(max(max(away.x, away.y), away.z) / reach * 1.0001f, 1.0f);
+  return min(uint(ceil(log2(farthest) * 0.5f)), RTXPT_LAMP_GRID_LEVELS);
+}
+
+// The smallest cell that holds the point, or 0xFFFFFFFF.
+uint gridCell(const float3 camera, const float3 position)
+{
+  const uint level = gridLevel(camera, position);
+  if (level == RTXPT_LAMP_GRID_LEVELS)
+  {
+    return 0xFFFFFFFF;
+  }
+  const int3 coord = int3(floor((position - gridCenter(camera, level)) / gridCellSize(level))) + RTXPT_LAMP_GRID_WIDTH / 2;
+  return gridIndex(uint3(clamp(coord, int3(0), int3(RTXPT_LAMP_GRID_WIDTH - 1))), level);
+}

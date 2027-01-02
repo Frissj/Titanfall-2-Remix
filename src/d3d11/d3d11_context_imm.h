@@ -122,6 +122,8 @@ namespace dxvk {
   private:
 
     uint64_t                m_presentSeq = 0ull;
+    // The last Present interval whose event query the GPU has finished. See GameSyncOptions.
+    Rc<sync::Fence>         m_gameSyncDone = new sync::Fence(0);
 
     DxvkCsThread            m_csThread;
     uint64_t                m_csSeqNum = 0ull;

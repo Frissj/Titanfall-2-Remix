@@ -227,6 +227,7 @@ namespace dxvk {
   protected:
     virtual void updateComputeShaderResources() override;
     virtual void updateRaytracingShaderResources() override;
+    virtual void updateGraphicsShaderResources() override;
 
   private:
     // NV-DXVK [perf]: GPU time per RT pass. See markGpuStage in injectRTX.

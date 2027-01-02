@@ -877,6 +877,12 @@ private:
     bool same = false;              // as in the last frame
   };
   std::vector<RtxLegacyLight> m_queuedLights;
+  struct PlainMaterial {
+    std::shared_ptr<MaterialData> material;
+    std::atomic<uint32_t> lastFrame { 0u };
+  };
+  std::unordered_map<XXH64_hash_t, PlainMaterial> m_plainMaterials;   // by LegacyMaterialData::getOpaqueConversionKey
+  uint32_t m_plainMaterialOptions = UINT32_MAX;                       // and the options they were made under
   std::array<uint32_t, size_t(ResidentScene::ServeVerdict::kCount)> m_notServed = {};   // by reason, for the log
   uint32_t m_notServedFrames = 0;
   std::vector<ConvertedLight> m_convertedLights;   // by place in the queue: a lamp that did not change is not made again

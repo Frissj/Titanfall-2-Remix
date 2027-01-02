@@ -3053,10 +3053,19 @@ namespace dxvk {
         markStage(tStage, perfFrame.prepUs);
         markGpuStage();
 
+        // RTXPT draws the whole scene in one pass inside dispatchPathTracing. Every other pass that makes the picture,
+        // or reads a buffer only the old passes write, is skipped. Their timing marks stay: names are positional.
+        const bool rtxpt = RtxptPass::isActive();
+
         // Volumetric Lighting
-        dispatchVolumetrics(rtOutput);
+        if (!rtxpt) {
+          dispatchVolumetrics(rtOutput);
+        }
         markStage(tStage, perfFrame.volumetricsUs);
-        markGpuStage();
+        // RTXPT places this one itself, after its lamp grid.
+        if (!rtxpt) {
+          markGpuStage();
+        }
 
         // Path Tracing
         dispatchPathTracing(rtOutput);
@@ -3095,7 +3104,9 @@ namespace dxvk {
         // otherwise a frame where confidence does not dispatch would drop a mark
         // and shift every later label.
         markGpuStageBeforeNextDispatch();
-        m_common->metaRtxdiRayQuery().dispatchConfidence(this, rtOutput);
+        if (!rtxpt) {
+          m_common->metaRtxdiRayQuery().dispatchConfidence(this, rtOutput);
+        }
         markGpuStageIfPending();
         markStage(tStage, perfFrame.rtxdiUs);
         markGpuStage();
@@ -3107,7 +3118,9 @@ namespace dxvk {
 
         // NV-DXVK [MtnRadiance]: sample albedo/direct/indirect for distant-hit pixels
         // HERE — before demodulate (radiance still raw, not divided by albedo).
-        captureMountainRadianceProbe(rtOutput);
+        if (!rtxpt) {
+          captureMountainRadianceProbe(rtOutput);
+        }
 
         if (captureScreenImage && captureDebugImage) {
           takeScreenshot("baseReflectivity", rtOutput.m_downscaled.primaryBaseReflectivity.image(Resources::AccessType::Read));
@@ -3121,7 +3134,9 @@ namespace dxvk {
         }
 
         // Demodulation
-        dispatchDemodulate(rtOutput);
+        if (!rtxpt) {
+          dispatchDemodulate(rtOutput);
+        }
         markStage(tStage, perfFrame.demodulateUs);
         markGpuStage();
 
@@ -3132,7 +3147,9 @@ namespace dxvk {
         }
 
         // Denoising
-        dispatchDenoise(rtOutput);
+        if (!rtxpt) {
+          dispatchDenoise(rtOutput);
+        }
         markStage(tStage, perfFrame.denoiseUs);
         markGpuStage();
 
@@ -3143,7 +3160,9 @@ namespace dxvk {
         }
 
         // Composition
-        dispatchComposite(rtOutput);
+        if (!rtxpt) {
+          dispatchComposite(rtOutput);
+        }
         markStage(tStage, perfFrame.compositeUs);
         markGpuStage();
 
@@ -3169,7 +3188,9 @@ namespace dxvk {
         }
 
         getCommonObjects()->getTextureManager().copySamplerFeedbackToHost(this);
-        dispatchObjectPicking(rtOutput, downscaledExtent, targetImage->info().extent);
+        if (!rtxpt) {
+          dispatchObjectPicking(rtOutput, downscaledExtent, targetImage->info().extent);
+        }
         markGpuStage();
 
         // NV-DXVK [perf]: NULL-INTERVAL CONTROL, deliberately at this exact point.
@@ -3238,8 +3259,14 @@ namespace dxvk {
         markStage(tStage, perfFrame.upscalerUs);
         markGpuStage();
 
-        RtxDustParticles& dust = m_common->metaDustParticles();
-        dust.simulateAndDraw(this, m_state, rtOutput);
+        if (rtxpt) {
+          m_common->metaRtxpt().drawParticles(this, rtOutput);
+        } else {
+          RtxDustParticles& dust = m_common->metaDustParticles();
+          dust.simulateAndDraw(this, m_state, rtOutput);
+        }
+        spillRenderPass(false);
+        markGpuStage();
 
         // NV-DXVK [auto exposure plus]: local exposure correction, before bloom on purpose.
         // Bloom smears bright regions outwards, so a pyramid built after it would read an
@@ -3250,9 +3277,11 @@ namespace dxvk {
         dispatchAutoExposurePlus(rtOutput);
 
         // The game's heat haze bends the finished scene before its post effects run.
+        // It also lays the game's particles over the picture.
         m_common->metaPostFx().dispatchHeatHaze(this,
           getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
           rtOutput);
+        markGpuStage();
 
         // Measures the exposure itself when it runs.
         const bool dlssNrEnabled = dispatchDlssNR(rtOutput);
@@ -3267,9 +3296,11 @@ namespace dxvk {
         }
 
         dispatchBloom(rtOutput);
+        markGpuStage();
 
         // Motion blur runs before tonemapping while the image is still in linear HDR space.
         dispatchPostFxMotionBlur(rtOutput);
+        markGpuStage();
 
         dispatchToneMapping(rtOutput, /* updateAutoExposure = */ false);
 
@@ -5948,6 +5979,7 @@ namespace dxvk {
     const auto& guideDebugView = m_common->metaDebugView();
     constants.writeColorBeforeTransparencyGuide = useRR && rtOutput.m_colorBeforeTransparency.isValid()
       && !RtxOptions::useDenoiserReferenceMode()
+      && !RtxptPass::isActive()   // the composite writes it
       && !(guideDebugView.isActive() && guideDebugView.shouldRunDispatchPostCompositePass());
 
     // The denoising normals are consumed only by NRD. dispatchDenoise reads these back rather than
@@ -6504,7 +6536,7 @@ namespace dxvk {
         // marks at the end of the postComposite block contains no commands at all.
         // See the note at that insertion point. It is after gb_primaryRays, so
         // kGbPrimaryRaysSlot and the strcmp guard's index are both unaffected.
-        "debugView", "postComposite", "pc_null", "upscaler", "finalBlit", "endFrame",
+        "debugView", "postComposite", "pc_null", "upscaler", "particles", "gunAndHaze", "exposureBloom", "motionBlur", "finalBlit", "endFrame",
       };
       constexpr uint32_t kNumNames = sizeof(kStageNames) / sizeof(kStageNames[0]);
 
@@ -6542,7 +6574,13 @@ namespace dxvk {
         // actually emitted. If it does not match where kStageNames[i-1] lives in
         // this file, the label is misassigned and the number belongs to another
         // pass. Read the @line, not the name.
-        line += str::format(" ", kStageNames[i - 1], "=", ms, "@", gpuStages.lastMarkLine[i]);
+        const char* shownName = kStageNames[i - 1];
+        if (RtxptPass::isActive()) {
+          if      (std::strcmp(shownName, "volumetrics") == 0)    shownName = "rtxptLampGrid";
+          else if (std::strcmp(shownName, "gb_bindWait") == 0)    shownName = "rtxptLightVolume";
+          else if (std::strcmp(shownName, "gb_primaryRays") == 0) shownName = "rtxptPathTrace";
+        }
+        line += str::format(" ", shownName, "=", ms, "@", gpuStages.lastMarkLine[i]);
 
         // NV-DXVK [Perf.Report]: matched by NAME, not by slot index. kStageNames
         // maps positionally and that mapping has shifted before -- a slot-index
@@ -7729,6 +7767,16 @@ namespace dxvk {
   }
 
   void RtxContext::dispatchPathTracing(const Resources::RaytracingOutput& rtOutput) {
+    if (RtxptPass::isActive()) {
+      // volumetrics holds its lamp grid, gb_bindWait its light volume and gb_primaryRays the path tracer.
+      // The log prints them by those names. The marks after them, up to pt_integrate, read zero.
+      m_common->metaRtxpt().dispatch(this, rtOutput);
+      markGpuStageIfPending();
+      for (uint32_t i = 0; i < 10; i++) {
+        markGpuStage();
+      }
+      return;
+    }
 
     // NV-DXVK [TlasProbe]: run BEFORE the gbuffer pass, against the same TLAS
     // the gbuffer is about to traverse and in the same command buffer, so the
@@ -12230,6 +12278,21 @@ namespace dxvk {
       m_cmd->cmdBindDescriptorSet(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout->pipelineLayout(), 
                                   getSceneManager().getBindlessResourceManager().getGlobalBindlessTableSet(BindlessResourceManager::Samplers),
                                   BINDING_SET_BINDLESS_SAMPLER);
+    }
+  }
+
+  void RtxContext::updateGraphicsShaderResources() {
+    DxvkContext::updateGraphicsShaderResources();
+
+    auto&& layout = m_state.gp.pipeline->layout();
+    if (layout->requiresExtraDescriptorSet()) {
+      const BindlessResourceManager& tables = getSceneManager().getBindlessResourceManager();
+      m_cmd->cmdBindDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, layout->pipelineLayout(),
+                                  tables.getGlobalBindlessTableSet(BindlessResourceManager::Textures), BINDING_SET_BINDLESS_TEXTURE2D);
+      m_cmd->cmdBindDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, layout->pipelineLayout(),
+                                  tables.getGlobalBindlessTableSet(BindlessResourceManager::Buffers), BINDING_SET_BINDLESS_RAW_BUFFER);
+      m_cmd->cmdBindDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, layout->pipelineLayout(),
+                                  tables.getGlobalBindlessTableSet(BindlessResourceManager::Samplers), BINDING_SET_BINDLESS_SAMPLER);
     }
   }
 

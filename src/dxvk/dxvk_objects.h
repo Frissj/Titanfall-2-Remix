@@ -37,6 +37,7 @@
 #include "rtx_render/rtx_pathtracer_gbuffer.h"
 #include "rtx_render/rtx_pathtracer_integrate_direct.h"
 #include "rtx_render/rtx_pathtracer_integrate_indirect.h"
+#include "rtx_render/rtx_rtxpt.h"
 #include "rtx_render/rtx_demodulate.h"
 #include "rtx_render/rtx_nee_cache.h"
 #include "rtx_render/rtx_denoise.h"
@@ -173,6 +174,10 @@ namespace dxvk {
 
     DxvkPathtracerIntegrateIndirect& metaPathtracerIntegrateIndirect() {
       return m_pathtracerIntegrateIndirect.get();
+    }
+
+    RtxptPass& metaRtxpt() {
+      return m_rtxpt.get();
     }
 
     DemodulatePass& metaDemodulate() {
@@ -418,6 +423,7 @@ namespace dxvk {
     Active<DxvkReSTIRGIRayQuery>            m_restirgiRayQuery;
     Active<DxvkPathtracerIntegrateDirect>   m_pathtracerIntegrateDirect;
     Active<DxvkPathtracerIntegrateIndirect> m_pathtracerIntegrateIndirect;
+    Active<RtxptPass>                       m_rtxpt;
     Active<DemodulatePass>                  m_demodulate;
     Active<NeeCachePass>                    m_neeCache;
     Active<NeuralRadianceCache>             m_neuralRadianceCache;

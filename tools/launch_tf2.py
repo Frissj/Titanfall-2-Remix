@@ -4,6 +4,7 @@
     launch_tf2.py s2s             a level, by any unique part of its name
     launch_tf2.py s2s 15          the same, at start point 15 (SRMM's warp numbers)
     launch_tf2.py continue        the menu's Continue
+    launch_tf2.py s2s 0 -windowed -noborder    what follows the start point goes to the game
     launch_tf2.py --check         test the menu patch in memory, change nothing
 
 The game ignores +map, so the level is started by the main menu's own script.
@@ -186,7 +187,7 @@ def main(args):
     patch_menu(game)
     if level != "continue":
         keep_save(game)
-    subprocess.Popen([game / "Titanfall2.exe", "-bootlevel", level, "-bootpoint", point], cwd=game)
+    subprocess.Popen([game / "Titanfall2.exe", "-bootlevel", level, "-bootpoint", point, *args[2:]], cwd=game)
     print("Starting", level)
 
 

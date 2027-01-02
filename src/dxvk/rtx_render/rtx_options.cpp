@@ -460,8 +460,9 @@ namespace dxvk {
     };
 
     auto applyIndirectPreset = [&](NeuralRadianceCache::QualityPreset nrcPreset, SpatiallyHashedRadianceCache::QualityPreset sharcPreset) {
-      // Preserve ReSTIR GI selected by a cache support fallback.
-      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
+      // Preserve ReSTIR GI selected by a cache support fallback. RTXPT uses neither cache.
+      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI
+       || RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::RTXPT) {
         return;
       }
 

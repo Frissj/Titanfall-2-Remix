@@ -3,6 +3,7 @@
 #include "d3d11_device.h"
 #include "d3d11_texture.h"
 #include "d3d11_vanish_diag.h"
+#include "../dxvk/rtx_render/rtx_option.h"
 
 #include <atomic>
 #include <thread>
@@ -677,6 +678,14 @@ namespace dxvk {
   }
 
 
+  // The engine ends one event query per frame and polls it in the next, until the GPU has finished that frame. So the
+  // processor and the GPU take turns where they could overlap. With a lag of 1 the query reads as done once the frame
+  // BEFORE it is done: two frames on their way instead of one, at the price of up to one frame more input delay.
+  struct GameSyncOptions {
+    RTX_OPTION("rtx", uint32_t, gameSyncLagFrames, 1,
+               "How many more frames the game may prepare while the GPU is still busy. 0 is the game's own behaviour: lowest input delay, lowest frame rate.");
+  };
+
   // NV-DXVK [Perf.SpinAge]: burst accounting for EVENT spins, see GetData.
   // Frame thread only. A burst opens on the first not-ready poll of a query
   // object and closes when that object reads ready (or the app moves to another
@@ -785,6 +794,20 @@ namespace dxvk {
 
     // Get query status directly from the query object
     auto query = static_cast<D3D11Query*>(pAsync);
+
+    // The engine's frame sync, let go early. See GameSyncOptions. The engine asks again until it hears yes, which
+    // kept a whole core busy for half the frame, so the thread sleeps here instead.
+    if (GameSyncOptions::gameSyncLagFrames() != 0u && query->IsEvent() && query->EndSeen()) {
+      const uint64_t lag = GameSyncOptions::gameSyncLagFrames();
+      const uint64_t seq = query->EndPresentSeq();
+      if (seq <= lag || m_gameSyncDone->value() >= seq - lag
+       || m_gameSyncDone->waitFor(seq - lag, std::chrono::milliseconds(2))) {
+        if (pData != nullptr)
+          *static_cast<BOOL*>(pData) = TRUE;
+        return S_OK;
+      }
+    }
+
     HRESULT hr = query->GetData(pData, GetDataFlags);
 
     // NV-DXVK [Perf.SpinAge].
@@ -813,8 +836,9 @@ namespace dxvk {
     // GPU event recorded after EndFrame). At L=1 it released 148-150 of ~150
     // waits per window and the spin time did not fall (488-561 ms/5 s against
     // 456-485 at L=0), nor did blockedMs: the frame thread was then waiting for
-    // frame s-2 exactly as long. The wait is plain GPU back-pressure, and no
-    // event semantics can shorten it -- only GPU time can.
+    // frame s-2 exactly as long. The wait was plain GPU back-pressure then.
+    // 2027-01-02: no longer. With RTXPT the GPU needs 8 of 12.9 ms and idles for
+    // the rest, while this spin takes 4.6 ms. So it is back: GameSyncOptions.
     if (query->IsEvent())
       SpinAgeNote(pAsync, query, hr, m_presentSeq);
 
@@ -1043,6 +1067,9 @@ namespace dxvk {
     });
 
     if (unlikely(query->IsEvent())) {
+      EmitCs([cDone = m_gameSyncDone, cFrame = m_presentSeq] (DxvkContext* ctx) {
+        ctx->signal(cDone, cFrame);
+      });
       query->NotifyEnd();
       // NV-DXVK [Perf.SpinAge]: which Present interval this event closes, and
       // whether that interval's RT is already ahead of it. See GetData.

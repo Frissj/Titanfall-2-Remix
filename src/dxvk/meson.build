@@ -369,6 +369,8 @@ dxvk_src = files([
   'rtx_render/rtx_restir_gi_rayquery.h',
   'rtx_render/rtx_rtxdi_rayquery.cpp',
   'rtx_render/rtx_rtxdi_rayquery.h',
+  'rtx_render/rtx_rtxpt.cpp',
+  'rtx_render/rtx_rtxpt.h',
   'rtx_render/rtx_scene_manager.cpp',
   'rtx_render/rtx_scene_manager.h',
   'rtx_render/rtx_semaphore.cpp',

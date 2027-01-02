@@ -84,6 +84,14 @@ namespace dxvk::sync {
       });
     }
 
+    // As wait, for no longer than the given time. Returns whether the value was reached.
+    bool waitFor(uint64_t value, std::chrono::milliseconds time) {
+      std::unique_lock<dxvk::mutex> lock(m_mutex);
+      return m_cond.wait_for(lock, time, [this, value] {
+        return value <= m_value.load(std::memory_order_acquire);
+      });
+    }
+
   private:
 
     std::atomic<uint64_t>    m_value;

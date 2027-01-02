@@ -294,6 +294,8 @@ namespace dxvk {
     binding.descriptorCount = kMaxBindlessResources;
     binding.binding = 0; // Tables always bound at 0
     binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT |
+                          VK_SHADER_STAGE_VERTEX_BIT |
+                          VK_SHADER_STAGE_FRAGMENT_BIT |
                           VK_SHADER_STAGE_RAYGEN_BIT_KHR | 
                           VK_SHADER_STAGE_ANY_HIT_BIT_KHR | 
                           VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | 

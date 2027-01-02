@@ -690,6 +690,7 @@ namespace dxvk {
     m_restirgiRayQuery(device),
     m_pathtracerIntegrateDirect(device),
     m_pathtracerIntegrateIndirect(device),
+    m_rtxpt(device),
     m_demodulate(device),
     m_neeCache(device),
     m_neuralRadianceCache(device),

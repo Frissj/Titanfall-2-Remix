@@ -31,8 +31,10 @@ namespace dxvk {
       pipeMgr->m_device->options().maxNumDynamicStorageBuffers);
     
     m_layout = new DxvkPipelineLayout(m_vkd,
-      m_slotMapping, VK_PIPELINE_BIND_POINT_GRAPHICS);
-    
+      m_slotMapping, VK_PIPELINE_BIND_POINT_GRAPHICS,
+      // The scene's bindless tables, for the passes of ours that read them (RtxptParticles).
+      m_shaders.vs != nullptr ? m_shaders.vs->shaderOptions().extraLayouts : std::vector<VkDescriptorSetLayout>());
+
     m_vsIn  = m_shaders.vs != nullptr ? m_shaders.vs->interfaceSlots().inputSlots  : 0;
     m_fsOut = m_shaders.fs != nullptr ? m_shaders.fs->interfaceSlots().outputSlots : 0;
 
@@ -203,6 +205,7 @@ namespace dxvk {
     VkPipeline newPipelineHandle = this->createPipeline(state, renderPass);
 
     m_pipeMgr->m_numGraphicsPipelines += 1;
+    m_pipelineHashes.push_back(XXH3_64bits(&state, sizeof(state)));
     return &m_pipelines.emplace_back(state, renderPass, newPipelineHandle);
   }
   
@@ -210,9 +213,12 @@ namespace dxvk {
   DxvkGraphicsPipelineInstance* DxvkGraphicsPipeline::findInstance(
     const DxvkGraphicsPipelineStateInfo& state,
     const DxvkRenderPass*                renderPass) {
-    for (auto& instance : m_pipelines) {
-      if (instance.isCompatible(state, renderPass))
-        return &instance;
+    // The states are hundreds of bytes and a shader pair can have hundreds of them: comparing them whole took
+    // 10 us per draw. The hashes lie side by side.
+    const uint64_t hash = XXH3_64bits(&state, sizeof(state));
+    for (size_t i = 0; i < m_pipelineHashes.size(); i++) {
+      if (m_pipelineHashes[i] == hash && m_pipelines[i].isCompatible(state, renderPass))
+        return &m_pipelines[i];
     }
     
     return nullptr;

@@ -339,10 +339,19 @@ namespace dxvk {
     // Gather the offsets where the binding IDs
     // are stored so we can quickly remap them.
     uint32_t o1VarId = 0;
-    
+
+    // The slot mapping is that of set 0. The bindless tables have sets of their own, where the binding is always 0.
+    // Remapping those too only went well in shaders with something at slot 0; without, the driver crashed.
+    std::vector<uint32_t> inOtherSets;
+    for (auto ins : code) {
+      if (ins.opCode() == spv::OpDecorate && ins.arg(2) == spv::DecorationDescriptorSet && ins.arg(3) != 0)
+        inOtherSets.push_back(ins.arg(1));
+    }
+
     for (auto ins : code) {
       if (ins.opCode() == spv::OpDecorate) {
-        if (ins.arg(2) == spv::DecorationBinding
+        if ((ins.arg(2) == spv::DecorationBinding
+          && std::find(inOtherSets.begin(), inOtherSets.end(), ins.arg(1)) == inOtherSets.end())
          || ins.arg(2) == spv::DecorationSpecId)
           m_idOffsets.push_back(ins.offset() + 3);
         
