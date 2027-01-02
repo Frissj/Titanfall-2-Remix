@@ -22,6 +22,10 @@
 #define RTXPT_BINDING_LIGHT_VOLUME          (COMMON_MAX_BINDING + 15)
 #define RTXPT_BINDING_LIGHT_VOLUME_HISTORY  (COMMON_MAX_BINDING + 16)
 #define RTXPT_BINDING_SURFACE_FLAGS_OUTPUT  (COMMON_MAX_BINDING + 17)
+#define RTXPT_BINDING_SHARC_HASH_ENTRIES    (COMMON_MAX_BINDING + 18)
+#define RTXPT_BINDING_SHARC_ACCUMULATION    (COMMON_MAX_BINDING + 19)
+#define RTXPT_BINDING_SHARC_RESOLVED        (COMMON_MAX_BINDING + 20)
+#define RTXPT_BINDING_SHARC_COUNTERS        (COMMON_MAX_BINDING + 21)
 
 // rtxpt_lamp_grid.comp.slang
 #define RTXPT_LAMP_GRID_BINDING_CONSTANTS   0
@@ -61,7 +65,7 @@ struct RtxptArgs
 
   vec2 jitter;      // of the traced picture, in its pixels
   uint hasParticles;
-  uint pad;
+  uint lightCacheStep;   // only every so many blocks across and down send a path into the light cache
 };
 
 // rtxpt_particles: one draw per mesh of cards

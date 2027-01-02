@@ -7,15 +7,19 @@
 #include "rtx_imgui.h"
 #include "rtx_options.h"
 #include "rtx_shader_manager.h"
+#include "rtx_spatially_hashed_radiance_cache.h"
 
 #include "rtx/pass/rtxpt/rtxpt_args.h"
 
 #include <rtx_shaders/rtxpt_lamp_grid.h>
+#include <rtx_shaders/rtxpt_light_cache_update.h>
 #include <rtx_shaders/rtxpt_light_volume.h>
 #include <rtx_shaders/rtxpt_particles_fragment.h>
 #include <rtx_shaders/rtxpt_particles_vertex.h>
 #include <rtx_shaders/rtxpt_pathtrace.h>
+#include <rtx_shaders/rtxpt_pathtrace_cached.h>
 #include <rtx_shaders/rtxpt_pathtrace_ser.h>
+#include <rtx_shaders/rtxpt_pathtrace_ser_cached.h>
 
 namespace dxvk {
 
@@ -44,6 +48,11 @@ namespace dxvk {
         RW_TEXTURE2D(RTXPT_BINDING_SHARED_FLAGS_OUTPUT)
         RW_TEXTURE2D(RTXPT_BINDING_SURFACE_FLAGS_OUTPUT)
         RW_TEXTURE2D(RTXPT_BINDING_LINEAR_VIEW_Z)
+
+        RW_STRUCTURED_BUFFER(RTXPT_BINDING_SHARC_HASH_ENTRIES)
+        RW_STRUCTURED_BUFFER(RTXPT_BINDING_SHARC_ACCUMULATION)
+        RW_STRUCTURED_BUFFER(RTXPT_BINDING_SHARC_RESOLVED)
+        RW_STRUCTURED_BUFFER(RTXPT_BINDING_SHARC_COUNTERS)
       END_PARAMETER()
     };
 
@@ -161,6 +170,17 @@ namespace dxvk {
     args.useLampGrid = lampGrid() && lamps.count > 0 ? 1 : 0;
     args.frameIdx = frame;
     args.hasParticles = particles() && particleReflections() ? 1 : 0;
+
+    // Whether the light cache pays. While it does not, one block in 16 counts, every 16th frame.
+    SpatiallyHashedRadianceCache& sharc = m_device->getCommon()->metaSpatiallyHashedRadianceCache();
+    if (const uint32_t paths = sharc.isActive() ? sharc.getNumberOfUpdatePaths() : 0) {
+      m_bounces = lerp(m_bounces, float(sharc.getNumberOfUpdateRecords()) / paths - 1.0f, 0.2f);
+    }
+    m_usesLightCache = m_bounces >= lightCacheMinBounces() * (m_usesLightCache ? 0.8f : 1.0f);
+    args.lightCacheStep = m_usesLightCache ? 1 : 4;
+    if (frame % 300 == 0) {
+      Logger::info(str::format("[RtxptLightCache] bounces=", m_bounces, " used=", m_usesLightCache));
+    }
     ctx->updateBuffer(m_constants, 0, sizeof(args), &args);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_constants);
 
@@ -190,8 +210,7 @@ namespace dxvk {
       ctx->dispatch(RTXPT_LAMP_GRID_CELLS / 64, 1, 1);
     }
 
-    // The light volume's time ends here, so the next one is the path tracer alone.
-    ctx->markGpuStageBeforeNextDispatch();
+    ctx->markGpuStage();   // the light volume
 
     ctx->bindResourceBuffer(RTXPT_BINDING_LIGHT_VOLUME, DxvkBufferSlice(m_lightVolume[0]));
     ctx->bindResourceView(RTXPT_BINDING_SKY_PROBE, ctx->getResourceManager().getSkyProbe(ctx).view, nullptr);
@@ -211,18 +230,38 @@ namespace dxvk {
     ctx->bindResourceView(RTXPT_BINDING_SURFACE_FLAGS_OUTPUT, out.primarySurfaceFlags.view, nullptr);
     ctx->bindResourceView(RTXPT_BINDING_LINEAR_VIEW_Z, out.primaryLinearViewZ.view, nullptr);
 
-    DxvkRaytracingPipelineShaders shaders;
+    const auto bindRayGen = [&](const Rc<DxvkShader>& shader, const char* name) {
+      DxvkRaytracingPipelineShaders shaders;
+      shaders.addGeneralShader(shader);
+      shaders.debugName = name;
+      if (RtxOptions::getEnableOpacityMicromap()) {
+        shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+      }
+      ctx->bindRaytracingPipelineShaders(shaders);
+    };
+
+    const bool cached = sharc.isActive() && m_usesLightCache;
+    if (cached || (sharc.isActive() && frame % 16 == 0)) {
+      ScopedGpuProfileZone(ctx, "RTXPT Light Cache");
+      sharc.bindRtxptResources(*ctx);
+      bindRayGen(GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_light_cache_update), "RTXPT Light Cache");
+      const VkExtent3D paths = sharc.calcRaytracingResolution(out.compositeOutputExtent, true);
+      ctx->traceRays(paths.width, paths.height, 1);
+      sharc.dispatch(*ctx, rtOutput);
+      ctx->setFramePassStage(RtxFramePassStage::IndirectIntegration);
+      ctx->bindCommonRayTracingResources(rtOutput);   // the cache's own pass used four of these slots
+    }
+
+    // The light cache's time ends here, so the next one is the path tracer alone.
+    ctx->markGpuStageBeforeNextDispatch();
+
     if (RtxOptions::isShaderExecutionReorderingInPathtracerIntegrateIndirectEnabled()) {
-      shaders.addGeneralShader(GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace_ser));
-      shaders.debugName = "RTXPT (SER)";
+      bindRayGen(cached ? GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace_ser_cached)
+                        : GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace_ser), "RTXPT (SER)");
     } else {
-      shaders.addGeneralShader(GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace));
-      shaders.debugName = "RTXPT";
+      bindRayGen(cached ? GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace_cached)
+                        : GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, RtxptRayGenShader, rtxpt_pathtrace), "RTXPT");
     }
-    if (RtxOptions::getEnableOpacityMicromap()) {
-      shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
-    }
-    ctx->bindRaytracingPipelineShaders(shaders);
 
     ctx->traceRays(out.compositeOutputExtent.width, out.compositeOutputExtent.height, 1);
   }
@@ -330,6 +369,8 @@ namespace dxvk {
     RemixGui::DragInt("Rough Bounces", &diffuseBounceCountObject(), 0.1f, 0, 30);
     RemixGui::DragInt("Lamps Compared Per Hit", &lightCandidatesObject(), 0.1f, 1, 32);
     RemixGui::Checkbox("Nearby Lamps First", &lampGridObject());
+    RemixGui::Checkbox("Light Cache", &lightCacheObject());
+    RemixGui::DragFloat("Light Cache From This Many Bounces", &lightCacheMinBouncesObject(), 0.01f, 0.0f, 10.0f);
     RemixGui::Checkbox("Game Fog", &gameFogObject());
     RemixGui::DragFloat("Firefly Threshold", &fireflyThresholdObject(), 0.01f, 0.0f, 1000.0f);
   }

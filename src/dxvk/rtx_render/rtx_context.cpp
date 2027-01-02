@@ -6578,7 +6578,8 @@ namespace dxvk {
         if (RtxptPass::isActive()) {
           if      (std::strcmp(shownName, "volumetrics") == 0)    shownName = "rtxptLampGrid";
           else if (std::strcmp(shownName, "gb_bindWait") == 0)    shownName = "rtxptLightVolume";
-          else if (std::strcmp(shownName, "gb_primaryRays") == 0) shownName = "rtxptPathTrace";
+          else if (std::strcmp(shownName, "gb_primaryRays") == 0) shownName = "rtxptLightCache";
+          else if (std::strcmp(shownName, "gb_PSR") == 0)         shownName = "rtxptPathTrace";
         }
         line += str::format(" ", shownName, "=", ms, "@", gpuStages.lastMarkLine[i]);
 
@@ -7768,11 +7769,11 @@ namespace dxvk {
 
   void RtxContext::dispatchPathTracing(const Resources::RaytracingOutput& rtOutput) {
     if (RtxptPass::isActive()) {
-      // volumetrics holds its lamp grid, gb_bindWait its light volume and gb_primaryRays the path tracer.
+      // volumetrics holds its lamp grid, gb_bindWait its light volume, gb_primaryRays its light cache and gb_PSR the path tracer.
       // The log prints them by those names. The marks after them, up to pt_integrate, read zero.
       m_common->metaRtxpt().dispatch(this, rtOutput);
       markGpuStageIfPending();
-      for (uint32_t i = 0; i < 10; i++) {
+      for (uint32_t i = 0; i < 9; i++) {
         markGpuStage();
       }
       return;

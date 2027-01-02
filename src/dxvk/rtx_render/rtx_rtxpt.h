@@ -30,6 +30,12 @@ namespace dxvk {
     RTX_OPTION("rtx.rtxpt", float, fireflyThreshold, 0.0f, "RTXPT: caps the brightness of a single bright sample. 0 turns it off.");
     RTX_OPTION("rtx.rtxpt", bool, lampGrid, true, "RTXPT: compares lamps that reach the lit spot, not any in the level. Less noise, same light.");
     RTX_OPTION("rtx.rtxpt", bool, gameFog, true, "RTXPT: the game's own distance fog, which is also most of the sky.");
+    RTX_OPTION("rtx.rtxpt", bool, lightCache, true,
+               "RTXPT: keeps the light that bounces around the level in a cache (SHaRC), filled by one path in every block of pixels.\n"
+               "Rough bounces read it and stop, which makes closed rooms much cheaper. Its settings are in rtx.spatiallyHashedRadianceCache.");
+    RTX_OPTION("rtx.rtxpt", float, lightCacheMinBounces, 1.0f,
+               "RTXPT: how many surfaces light must bounce off, on average, before the light cache is used. Out in the open most\n"
+               "light comes straight from the sky, and the cache costs more than it saves. 0 always uses it.");
     RTX_OPTION("rtx.rtxpt", bool, particles, true, "RTXPT: draws smoke, fire, sparks and light sheets over the picture.");
     RTX_OPTION("rtx.rtxpt", bool, particleReflections, true, "RTXPT: smooth surfaces mirror smoke, fire, sparks and light sheets.");
 
@@ -39,6 +45,8 @@ namespace dxvk {
     Rc<DxvkBuffer> m_lightVolume[2];        // this frame's first
     Vector3 m_lightVolumeCamera;
     uint32_t m_lightVolumeFrame = ~0u;      // when it was last filled
+    float m_bounces = 0.0f;                 // surfaces hit after the first one, averaged over paths and frames
+    bool m_usesLightCache = true;
     std::vector<std::pair<float, const RtInstance*>> m_sheets;   // by distance; kept for its memory
   };
 }

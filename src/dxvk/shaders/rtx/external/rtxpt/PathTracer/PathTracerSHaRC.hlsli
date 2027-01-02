@@ -17,9 +17,6 @@
 #if RTXPT_SHARC_TRAIN && PATH_TRACER_MODE != PT_REFERENCE
 #error SHaRC: training can only happen in reference mode
 #endif
-#if RTXPT_SHARC_CONSUME && PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
-#error SHaRC: consuming can only happen in real-time "fill" pass
-#endif
 #if RTXPT_SHARC_TRAIN && PT_ENABLE_RUSSIAN_ROULETTE
 #error SHaRC: russian roulette not beneficial for SHaRC as the importance of radiance might not be high to path currently depositing, but can be for different ones later reading from the voxel
 #endif
@@ -38,82 +35,15 @@
 
 namespace PathTracer
 {
-    // ---------------------------------------------------------------------------------------------------------
-    // Per-path state.
-    //
-    // On the training pass the SHaRC propagation state (SharcState - a sliding window of the last few path vertices
-    // plus their propagation weights) is produced in the closest hit shader at bounce N and consumed in the closest
-    // hit shader at bounce N+1, or in raygen/miss if the path escapes, so it has to survive the TraceRay boundary.
-    // It used to do that by riding in the ray payload, which cost 5 extra uint4 (80 bytes) on EVERY PathPayload and
-    // kept them live for the whole of the hit shader, shadow rays included. It now lives in a per-thread slot of a
-    // scratch buffer instead, touched only where it is actually used.
-    //
-    // The slot is keyed on DispatchRaysIndex(), which is valid in raygen, closesthit, anyhit and miss and follows the
-    // work through SER reordering - so nothing about this has to travel in the payload. It also means these helpers
-    // are ray tracing only; nothing compiles RTXPT_SHARC_TRAIN into a compute shader.
-    //
-    // Layout, stride RTXPT_SHARC_PATH_STATE_STRIDE == 16 * (1 + SHARC_PROPAGATION_DEPTH) bytes:
-    //      +0              uint4 { pathLength, -, -, - }
-    //      +16 + 16*i      uint4 { cacheIndices[i], asuint(sampleWeights[i].xyz) }
-    // All SHARC_PROPAGATION_DEPTH entries are persisted: SharcUpdateHit clamps pathLength to SHARC_PROPAGATION_DEPTH,
-    // and every read loop in the SDK is bounded by pathLength.
-    //
-    // Consume mode does not use any of this: with SHARC_UPDATE off the SDK compiles SharcState down to a single
-    // unused placeholder, so there is no per-path state to carry.
-    // ---------------------------------------------------------------------------------------------------------
+    // Per-path state. Our whole path runs in one ray generation shader, so it is a variable here, where RTXPT carries
+    // it between shaders in a buffer.
+#if RTXPT_SHARC_TRAIN
+    static SharcState s_sharcState;
 
-#if RTXPT_SHARC_TRAIN || defined(__INTELLISENSE__)
-
-    // Byte offset of this thread's slot in the path state buffer.
-    inline uint SharcPathStateOffset()
-    {
-        const uint2 rayIndex    = DispatchRaysIndex().xy;
-        const uint  slotIndex   = rayIndex.y * DispatchRaysDimensions().x + rayIndex.x;
-#if RTXPT_SHADER_DEBUG
-        // The buffer is sized from the training dispatch size, so this can only fire if the two have drifted apart
-        // on the C++ side. Worth trapping: out of range raw buffer writes are silently dropped and reads return 0,
-        // which just pins pathLength at 0 and quietly stops the cache filling, with no error anywhere.
-        if (slotIndex >= g_Const.ptConsts.sharc.PathStateCapacity)
-            BREAKPOINT();
-#endif
-        return slotIndex * RTXPT_SHARC_PATH_STATE_STRIDE;
-    }
-
-    // Just the header. Both callers below use it to skip the rest of the load when the path has stored nothing yet,
-    // which is the case on every path's first hit.
-    inline uint SharcLoadPathLength(const uint baseOffset)
-    {
-        return GetSharcPathStateBuffer(g_Const.ptConsts.sharc).Load(baseOffset);
-    }
-
-    inline SharcState SharcLoadState(const uint baseOffset)
-    {
-        RWByteAddressBuffer pathStateBuffer = GetSharcPathStateBuffer(g_Const.ptConsts.sharc);
-
-        SharcState sharcState;
-        sharcState.pathLength = pathStateBuffer.Load(baseOffset);
-
-        [unroll] for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; i++)
-        {
-            const uint4 entry = pathStateBuffer.Load4(baseOffset + 16 + i * 16);
-            sharcState.cacheIndices[i]  = entry.x;
-            // Per component, not asfloat(entry.yzw): DXC 1.9.2607+ turns this uint3->float3 into an i96 at SM 6.9 and fails validation (DXC #9040 / PR #9041)
-            sharcState.sampleWeights[i] = (SharcSampleWeight)float3(asfloat(entry.y), asfloat(entry.z), asfloat(entry.w));
-        }
-
-        return sharcState;
-    }
-
-    inline void SharcStoreState(const uint baseOffset, const SharcState sharcState)
-    {
-        RWByteAddressBuffer pathStateBuffer = GetSharcPathStateBuffer(g_Const.ptConsts.sharc);
-
-        pathStateBuffer.Store(baseOffset, sharcState.pathLength);
-
-        [unroll] for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; i++)
-            pathStateBuffer.Store4(baseOffset + 16 + i * 16, uint4(sharcState.cacheIndices[i], asuint((float3)sharcState.sampleWeights[i])));
-    }
-
+    inline uint SharcPathStateOffset() { return 0; }
+    inline uint SharcLoadPathLength(const uint baseOffset) { return s_sharcState.pathLength; }
+    inline SharcState SharcLoadState(const uint baseOffset) { return s_sharcState; }
+    inline void SharcStoreState(const uint baseOffset, const SharcState sharcState) { s_sharcState = sharcState; }
 #endif // RTXPT_SHARC_TRAIN
 
     // Reset the per-path propagation state. Call once per path, from EmptyPathInitialize.
@@ -122,7 +52,7 @@ namespace PathTracer
 #if RTXPT_SHARC_TRAIN
         // SharcInit() only zeroes pathLength, and every read loop in the SDK is bounded by it, so the entries above
         // it are never read and do not need clearing - one 4 byte store per path is the whole of it.
-        GetSharcPathStateBuffer(g_Const.ptConsts.sharc).Store(SharcPathStateOffset(), 0);
+        SharcInit(s_sharcState);
 #endif
     }
 

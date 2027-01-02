@@ -6,6 +6,16 @@
 //!variant rtxpt_pathtrace_ser.rgen
 //!>       RT_SHADER_EXECUTION_REORDERING
 
+//!variant rtxpt_pathtrace_cached.rgen
+//!>       RTXPT_LIGHT_CACHE=2
+
+//!variant rtxpt_pathtrace_ser_cached.rgen
+//!>       RT_SHADER_EXECUTION_REORDERING
+//!>       RTXPT_LIGHT_CACHE=2
+
+//!variant rtxpt_light_cache_update.rgen
+//!>       RTXPT_LIGHT_CACHE=1
+
 //!end-variants
 
 #include "rtx/pass/common_bindings.slangh"
@@ -68,6 +78,24 @@ StructuredBuffer<uint2> LampGrid;
 
 layout(binding = RTXPT_BINDING_LIGHT_VOLUME)
 StructuredBuffer<float4> LightVolume;
+
+#if RTXPT_LIGHT_CACHE
+#include "sharc/include/SharcTypes.h"
+
+layout(binding = RTXPT_BINDING_SHARC_HASH_ENTRIES)
+RWStructuredBuffer<uint64_t> SharcHashEntriesBuffer;
+
+layout(binding = RTXPT_BINDING_SHARC_ACCUMULATION)
+RWStructuredBuffer<SharcAccumulationData> SharcAccumulationBuffer;
+
+layout(binding = RTXPT_BINDING_SHARC_RESOLVED)
+RWStructuredBuffer<SharcPackedData> SharcResolvedBuffer;
+
+layout(binding = RTXPT_BINDING_SHARC_COUNTERS)
+RWStructuredBuffer<uint> SharcUpdateCounters;
+
+static uint s_surfacesHit = 0;
+#endif
 
 #include "rtx/pass/rtxpt/rtxpt_bridge.slangh"
 #include "rtx/pass/rtxpt/rtxpt_light_at.slangh"
@@ -193,7 +221,7 @@ void nextHit(inout PathState path, const PathTracer::WorkingContext context)
   }
 
   // 10: a roughness of about 0.4. Whatever is rougher shows no smoke that anyone could tell.
-  if (args.hasParticles != 0 && path.getVertexIndex() == 1 && (pdf == 0.0f || pdf > 10.0f))
+  if (!RTXPT_SHARC_TRAIN && args.hasParticles != 0 && path.getVertexIndex() == 1 && (pdf == 0.0f || pdf > 10.0f))
   {
     crossSheets(path, ray, query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax);
   }
@@ -224,13 +252,25 @@ void nextHit(inout PathState path, const PathTracer::WorkingContext context)
   }
 #endif
 
+#if RTXPT_SHARC_TRAIN
+  s_surfacesHit++;
+#endif
   PathTracer::HandleHit(path, ray.Origin, ray.Direction, hitDistance, barycentrics, surfaceIndex, primitiveIndex, context);
 }
 
 [shader("raygeneration")]
 void main()
 {
+#if RTXPT_SHARC_TRAIN
+  if (any(DispatchRaysIndex().xy % args.lightCacheStep != 0))
+  {
+    return;
+  }
+  // One path for every block of pixels, through another pixel of it each frame
+  const uint2 pixelPos = Sharc::calculateQueryPixelCoordinate(DispatchRaysIndex().xy, cb.sharcArgs);
+#else
   const uint2 pixelPos = DispatchRaysIndex().xy;
+#endif
   s_pixel = pixelPos;
   s_isPrimaryRay = true;
   s_sun.valid = false;
@@ -252,6 +292,16 @@ void main()
     nextHit(path, context);
     s_isPrimaryRay = false;
   }
+
+#if RTXPT_SHARC_TRAIN
+  const uint records = WaveActiveSum(s_surfacesHit);
+  const uint paths = WaveActiveCountBits(true);
+  if (WaveIsFirstLane())
+  {
+    InterlockedAdd(SharcUpdateCounters[SHARC_UPDATE_COUNTER_RECORDS], records);
+    InterlockedAdd(SharcUpdateCounters[SHARC_UPDATE_COUNTER_PATHS], paths);
+  }
+#endif
 
   // The game's fog in front of what the camera sees. ponytail: mirrors and bounces have none, as in the old renderer.
   path.SetL(float4(lerp(path.GetL().rgb, s_fog.rgb, s_fog.a), 1.0f));

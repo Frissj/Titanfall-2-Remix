@@ -15,11 +15,16 @@
 #define PT_NEE_ENABLED 1
 #define PT_USE_RESTIR_DI 0
 #define PT_USE_RESTIR_GI 0
-#define PT_ENABLE_RUSSIAN_ROULETTE 1
+// 1 fills the light cache, 2 reads it
+#ifndef RTXPT_LIGHT_CACHE
+#define RTXPT_LIGHT_CACHE 0
+#endif
+#define RTXPT_SHARC_TRAIN (RTXPT_LIGHT_CACHE == 1)
+#define RTXPT_SHARC_CONSUME (RTXPT_LIGHT_CACHE == 2)
+#define RTXPT_SKIP_STANDARD_OUTPUTS RTXPT_SHARC_TRAIN
+#define PT_ENABLE_RUSSIAN_ROULETTE (!RTXPT_SHARC_TRAIN)
 #define RTXPT_USE_APPROXIMATE_MIS 1
 #define RTXPT_FIREFLY_FILTER 1
-#define RTXPT_SHARC_TRAIN 0
-#define RTXPT_SHARC_CONSUME 0
 #define RTXPT_LIGHTING_ENABLE_BSDF_FEEDBACK 0
 #define RTXPT_NEE_FULL_SAMPLE_COUNT 1
 #define RTXPT_ENABLE_LOW_DISCREPANCY_SAMPLER_FOR_BSDF 1
@@ -41,6 +46,29 @@
 #define __HOMOGENEOUS_VOLUME_SAMPLER_HLSLI__
 #define __PATH_TRACER_SURFACE_BRIDGE_HLSLI__
 #define __PATH_TRACER_BRIDGE_HLSLI__
+
+// ---- The light cache: Remix's SHaRC buffers and resolve pass, with RTXPT's settings for what goes in ----
+
+#if RTXPT_LIGHT_CACHE
+#define SHARC_MATERIAL_DEMODULATION 1
+#define SHARC_RESAMPLING_DEPTH_MIN 2
+#define SHARC_PROPAGATION_DEPTH 3
+#define SHARC_UPDATE RTXPT_SHARC_TRAIN
+#include "rtx/pass/sharc/sharc_integrator_utilities.slangh"
+
+struct SharcConstants
+{
+  bool MaterialDemodulation;
+  bool SeparateEmissive;
+  float MinRoughnessOverride;
+  float TerminateThreshold;   // how many cells wide a ray cone must be to read the cache
+};
+struct SharcPtConstants { SharcConstants sharc; };
+struct SharcGlobalConstants { SharcPtConstants ptConsts; };
+static const SharcGlobalConstants g_Const = { { { true, true, 0.4f, 3.5f } } };
+
+SharcParameters GetSharcParameters(const SharcConstants unused) { return Sharc::createSharcParameters(cb.sharcArgs); }
+#endif
 
 struct PathTracerCameraData
 {
@@ -701,7 +729,7 @@ namespace Bridge
 {
   uint getSampleIndex() { return cb.frameIdx; }
   float getNoisyRadianceAttenuation() { return 1.0f; }
-  uint getMaxBounceLimit() { return args.bounceCount; }
+  uint getMaxBounceLimit() { return RTXPT_SHARC_TRAIN ? min(args.bounceCount, 8u) : args.bounceCount; }
   uint getMaxDiffuseBounceLimit() { return args.diffuseBounceCount; }
   float DiffuseEnvironmentMapMIPOffset() { return 0.0f; }
   lpfloat loadIoR(const uint materialID) { return 1.5f; }
@@ -800,6 +828,7 @@ namespace Bridge
   void exportGuides(const uint2 pixelPos, const float hitDistance, const float3 toPrevious, const float3 diffuse, const float3 specular,
                     const float3 normal, const float roughness)
   {
+#if !RTXPT_SKIP_STANDARD_OUTPUTS
     const float3 direction = cameraPixelCoordinateToDirection(cb.camera, pixelPos, false).worldDirection;
     const float2 ndc = cameraPixelCoordinateToNDC(cb.camera, pixelPos);
     const float4 clip = mul(cb.camera.worldToProjectionJittered, float4(cameraGetWorldPosition(cb.camera) + direction * hitDistance, 1.0f));
@@ -819,13 +848,14 @@ namespace Bridge
     flags.isMaskOut = false;
     motionBlurSurfaceFlagsWriteToGBuffer(flags, pixelPos, SurfaceFlagsOutput);
     s_fog = gameFog(direction * hitDistance, s_isSkyCamera);
+#endif
   }
 
   void ExportSurfaceInit(uint2 pixelPos) { }
 
   void ExportNonSurface(const PathState path, float3 virtualWorldPos, float3 motionVectors)
   {
-    if (path.getVertexIndex() != 1)
+    if (RTXPT_SKIP_STANDARD_OUTPUTS || path.getVertexIndex() != 1)
     {
       return;
     }
@@ -849,7 +879,7 @@ namespace Bridge
 
   void ExportSurface(const PathState path, PathTracer::Surface surface, float sceneLength, float3 motionVectors)
   {
-    if (path.getVertexIndex() != 1)
+    if (RTXPT_SKIP_STANDARD_OUTPUTS || path.getVertexIndex() != 1)
     {
       return;
     }

@@ -23,7 +23,7 @@
 #include "PathTracerHelpers.hlsli"
 
 #if RTXPT_SHARC_TRAIN || RTXPT_SHARC_CONSUME
-#include "../Bindings/SharcBindings.hlsli"
+// Ours are in rtxpt_bridge.slangh
 #endif
 
 // Be careful with changing these. PathFlags share 32-bit uint with vertexIndex. For now, we keep 10 bits for vertexIndex.

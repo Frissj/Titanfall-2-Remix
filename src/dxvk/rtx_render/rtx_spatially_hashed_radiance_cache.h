@@ -164,6 +164,7 @@ namespace dxvk {
 
     void bindGBufferPathTracingResources(RtxContext& ctx);
     void bindIntegrateIndirectPathTracingResources(RtxContext& ctx);
+    void bindRtxptResources(RtxContext& ctx);
 
     bool isResettingHistory();
 

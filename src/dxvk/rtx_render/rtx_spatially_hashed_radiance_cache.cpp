@@ -34,11 +34,13 @@
 #include "rtx_debug_view.h"
 #include "rtx_sparse_rendering.h"
 #include "rtx_options.h"
+#include "rtx_rtxpt.h"
 
 #include "rtx_spatially_hashed_radiance_cache.h"
 #include "rtx/pass/sharc/sharc_binding_indices.h"
 #include "rtx/pass/sharc/sharc_cell_filter_binding_indices.h"
 #include "rtx/pass/gbuffer/gbuffer_binding_indices.h"
+#include "rtx/pass/rtxpt/rtxpt_args.h"
 #include "rtx/pass/integrate/integrate_indirect_binding_indices.h"
 
 #include <rtx_shaders/sharc_resolve.h>
@@ -385,7 +387,7 @@ namespace dxvk {
 
   bool SpatiallyHashedRadianceCache::isEnabled() const {
     return checkIsSupported(m_device)
-        && RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC;
+        && (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC || (RtxptPass::isActive() && RtxptPass::lightCache()));
   }
 
   void SpatiallyHashedRadianceCache::onFrameBegin(
@@ -628,6 +630,13 @@ namespace dxvk {
       filterActive ? DxvkBufferSlice(m_cellFiltered[m_cellFilteredIndex]) : DxvkBufferSlice());
     ctx.bindResourceBuffer(INTEGRATE_INDIRECT_BINDING_SHARC_CELL_STATE_OUTPUT,
       filterActive ? DxvkBufferSlice(m_cellState) : DxvkBufferSlice());
+  }
+
+  void SpatiallyHashedRadianceCache::bindRtxptResources(RtxContext& ctx) {
+    ctx.bindResourceBuffer(RTXPT_BINDING_SHARC_HASH_ENTRIES, DxvkBufferSlice(m_hashEntries));
+    ctx.bindResourceBuffer(RTXPT_BINDING_SHARC_ACCUMULATION, DxvkBufferSlice(m_accumulation));
+    ctx.bindResourceBuffer(RTXPT_BINDING_SHARC_RESOLVED, DxvkBufferSlice(m_resolved));
+    ctx.bindResourceBuffer(RTXPT_BINDING_SHARC_COUNTERS, DxvkBufferSlice(m_updateCounters));
   }
 
   void SpatiallyHashedRadianceCache::dispatch(
