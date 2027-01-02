@@ -278,18 +278,26 @@ namespace dxvk {
     m_sheets.clear();
     for (uint32_t i = 0; i < instances.size(); i++) {
       const RtInstance* const instance = instances[i];
-      // The bits of what the camera sees, in the two acceleration structures. Some are one instance in many slots.
-      if (instance == nullptr || instance->getSurfaceIndex() != i || instance->surface.alphaState.isDecal || instance->surface.instancesToObject ||
+      // The bits of what the camera sees, in the two acceleration structures.
+      if (instance == nullptr || instance->surface.alphaState.isDecal ||
           (instance->getVkInstance().mask & (instance->usesUnorderedApproximations() ? OBJECT_MASK_UNORDERED_ALL_GEOMETRY : OBJECT_MASK_ALPHA_BLEND)) == 0) {
         continue;
       }
-      const Vector3 center = instance->getBlas()->input.getGeometryData().boundingBox.getTransformedCentroid(instance->getTransform());
-      m_sheets.emplace_back(lengthSqr(center - camera), instance);
+      // One that stands in many places has a surface for each.
+      const RtSurface& surface = instance->surface;
+      const size_t place = i - instance->getSurfaceIndex();
+      const size_t places = surface.instancesToObject ? surface.instancesToObject->size() : 1;
+      if (place >= places) {
+        continue;
+      }
+      const Matrix4 toWorld = surface.instancesToObject ? surface.objectToWorld * (*surface.instancesToObject)[place] : instance->getTransform();
+      const Vector3 center = instance->getBlas()->input.getGeometryData().boundingBox.getTransformedCentroid(toWorld);
+      m_sheets.push_back({ lengthSqr(center - camera), i, instance->getBlas()->modifiedGeometryData.calculatePrimitiveCount() });
     }
     if (m_sheets.empty()) {
       return;
     }
-    std::sort(m_sheets.begin(), m_sheets.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(m_sheets.begin(), m_sheets.end(), [](const auto& a, const auto& b) { return a.distance > b.distance; });
 
     ScopedGpuProfileZone(ctx, "RTXPT Particles");
     ctx->setFramePassStage(RtxFramePassStage::PostFX);
@@ -355,10 +363,10 @@ namespace dxvk {
       ctx->getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-    for (const auto& [distance, instance] : m_sheets) {
-      const RtxptParticleArgs args = { instance->getSurfaceIndex() };
+    for (const Sheet& sheet : m_sheets) {
+      const RtxptParticleArgs args = { sheet.surface };
       ctx->pushConstants(0, sizeof(args), &args);
-      ctx->draw(instance->getBlas()->modifiedGeometryData.calculatePrimitiveCount() * 3, 1, 0, 0);
+      ctx->draw(sheet.triangles * 3, 1, 0, 0);
     }
   }
 

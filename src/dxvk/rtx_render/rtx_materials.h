@@ -2422,6 +2422,11 @@ struct LegacyMaterialData {
     return material;
   }
 
+  // The UvDistortion entry with the formula of its shader. 0: it has none.
+  uint32_t getSheetFormula() const {
+    return !hasScreenSpaceEmissive && screenSpaceEmissiveMaskTexture.isValid() ? uint32_t(screenSpaceEmissiveUv1RotScaleX.x) : 0u;
+  }
+
   inline const bool usesTexture() const {
     return ((getColorTexture().isValid()  && !getColorTexture().isImageEmpty()) ||
             (getColorTexture2().isValid() && !getColorTexture2().isImageEmpty()));

@@ -50,6 +50,11 @@ namespace dxvk {
     uint32_t m_lightVolumeFrame = ~0u;      // when it was last filled
     float m_bounces = 0.0f;                 // surfaces hit after the first one, averaged over paths and frames
     bool m_usesLightCache = true;
-    std::vector<std::pair<float, const RtInstance*>> m_sheets;   // by distance; kept for its memory
+    struct Sheet {
+      float distance;
+      uint32_t surface;
+      uint32_t triangles;
+    };
+    std::vector<Sheet> m_sheets;   // by distance; kept for its memory
   };
 }

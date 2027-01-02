@@ -1394,6 +1394,11 @@ struct DrawCallState {
     return transformData;
   }
 
+  // Paint on another surface, which lies where its own geometry is.
+  void setDecal(bool decal) {
+    decal ? categories.set(InstanceCategories::DecalNoOffset) : categories.clr(InstanceCategories::DecalNoOffset);
+  }
+
   const SkinningData& getSkinningState() const {
     return skinningData;
   }

@@ -543,6 +543,20 @@ bool materialHasLook(const OpaqueSurfaceMaterial material)
       && material.screenSpaceEmissiveMaskTextureIndex != BINDING_INDEX_INVALID;
 }
 
+// Most of the game's decals, and glass and stickers with a mask: lit as they are, with an opacity mask and maybe the vertex
+// alpha on top. Nothing of it flows. 0: another look, or none.
+static const float kLitLayer = -4096.0f;
+SubsurfaceMaterial litLayer(const OpaqueSurfaceMaterial material, out bool isLitLayer)
+{
+  SubsurfaceMaterial layer = (SubsurfaceMaterial)0;
+  if (materialHasLook(material))
+  {
+    layer = reinterpret<SubsurfaceMaterial>(surfaceMaterialExtensions[nonuniformEXT(uint(material.cloudMaskTextureIndex))]);
+  }
+  isLitLayer = float(layer.maxSampleRadius) == kLitLayer;
+  return layer;
+}
+
 GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
 {
   GameMaterial result;
@@ -557,6 +571,8 @@ GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
   float3 albedo = material.albedoOpacityConstant.rgb;
   float alpha = material.albedoOpacityConstant.a;
   bool albedoIsLinear = false;
+  bool isLitLayer;
+  const SubsurfaceMaterial layer = litLayer(material, isLitLayer);
   if (material.albedoOpacityTextureIndex != BINDING_INDEX_INVALID)
   {
     const float4 texel = READ_TEXTURE(material.albedoOpacityTextureIndex);
@@ -567,10 +583,18 @@ GameMaterial loadMaterial(const Surface surface, const GamePoint hit)
     {
       albedo *= READ_TEXTURE(material.ambientOcclusionTextureIndex).r;
     }
-    if (material.detailTextureIndex != BINDING_INDEX_INVALID && cb.disableDetailOverlay == 0 && !materialHasLook(material))
+    if (material.detailTextureIndex != BINDING_INDEX_INVALID && cb.disableDetailOverlay == 0 && (!materialHasLook(material) || isLitLayer))
     {
       albedo *= READ_TEXTURE(material.detailTextureIndex).rgb * 2.0f;
     }
+  }
+  if (isLitLayer)
+  {
+    if (layer.subsurfaceTransmittanceTextureIndex != BINDING_INDEX_INVALID)
+    {
+      alpha *= READ_TEXTURE(layer.subsurfaceTransmittanceTextureIndex).x;
+    }
+    alpha *= float(layer.volumetricAnisotropy) > 0.0f ? hit.vertexColor.a : 1.0f;
   }
   float3 colorArg1, colorArg2;
   chooseTextureArgument(colorArg1, surface.textureColorArg1Source, albedo, hit.vertexColor.rgb, factor.rgb, float3(1.0f));

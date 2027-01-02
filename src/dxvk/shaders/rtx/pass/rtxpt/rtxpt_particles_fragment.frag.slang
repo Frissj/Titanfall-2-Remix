@@ -8,7 +8,6 @@ SamplerCube<float3> SkyProbe;
 // opaque_surface_material_interaction.slangh, the fields are listed in rtx_uv_distortion.h.
 static const float kFireCard = -16384.0f;
 static const float kUnlitSheet = -2048.0f;
-static const float kLitLayer = -4096.0f;
 static const float kGlowLayer = -8192.0f;
 static const float kShield = -32768.0f;
 static const float kTwoTextures = -1536.0f;
@@ -214,12 +213,11 @@ float4 main(ParticleVertex input) : SV_Target0
       const float2 own = input.uv - float2(material.screenSpaceEmissiveTranslate);
       uv = own + float2(material.screenSpaceEmissiveTranslate) * cb.screenSpaceEmissiveTime;
       uv2 = layerCoordinates(layer2, own);
-      if (look == kUnlitSheet || look == kLitLayer)
+      if (look == kUnlitSheet)
       {
-        mask = readOr(uint(layer2.subsurfaceTransmittanceTextureIndex), textureSampler, uv2, float4(1.0f)).x
-             * (look == kLitLayer && float(layer2.volumetricAnisotropy) > 0.0f ? input.color.a : 1.0f);
+        mask = readOr(uint(layer2.subsurfaceTransmittanceTextureIndex), textureSampler, uv2, float4(1.0f)).x;
       }
-      else
+      else if (look != kLitLayer)   // loadMaterial knows that one
       {
         const float2 offset = layerOffset(layer1, textureSampler, own) + (flows ? layerOffset(layer2, textureSampler, own) : float2(0.0f));
         if (look == kShield)

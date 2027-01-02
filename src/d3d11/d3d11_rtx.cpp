@@ -7014,6 +7014,12 @@ namespace dxvk {
     r.look = nativeMaterialLook(m);
     LegacyMaterialData material;
     if (!buildMaterial(m, material)) return false;
+    // What the engine draws over a surface with a depth bias is paint on it, lit as the surface is: all of world\decal. Of the
+    // formulas a decal knows the lit layer's alone; the others, and what is not lit (painted-on shade), stay sheets.
+    const UvDistortion* const formula = material.getSheetFormula() != 0u ? UvDistortion::find(material.getSheetFormula()) : nullptr;
+    const bool paint = m.blended() && !m.adds() && !m.sky && (m.state[5] & 0x00100000u) != 0u
+      && std::strstr(m.shaderName, "Unlit") == nullptr && (formula == nullptr || formula->intensity2[1] == -4096.0f);
+    r.dcs.setDecal(paint);
     r.dcs.modifyMaterialData() = std::move(material);
     const int variant = m.pixelVariant();
     const D3D11CommonShader* const psc = static_cast<D3D11PixelShader*>(m.pixelShaders[2 * variant])->GetCommonShader();
